@@ -1,0 +1,1373 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <omp.h>
+#include <nlohmann/json.hpp>
+
+using Clock = std::chrono::steady_clock;
+using Data = std::vector<std::uint64_t>;
+using json = nlohmann::json;
+
+// ============================================================
+// 1. EXECUTION CONTRACT
+// ============================================================
+
+enum class FallbackStrategy {
+    Sequential
+};
+
+// ============================================================
+// 1b. VERSION 5 SEMANTIC REQUIREMENTS MODEL
+// ============================================================
+
+// Requirements describe what must be true, not how to execute.
+// (V4 contract conditions -> dynamic requirements; scheduling
+//  threshold -> scheduling policy.)
+struct SemanticRequirements {
+    int region_id = 1;
+
+    // Region description.
+    std::string region_kind = "indirect_update";
+    std::vector<std::string> inputs = {"index", "A"};
+    std::vector<std::string> outputs = {"A"};
+
+    // Requirements.
+    std::string bounds = "required";              // required
+    std::string access_mode = "read_write";
+    std::string conflict_free = "preferred";      // preferred | required
+    std::string reduction = "addition";           // addition
+    std::string numerical_mode = "strict";        // strict
+    bool unknown_calls_allowed = false;
+
+    // Bounded evidence budgets.
+    int window_size = 4096;
+    long long max_inspected_elements = 4096;
+    long long max_certificate_bytes = 4096;
+
+    // Scheduling policy (profitability, NOT legality).
+    int minimum_parallel_iterations = 1024;
+    FallbackStrategy fallback = FallbackStrategy::Sequential;
+};
+
+// Object generations: a certificate/lease is valid only for the
+// generations it was issued against.
+struct ObjectGenerations {
+    std::uint64_t index_generation = 1;
+    std::uint64_t data_generation = 1;
+};
+
+enum class EvidenceStatus {
+    Proved,
+    Disproved,
+    Unknown   // e.g. budget exhausted: NOT a disproof
+};
+
+// Certificate: what was established about one window instance.
+struct Certificate {
+    int region_id = 0;
+    int window_id = 0;
+    long long window_begin = 0;
+    long long window_end = 0;
+
+    EvidenceStatus bounds_status = EvidenceStatus::Unknown;
+    EvidenceStatus distinct_status = EvidenceStatus::Unknown;
+
+    std::vector<std::uint64_t> object_generations;
+    std::vector<std::string> claims;
+
+    long long inspected_elements = 0;
+    long long distinct_destinations = 0;
+    std::size_t certificate_bytes = 0;
+    std::string reason;
+};
+
+std::size_t estimate_certificate_bytes(const Certificate& cert) {
+    // Cheap, deterministic size model for budget accounting.
+    std::size_t bytes = 96;
+    bytes += cert.claims.size() * 24;
+    bytes += cert.object_generations.size() * 8;
+    bytes += cert.reason.size();
+    return bytes;
+}
+
+// Graded permissions.
+enum class Permission {
+    None,               // no leased execution (unsafe)
+    ConflictFreeParallel,
+    AtomicReduction,
+    SequentialConventional
+};
+
+// Lease: what one component is authorised to do for one window,
+// because of a certificate. Scoped, expirable, revocable.
+struct Lease {
+    int region_id = 0;
+    int window_id = 0;
+    int component_id = -1;
+    Permission permission = Permission::None;
+    std::vector<std::uint64_t> object_generations;
+    bool active = false;
+    bool revoked = false;
+    std::string reason;
+};
+
+// Component guarantees (capability matching is independent of scheduling).
+struct Component {
+    int id = 0;
+    std::string name;
+    bool supports_conflict_free_parallel = false;
+    bool supports_atomic_reduction = false;
+    bool supports_sequential = false;
+    long long max_window_iterations = 0;  // 0 = unlimited
+    std::string numerical_mode;           // e.g. "strict"
+};
+
+Component make_cpu_component() {
+    Component cpu;
+    cpu.id = 0;
+    cpu.name = "cpu";
+    cpu.supports_conflict_free_parallel = true;
+    cpu.supports_atomic_reduction = true;
+    cpu.supports_sequential = true;
+    cpu.max_window_iterations = 0;
+    cpu.numerical_mode = "strict";
+    return cpu;
+}
+
+// Simulated restricted near-memory component: eligibility only in V5.
+Component make_near_memory_component() {
+    Component nm;
+    nm.id = 1;
+    nm.name = "near_memory_model";
+    nm.supports_conflict_free_parallel = false;
+    nm.supports_atomic_reduction = true;
+    nm.supports_sequential = true;
+    nm.max_window_iterations = 1024;
+    nm.numerical_mode = "strict";
+    return nm;
+}
+
+bool component_eligible(const Component& component,
+                        Permission permission,
+                        long long window_iterations,
+                        const SemanticRequirements& requirements) {
+    if (permission == Permission::None) return false;
+    if (component.numerical_mode != requirements.numerical_mode) return false;
+    if (component.max_window_iterations > 0 &&
+        window_iterations > component.max_window_iterations) return false;
+
+    switch (permission) {
+        case Permission::ConflictFreeParallel:
+            return component.supports_conflict_free_parallel;
+        case Permission::AtomicReduction:
+            return component.supports_atomic_reduction &&
+                   requirements.reduction == "addition";
+        case Permission::SequentialConventional:
+            return component.supports_sequential;
+        case Permission::None:
+            return false;
+    }
+    return false;
+}
+
+// Scheduling decision: profitability only. Never makes an illegal
+// execution legal; only chooses among legal/eligible options.
+enum class ScheduleMode {
+    ConflictFreeParallel,
+    AtomicParallel,
+    Sequential
+};
+
+struct ScheduleDecision {
+    ScheduleMode mode = ScheduleMode::Sequential;
+    std::string reason;
+};
+
+// ============================================================
+// 2. (V4 types removed in V5: see EvidenceStatus/Certificate above)
+// ============================================================
+
+// ============================================================
+// 3. VERSION 4 WINDOW DECISIONS
+// ============================================================
+
+// (V4 WindowDecision/WindowResult replaced by Permission/Lease above.)
+
+// ============================================================
+// 4. LOAD CONTRACT FROM JSON
+// ============================================================
+
+SemanticRequirements load_requirements(const std::string& filename) {
+    std::ifstream file(filename);
+
+    if (!file.is_open()) {
+        throw std::runtime_error(
+            "Could not open requirements file: " + filename
+        );
+    }
+
+    json data;
+    file >> data;
+
+    SemanticRequirements req;
+
+    req.region_id = data.at("region_id").get<int>();
+
+    const json region = data.at("region");
+    req.region_kind = region.at("kind").get<std::string>();
+    req.inputs = region.at("inputs").get<std::vector<std::string>>();
+    req.outputs = region.at("outputs").get<std::vector<std::string>>();
+
+    if (req.region_kind != "indirect_update") {
+        throw std::runtime_error("Unsupported region kind: " + req.region_kind);
+    }
+
+    const json requirements = data.at("requirements");
+    const json memory = requirements.at("memory");
+    req.bounds = memory.at("bounds").get<std::string>();
+    req.access_mode = memory.at("access_mode").get<std::string>();
+
+    const json dependence = requirements.at("dependence");
+    req.conflict_free = dependence.at("conflict_free").get<std::string>();
+    req.reduction = dependence.at("reduction").get<std::string>();
+
+    req.numerical_mode =
+        requirements.at("numerical").at("mode").get<std::string>();
+    req.unknown_calls_allowed =
+        requirements.at("effects").at("unknown_calls").get<bool>();
+
+    const json evidence = data.at("evidence");
+    req.window_size = evidence.at("window_size").get<int>();
+    req.max_inspected_elements =
+        evidence.at("max_inspected_elements").get<long long>();
+    req.max_certificate_bytes =
+        evidence.at("max_certificate_bytes").get<long long>();
+
+    const json policy = data.at("scheduling_policy");
+    req.minimum_parallel_iterations =
+        policy.at("minimum_parallel_iterations").get<int>();
+
+    const std::string fallback = policy.at("fallback").get<std::string>();
+    if (fallback == "sequential") {
+        req.fallback = FallbackStrategy::Sequential;
+    }
+    else {
+        throw std::runtime_error("Unknown fallback strategy: " + fallback);
+    }
+
+    if (req.bounds != "required") {
+        throw std::runtime_error("requirements.memory.bounds must be required");
+    }
+    if (req.access_mode != "read_write") {
+        throw std::runtime_error("requirements.memory.access_mode must be read_write");
+    }
+    if (req.conflict_free != "preferred" && req.conflict_free != "required") {
+        throw std::runtime_error("requirements.dependence.conflict_free must be preferred or required");
+    }
+    if (req.reduction != "addition") {
+        throw std::runtime_error("requirements.dependence.reduction must be addition");
+    }
+    if (req.numerical_mode != "strict") {
+        throw std::runtime_error("requirements.numerical.mode must be strict in V5");
+    }
+    if (req.unknown_calls_allowed) {
+        throw std::runtime_error("requirements.effects.unknown_calls must be false in V5");
+    }
+    if (req.window_size <= 0) {
+        throw std::runtime_error("evidence.window_size must be positive");
+    }
+    if (req.max_inspected_elements <= 0) {
+        throw std::runtime_error("evidence.max_inspected_elements must be positive");
+    }
+    if (req.max_certificate_bytes <= 0) {
+        throw std::runtime_error("evidence.max_certificate_bytes must be positive");
+    }
+    if (req.minimum_parallel_iterations < 0) {
+        throw std::runtime_error("scheduling_policy.minimum_parallel_iterations cannot be negative");
+    }
+    if (req.region_id < 0) {
+        throw std::runtime_error("region_id cannot be negative");
+    }
+
+    return req;
+}
+
+// ============================================================
+// 5. GENERAL COMPUTATION
+// ============================================================
+
+std::uint64_t work(long long i) {
+    std::uint64_t x = static_cast<std::uint64_t>(i + 1);
+
+    for (int k = 0; k < 20; ++k) {
+        x = x * 1664525ULL + 1013904223ULL;
+        x ^= (x >> 13);
+    }
+
+    return x & 1023ULL;
+}
+
+double milliseconds(
+    Clock::time_point a,
+    Clock::time_point b
+) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// ============================================================
+// 6. ORDINARY EXECUTION
+// ============================================================
+
+void run_sequential(
+    const std::vector<int>& index,
+    Data& A
+) {
+    for (long long i = 0;
+         i < static_cast<long long>(index.size());
+         ++i) {
+
+        A[static_cast<std::size_t>(index[i])] += work(i);
+    }
+}
+
+void run_parallel(
+    const std::vector<int>& index,
+    Data& A
+) {
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0;
+         i < static_cast<long long>(index.size());
+         ++i) {
+
+        A[static_cast<std::size_t>(index[i])] += work(i);
+    }
+}
+
+// ============================================================
+// 7. VERSION 5 BOUNDED EVIDENCE EVALUATOR
+// ============================================================
+
+// Evaluate one window WITHOUT modifying A or calling work().
+// Budget exhaustion yields Unknown, never Disproved.
+Certificate evaluate_window(
+    const SemanticRequirements& req,
+    const std::vector<int>& index,
+    std::size_t array_size,
+    int window_id,
+    long long begin,
+    long long end,
+    const ObjectGenerations& generations
+) {
+    Certificate cert;
+    cert.region_id = req.region_id;
+    cert.window_id = window_id;
+    cert.window_begin = begin;
+    cert.window_end = end;
+    cert.object_generations = {
+        generations.index_generation,
+        generations.data_generation
+    };
+
+    const long long iterations = end - begin;
+
+    if (iterations > req.max_inspected_elements) {
+        cert.bounds_status = EvidenceStatus::Unknown;
+        cert.distinct_status = EvidenceStatus::Unknown;
+        cert.inspected_elements = req.max_inspected_elements;
+        cert.reason = "Evidence budget exhausted; properties unknown";
+        cert.claims = {"evidence_incomplete"};
+        cert.certificate_bytes = estimate_certificate_bytes(cert);
+        return cert;
+    }
+
+    cert.inspected_elements = iterations;
+
+    // Bounds evidence.
+    bool bounds_ok = true;
+    for (long long i = begin; i < end; ++i) {
+        const int target = index[static_cast<std::size_t>(i)];
+        if (target < 0 || static_cast<std::size_t>(target) >= array_size) {
+            bounds_ok = false;
+            break;
+        }
+    }
+
+    if (!bounds_ok) {
+        cert.bounds_status = EvidenceStatus::Disproved;
+        cert.distinct_status = EvidenceStatus::Unknown;
+        cert.reason = "Out-of-bounds index detected";
+        cert.claims = {"bounds_disproved"};
+        cert.certificate_bytes = estimate_certificate_bytes(cert);
+        return cert;
+    }
+
+    cert.bounds_status = EvidenceStatus::Proved;
+    cert.claims.push_back("bounded_indices_proved");
+
+    // Distinct-write evidence + footprint.
+    std::vector<int> window_indices(
+        index.begin() + static_cast<std::ptrdiff_t>(begin),
+        index.begin() + static_cast<std::ptrdiff_t>(end)
+    );
+    std::sort(window_indices.begin(), window_indices.end());
+    const auto dup = std::adjacent_find(window_indices.begin(),
+                                        window_indices.end());
+    cert.distinct_destinations = static_cast<long long>(
+        std::unique(window_indices.begin(), window_indices.end()) -
+        window_indices.begin());
+
+    if (dup != window_indices.end()) {
+        cert.distinct_status = EvidenceStatus::Disproved;
+        cert.reason = "Duplicate write indices found";
+        cert.claims.push_back("distinct_write_indices_disproved");
+    } else {
+        cert.distinct_status = EvidenceStatus::Proved;
+        cert.reason = "All configured evidence established";
+        cert.claims.push_back("distinct_write_indices_proved");
+    }
+
+    cert.certificate_bytes = estimate_certificate_bytes(cert);
+
+    if (static_cast<long long>(cert.certificate_bytes) > req.max_certificate_bytes) {
+        cert.bounds_status = EvidenceStatus::Unknown;
+        cert.distinct_status = EvidenceStatus::Unknown;
+        cert.reason = "Certificate budget exhausted; properties unknown";
+        cert.claims = {"evidence_incomplete"};
+        cert.certificate_bytes = estimate_certificate_bytes(cert);
+    }
+
+    return cert;
+}
+
+// Whole-region evidence: every window, before any application work.
+std::vector<Certificate> evaluate_region(
+    const SemanticRequirements& req,
+    const std::vector<int>& index,
+    const Data& A,
+    const ObjectGenerations& generations
+) {
+    std::vector<Certificate> certs;
+    const long long N = static_cast<long long>(index.size());
+    const long long window = static_cast<long long>(req.window_size);
+    int window_id = 0;
+    for (long long s = 0; s < N; s += window, ++window_id) {
+        const long long e = std::min(s + window, N);
+        certs.push_back(evaluate_window(req, index, A.size(),
+                                        window_id, s, e, generations));
+    }
+    return certs;
+}
+
+// ============================================================
+// 8. INDEPENDENT CERTIFICATE VALIDATOR + LEASE MANAGER
+// ============================================================
+
+// Independent check: does not trust the evaluator's conclusions blindly;
+// re-checks scope, generations, budgets and claim/status consistency.
+bool validate_certificate(
+    const Certificate& cert,
+    const SemanticRequirements& req,
+    const ObjectGenerations& current,
+    std::string& why
+) {
+    if (cert.region_id != req.region_id) { why = "region mismatch"; return false; }
+    if (cert.object_generations.size() != 2 ||
+        cert.object_generations[0] != current.index_generation ||
+        cert.object_generations[1] != current.data_generation) {
+        why = "object generation mismatch (stale certificate)";
+        return false;
+    }
+    if (cert.inspected_elements > req.max_inspected_elements) {
+        why = "inspection budget exceeded"; return false;
+    }
+    if (static_cast<long long>(cert.certificate_bytes) > req.max_certificate_bytes &&
+        cert.bounds_status == EvidenceStatus::Proved) {
+        why = "certificate budget exceeded for proved claim"; return false;
+    }
+    const long long iters = cert.window_end - cert.window_begin;
+    if (cert.bounds_status == EvidenceStatus::Proved && cert.inspected_elements != iters) {
+        why = "proved bounds without inspecting whole window"; return false;
+    }
+    bool has_proved_claim = false;
+    for (const auto& c : cert.claims) {
+        if (c == "bounded_indices_proved") has_proved_claim = true;
+    }
+    if (cert.bounds_status == EvidenceStatus::Proved && !has_proved_claim) {
+        why = "proved status without claim"; return false;
+    }
+    if (cert.bounds_status == EvidenceStatus::Disproved && has_proved_claim) {
+        why = "disproved status with proved claim"; return false;
+    }
+    why = "valid";
+    return true;
+}
+
+Permission determine_permission(const Certificate& cert,
+                                const SemanticRequirements& req) {
+    if (cert.bounds_status != EvidenceStatus::Proved) {
+        return Permission::None;  // Disproved or Unknown: no lease.
+    }
+    if (cert.distinct_status == EvidenceStatus::Proved) {
+        return Permission::ConflictFreeParallel;
+    }
+    // Duplicates disproved (or distinct Unknown): weaker graded permission.
+    if (req.conflict_free == "required") {
+        return Permission::SequentialConventional;
+    }
+    return Permission::AtomicReduction;
+}
+
+struct LeaseManager {
+    std::vector<Lease> leases;
+    long long issued = 0;
+    long long expired = 0;
+    long long revoked = 0;
+
+    bool issue(const Certificate& cert, const Component& component,
+               Permission permission, const ObjectGenerations& current,
+               const SemanticRequirements& req) {
+        const long long iters = cert.window_end - cert.window_begin;
+        if (!component_eligible(component, permission, iters, req)) return false;
+        if (cert.object_generations.size() != 2 ||
+            cert.object_generations[0] != current.index_generation ||
+            cert.object_generations[1] != current.data_generation) return false;
+
+        Lease lease;
+        lease.region_id = cert.region_id;
+        lease.window_id = cert.window_id;
+        lease.component_id = component.id;
+        lease.permission = permission;
+        lease.object_generations = cert.object_generations;
+        lease.active = true;
+        lease.revoked = false;
+        lease.reason = cert.reason;
+        leases.push_back(lease);
+        ++issued;
+        return true;
+    }
+
+    Lease* find(int window_id) {
+        for (auto& l : leases) if (l.window_id == window_id) return &l;
+        return nullptr;
+    }
+
+    bool is_usable(int window_id, const ObjectGenerations& current) {
+        Lease* l = find(window_id);
+        if (!l || !l->active || l->revoked) return false;
+        return l->object_generations.size() == 2 &&
+               l->object_generations[0] == current.index_generation &&
+               l->object_generations[1] == current.data_generation;
+    }
+
+    void expire_window(int window_id) {
+        Lease* l = find(window_id);
+        if (l && l->active) { l->active = false; ++expired; }
+    }
+
+    void revoke_window(int window_id) {
+        Lease* l = find(window_id);
+        if (l && l->active && !l->revoked) {
+            l->revoked = true; l->active = false; ++revoked;
+        }
+    }
+
+    void expire_all() {
+        for (auto& l : leases) if (l.active) { l.active = false; ++expired; }
+    }
+
+    void revoke_stale(const ObjectGenerations& current) {
+        for (auto& l : leases) {
+            if (l.active && (l.object_generations.size() != 2 ||
+                l.object_generations[0] != current.index_generation ||
+                l.object_generations[1] != current.data_generation)) {
+                l.revoked = true; l.active = false; ++revoked;
+            }
+        }
+    }
+};
+
+// Scheduler: profitability only (minimum_parallel_iterations).
+ScheduleDecision schedule_window(Permission permission,
+                                 long long window_iterations,
+                                 const SemanticRequirements& req) {
+    if (permission == Permission::ConflictFreeParallel ||
+        permission == Permission::AtomicReduction) {
+        if (window_iterations >= req.minimum_parallel_iterations) {
+            return {permission == Permission::ConflictFreeParallel
+                        ? ScheduleMode::ConflictFreeParallel
+                        : ScheduleMode::AtomicParallel,
+                    "Lease granted; profitability threshold met"};
+        }
+        return {ScheduleMode::Sequential,
+                "Lease legal but below profitability threshold; sequential scheduled"};
+    }
+    return {ScheduleMode::Sequential, "Conventional sequential execution"};
+}
+
+// ============================================================
+// 9. VERSION 5 EXECUTION USING LEASES + SCHEDULE DECISIONS
+// ============================================================
+
+void execute_region_v5(
+    const SemanticRequirements& req,
+    const std::vector<int>& index,
+    Data& A,
+    const std::vector<Certificate>& certs,
+    const std::vector<ScheduleDecision>& schedules,
+    LeaseManager& lease_manager,
+    const ObjectGenerations& generations,
+    bool& application_work_started
+) {
+    application_work_started = false;
+
+    // No leased execution if any window lacks a usable lease where
+    // one is required, or is unsafe. Caller checks rejection first;
+    // this is the defensive second check using lease state only.
+    for (std::size_t w = 0; w < certs.size(); ++w) {
+        if (certs[w].bounds_status != EvidenceStatus::Proved) return;
+        const Permission perm = determine_permission(certs[w], req);
+        if (perm == Permission::ConflictFreeParallel ||
+            perm == Permission::AtomicReduction) {
+            if (!lease_manager.is_usable(static_cast<int>(w), generations)) return;
+        }
+    }
+
+    const long long N = static_cast<long long>(index.size());
+    const long long window = static_cast<long long>(req.window_size);
+    application_work_started = true;
+
+    for (std::size_t w = 0; w < certs.size(); ++w) {
+        const long long s = static_cast<long long>(w) * window;
+        const long long e = std::min(s + window, N);
+        const ScheduleMode mode = schedules[w].mode;
+
+        if (mode == ScheduleMode::ConflictFreeParallel) {
+            #pragma omp parallel for schedule(static)
+            for (long long i = s; i < e; ++i) {
+                A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] += work(i);
+            }
+        } else if (mode == ScheduleMode::AtomicParallel) {
+            #pragma omp parallel for schedule(static)
+            for (long long i = s; i < e; ++i) {
+                const std::size_t target =
+                    static_cast<std::size_t>(index[static_cast<std::size_t>(i)]);
+                const std::uint64_t delta = work(i);
+                #pragma omp atomic update
+                A[target] += delta;
+            }
+        } else {
+            for (long long i = s; i < e; ++i) {
+                A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] += work(i);
+            }
+        }
+        lease_manager.expire_window(static_cast<int>(w));
+    }
+    lease_manager.expire_all();
+}
+
+// ============================================================
+// 10. VERSION 5 TEST AND BENCHMARK SUPPORT
+// ============================================================
+
+struct BenchmarkSample {
+    double sequential_ms = 0.0;
+    double openmp_ms = 0.0;
+    double version5_ms = 0.0;
+    double validation_ms = 0.0;
+    double execution_ms = 0.0;
+    double total_ms = 0.0;
+
+    long long total_iterations = 0;
+    long long total_windows = 0;
+    long long conflict_free_windows = 0;
+    long long atomic_windows = 0;
+    long long sequential_windows = 0;
+    long long unsafe_windows = 0;
+    long long conflict_free_iterations = 0;
+    long long atomic_iterations = 0;
+    long long sequential_iterations = 0;
+    long long unsafe_iterations = 0;
+    long long leases_issued = 0;
+    long long leases_expired = 0;
+    long long leases_revoked = 0;
+    long long near_memory_eligible_windows = 0;
+
+    bool correct = false;
+    bool has_correctness_result = false;
+    bool rejected_region = false;
+    bool application_work_started = false;
+    bool openmp_applicable = false;
+    bool openmp_correct = false;
+};
+
+// Shared V5 pipeline used by single-run main and benchmark trials.
+// Returns leases issued etc. via sample counters in caller.
+struct V5RunResult {
+    std::vector<Certificate> certs;
+    std::vector<Permission> permissions;
+    std::vector<ScheduleDecision> schedules;
+    LeaseManager leases;
+    bool rejected_region = false;
+    bool certificates_valid = false;
+    long long near_memory_eligible_windows = 0;
+};
+
+V5RunResult run_v5_pipeline(const SemanticRequirements& req,
+                            const std::vector<int>& index,
+                            const Data& A,
+                            const ObjectGenerations& generations) {
+    V5RunResult out;
+    out.certs = evaluate_region(req, index, A, generations);
+
+    const Component cpu = make_cpu_component();
+    const Component near_memory = make_near_memory_component();
+
+    bool all_valid = true;
+    for (const auto& cert : out.certs) {
+        std::string why;
+        if (!validate_certificate(cert, req, generations, why)) all_valid = false;
+    }
+    out.certificates_valid = all_valid;
+
+    out.permissions.reserve(out.certs.size());
+    out.schedules.reserve(out.certs.size());
+
+    bool any_unsafe = !all_valid;
+    for (const auto& cert : out.certs) {
+        if (cert.bounds_status != EvidenceStatus::Proved) any_unsafe = true;
+    }
+    out.rejected_region = any_unsafe;
+
+    if (!any_unsafe) {
+        for (const auto& cert : out.certs) {
+            const Permission perm = determine_permission(cert, req);
+            out.permissions.push_back(perm);
+            const long long iters = cert.window_end - cert.window_begin;
+            if (component_eligible(near_memory, perm, iters, req)) {
+                ++out.near_memory_eligible_windows;
+            }
+            out.leases.issue(cert, cpu, perm, generations, req);
+            out.schedules.push_back(schedule_window(perm, iters, req));
+        }
+    } else {
+        for (const auto& cert : out.certs) {
+            out.permissions.push_back(determine_permission(cert, req));
+            out.schedules.push_back({ScheduleMode::Sequential, "Region rejected"});
+            (void)cert;
+        }
+    }
+    return out;
+}
+
+BenchmarkSample run_v5_trial(
+    long long N,
+    const std::string& pattern,
+    const SemanticRequirements& req,
+    int threads
+) {
+    omp_set_dynamic(0);
+    omp_set_num_threads(threads);
+
+    const int window_size = req.window_size;
+
+    std::vector<int> index(static_cast<std::size_t>(N));
+
+    for (long long i = 0; i < N; ++i) {
+        const long long window = i / window_size;
+        const long long local = i % window_size;
+        const bool collision =
+            pattern == "collide" ||
+            (pattern == "mixed" && window % 4 == 0);
+        if (collision) {
+            index[static_cast<std::size_t>(i)] = static_cast<int>(
+                window * window_size + local / 2);
+        } else {
+            index[static_cast<std::size_t>(i)] = static_cast<int>(i);
+        }
+    }
+
+    if (pattern == "boundary_collision" && window_size > 0 &&
+        N > static_cast<long long>(window_size)) {
+        const long long boundary = static_cast<long long>(window_size);
+        index[static_cast<std::size_t>(boundary - 1)] =
+            static_cast<int>(boundary - 1);
+        index[static_cast<std::size_t>(boundary)] =
+            static_cast<int>(boundary - 1);
+    }
+    if (pattern == "repeated_indices" && N > 0) {
+        const long long repeated = std::min<long long>(3, N);
+        for (long long i = 0; i < repeated; ++i) {
+            index[static_cast<std::size_t>(i)] = 0;
+        }
+    }
+    if (pattern == "out_of_bounds") {
+        index[static_cast<std::size_t>(N / 2)] = static_cast<int>(N);
+    }
+
+    BenchmarkSample sample;
+    sample.total_iterations = N;
+    const ObjectGenerations generations{1, 1};
+
+    Data contract_result(static_cast<std::size_t>(N), 0);
+    Data sequential_result(static_cast<std::size_t>(N), 0);
+    Data parallel_result(static_cast<std::size_t>(N), 0);
+
+    const bool malformed_input = (pattern == "out_of_bounds");
+
+    const auto validation_start = Clock::now();
+    V5RunResult pipeline = run_v5_pipeline(req, index, contract_result, generations);
+    const auto validation_end = Clock::now();
+    sample.validation_ms = milliseconds(validation_start, validation_end);
+
+    sample.total_windows = static_cast<long long>(pipeline.certs.size());
+    sample.rejected_region = pipeline.rejected_region;
+    sample.near_memory_eligible_windows = pipeline.near_memory_eligible_windows;
+    sample.leases_issued = pipeline.leases.issued;
+
+    if (!sample.rejected_region) {
+        for (std::size_t w = 0; w < pipeline.certs.size(); ++w) {
+            const long long iters = pipeline.certs[w].window_end - pipeline.certs[w].window_begin;
+            switch (pipeline.schedules[w].mode) {
+                case ScheduleMode::ConflictFreeParallel:
+                    ++sample.conflict_free_windows; sample.conflict_free_iterations += iters; break;
+                case ScheduleMode::AtomicParallel:
+                    ++sample.atomic_windows; sample.atomic_iterations += iters; break;
+                case ScheduleMode::Sequential:
+                    ++sample.sequential_windows; sample.sequential_iterations += iters; break;
+            }
+        }
+
+        const auto sequential_start = Clock::now();
+        run_sequential(index, sequential_result);
+        const auto sequential_end = Clock::now();
+        sample.sequential_ms = milliseconds(sequential_start, sequential_end);
+
+        if (pattern == "unique") {
+            const auto parallel_start = Clock::now();
+            run_parallel(index, parallel_result);
+            const auto parallel_end = Clock::now();
+            sample.openmp_ms = milliseconds(parallel_start, parallel_end);
+            sample.openmp_applicable = true;
+            sample.openmp_correct = (parallel_result == sequential_result);
+        }
+
+        const auto execution_start = Clock::now();
+        execute_region_v5(req, index, contract_result, pipeline.certs,
+                          pipeline.schedules, pipeline.leases, generations,
+                          sample.application_work_started);
+        const auto execution_end = Clock::now();
+        sample.execution_ms = milliseconds(execution_start, execution_end);
+
+        sample.leases_expired = pipeline.leases.expired;
+        sample.leases_revoked = pipeline.leases.revoked;
+
+        if (!malformed_input) {
+            sample.correct = (contract_result == sequential_result);
+            sample.has_correctness_result = true;
+        }
+    } else {
+        for (const auto& cert : pipeline.certs) {
+            if (cert.bounds_status != EvidenceStatus::Proved) {
+                ++sample.unsafe_windows;
+                sample.unsafe_iterations += cert.window_end - cert.window_begin;
+            }
+        }
+        sample.correct = true;
+        sample.has_correctness_result = true;
+        sample.leases_issued = 0;
+    }
+
+    sample.total_ms = sample.validation_ms + sample.execution_ms;
+    sample.version5_ms = sample.total_ms;
+    return sample;
+}
+
+struct BenchmarkStats {
+    double mean = 0.0;
+    double median = 0.0;
+    double stddev = 0.0;
+};
+
+BenchmarkStats summarize(std::vector<double> values) {
+    BenchmarkStats stats;
+
+    if (values.empty()) {
+        return stats;
+    }
+
+    std::sort(values.begin(), values.end());
+
+    const double sum =
+        std::accumulate(values.begin(), values.end(), 0.0);
+
+    stats.mean = sum / static_cast<double>(values.size());
+
+    const std::size_t n = values.size();
+
+    if (n % 2 == 0) {
+        stats.median =
+            (values[n / 2 - 1] + values[n / 2]) / 2.0;
+    }
+    else {
+        stats.median = values[n / 2];
+    }
+
+    double squared_difference_sum = 0.0;
+
+    for (double value : values) {
+        const double difference = value - stats.mean;
+        squared_difference_sum += difference * difference;
+    }
+
+    // Sample standard deviation.
+    if (n > 1) {
+        stats.stddev =
+            std::sqrt(squared_difference_sum /
+                      static_cast<double>(n - 1));
+    }
+
+    return stats;
+}
+
+void print_stats(
+    const std::string& label,
+    const std::vector<double>& values
+) {
+    const BenchmarkStats stats = summarize(values);
+
+    std::cout
+        << label
+        << " mean_ms=" << stats.mean
+        << " median_ms=" << stats.median
+        << " stddev_ms=" << stats.stddev
+        << "\\n";
+}
+
+void run_benchmark(
+    const std::string& contract_filename,
+    long long N
+) {
+    if (N <= 0 || N > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("N must be positive and fit in a 32-bit int.");
+    }
+
+    SemanticRequirements base_req = load_requirements(contract_filename);
+
+    const std::vector<std::string> patterns = {
+        "unique", "mixed", "collide", "out_of_bounds",
+        "boundary_collision", "repeated_indices"
+    };
+    const std::vector<int> thread_counts = {1, 2, 4};
+    const std::vector<int> window_sizes = {256, 1024, 4096, 16384};
+
+    constexpr int warmup_trials = 5;
+    constexpr int measured_trials = 20;
+
+    std::cout << "benchmark_warmup_trials=" << warmup_trials
+              << " benchmark_measured_trials=" << measured_trials
+              << " N=" << N << "\n";
+
+    std::cout
+        << "pattern,window_size,threads,implementation,"
+        << "mean_ms,median_ms,stddev_ms,"
+        << "evidence_validation_mean_ms,execution_mean_ms,"
+        << "conflict_free_iterations_percentage,"
+        << "atomic_iterations_percentage,"
+        << "sequential_iterations_percentage,"
+        << "correct_count,rejected_region_count,"
+        << "application_work_started_count,"
+        << "leases_issued_per_trial,leases_revoked_per_trial\n";
+
+    for (const std::string& pattern : patterns) {
+        for (int window_size : window_sizes) {
+            SemanticRequirements req = base_req;
+            req.window_size = window_size;
+            // Keep inspection budget sufficient for the swept window.
+            if (req.max_inspected_elements < window_size) {
+                req.max_inspected_elements = window_size;
+            }
+
+            for (int threads : thread_counts) {
+                for (int w = 0; w < warmup_trials; ++w) {
+                    run_v5_trial(N, pattern, req, threads);
+                }
+                std::vector<BenchmarkSample> samples;
+                samples.reserve(measured_trials);
+                for (int t = 0; t < measured_trials; ++t) {
+                    samples.push_back(run_v5_trial(N, pattern, req, threads));
+                }
+
+                std::vector<double> sequential_values, openmp_values,
+                    version5_values, validation_values, execution_values;
+                int correct_count = 0, rejected_count = 0, work_started = 0;
+                long long total_iters = 0, cf_iters = 0, atomic_iters = 0,
+                          seq_iters = 0, leases_issued_total = 0,
+                          leases_revoked_total = 0;
+                bool openmp_applicable = false;
+
+                for (const auto& s : samples) {
+                    sequential_values.push_back(s.sequential_ms);
+                    version5_values.push_back(s.version5_ms);
+                    validation_values.push_back(s.validation_ms);
+                    execution_values.push_back(s.execution_ms);
+                    if (s.openmp_applicable) {
+                        openmp_applicable = true;
+                        openmp_values.push_back(s.openmp_ms);
+                    }
+                    if (s.correct && s.has_correctness_result) ++correct_count;
+                    if (s.rejected_region) ++rejected_count;
+                    if (s.application_work_started) ++work_started;
+                    total_iters += s.total_iterations;
+                    cf_iters += s.conflict_free_iterations;
+                    atomic_iters += s.atomic_iterations;
+                    seq_iters += s.sequential_iterations;
+                    leases_issued_total += s.leases_issued;
+                    leases_revoked_total += s.leases_revoked;
+                }
+
+                auto pct = [](long long part, long long total) {
+                    return total > 0 ? 100.0 * static_cast<double>(part) /
+                                       static_cast<double>(total) : 0.0;
+                };
+                const double leases_per_trial = samples.empty() ? 0.0 :
+                    static_cast<double>(leases_issued_total) / samples.size();
+                const double revoked_per_trial = samples.empty() ? 0.0 :
+                    static_cast<double>(leases_revoked_total) / samples.size();
+
+                const auto v5 = summarize(version5_values);
+                const auto vs = summarize(validation_values);
+                const auto es = summarize(execution_values);
+                std::cout << pattern << "," << window_size << "," << threads
+                          << ",version5," << v5.mean << "," << v5.median << ","
+                          << v5.stddev << "," << vs.mean << "," << es.mean << ","
+                          << pct(cf_iters, total_iters) << ","
+                          << pct(atomic_iters, total_iters) << ","
+                          << pct(seq_iters, total_iters) << ","
+                          << correct_count << "," << rejected_count << ","
+                          << work_started << "," << leases_per_trial << ","
+                          << revoked_per_trial << "\n";
+
+                const auto seq = summarize(sequential_values);
+                std::cout << pattern << "," << window_size << "," << threads
+                          << ",sequential," << seq.mean << "," << seq.median
+                          << "," << seq.stddev << ",0,0,0,0,0,0,0,0,0,0\n";
+
+                if (openmp_applicable && !openmp_values.empty()) {
+                    const auto omp = summarize(openmp_values);
+                    std::cout << pattern << "," << window_size << "," << threads
+                              << ",openmp," << omp.mean << "," << omp.median
+                              << "," << omp.stddev << ",0,0,100,0,0,0,0,0,0,0\n";
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
+// 11. MAIN
+// ============================================================
+
+// Usage:
+// ./contract_test_v5 [N] [pattern] [contract_v5.json]
+// ./contract_test_v5 --benchmark [N] [contract_v5.json]
+//
+// Patterns:
+// unique | mixed | collide | out_of_bounds |
+// boundary_collision | repeated_indices
+
+int main(int argc, char* argv[]) {
+    try {
+        long long N = 1000000;
+        std::string pattern = "mixed";
+        std::string contract_filename = "contract_v5.json";
+
+        if (argc > 1 && std::string(argv[1]) == "--benchmark") {
+            const long long benchmark_N = argc > 2 ? std::stoll(argv[2]) : N;
+            const std::string benchmark_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            run_benchmark(benchmark_contract, benchmark_N);
+            return 0;
+        }
+
+        if (argc > 1) N = std::stoll(argv[1]);
+        if (argc > 2) pattern = argv[2];
+        if (argc > 3) contract_filename = argv[3];
+
+        if (N <= 0 || N > std::numeric_limits<int>::max()) {
+            std::cerr << "N must be positive and fit in a 32-bit int.\n";
+            return 1;
+        }
+        if (pattern != "unique" && pattern != "mixed" && pattern != "collide" &&
+            pattern != "out_of_bounds" && pattern != "boundary_collision" &&
+            pattern != "repeated_indices") {
+            std::cerr << "Pattern must be unique, mixed, collide, "
+                         "out_of_bounds, boundary_collision or repeated_indices.\n";
+            return 1;
+        }
+
+        const SemanticRequirements req = load_requirements(contract_filename);
+        const int window_size = req.window_size;
+        const ObjectGenerations generations{1, 1};
+
+        std::vector<int> index(static_cast<std::size_t>(N));
+        for (long long i = 0; i < N; ++i) {
+            const long long window = i / window_size;
+            const long long local = i % window_size;
+            const bool collision =
+                pattern == "collide" ||
+                (pattern == "mixed" && window % 4 == 0);
+            if (collision) {
+                index[static_cast<std::size_t>(i)] = static_cast<int>(
+                    window * window_size + local / 2);
+            } else {
+                index[static_cast<std::size_t>(i)] = static_cast<int>(i);
+            }
+        }
+        if (pattern == "boundary_collision" &&
+            N > static_cast<long long>(window_size)) {
+            const long long boundary = static_cast<long long>(window_size);
+            index[static_cast<std::size_t>(boundary - 1)] =
+                static_cast<int>(boundary - 1);
+            index[static_cast<std::size_t>(boundary)] =
+                static_cast<int>(boundary - 1);
+        }
+        if (pattern == "repeated_indices" && N > 0) {
+            const long long repeated = std::min<long long>(3, N);
+            for (long long i = 0; i < repeated; ++i) {
+                index[static_cast<std::size_t>(i)] = 0;
+            }
+        }
+        if (pattern == "out_of_bounds") {
+            index[static_cast<std::size_t>(N / 2)] = static_cast<int>(N);
+        }
+
+        Data contract_result(static_cast<std::size_t>(N), 0);
+        Data sequential_result(static_cast<std::size_t>(N), 0);
+        Data parallel_result(static_cast<std::size_t>(N), 0);
+
+        std::cout << "\nSemantic Leases Test (Version 5)\n";
+        std::cout << "---------------------------------------------\n";
+        std::cout << "Requirements file: " << contract_filename << "\n";
+        std::cout << "Region ID: " << req.region_id << "\n";
+        std::cout << "Region kind: " << req.region_kind << "\n";
+        std::cout << "Iterations: " << N << "\n";
+        std::cout << "Window size: " << req.window_size << "\n";
+        std::cout << "Input pattern: " << pattern << "\n";
+        std::cout << "Available OpenMP threads: " << omp_get_max_threads() << "\n";
+
+        std::cout << "\nSemantic requirements\n";
+        std::cout << "  bounds: " << req.bounds << "\n";
+        std::cout << "  access_mode: " << req.access_mode << "\n";
+        std::cout << "  conflict_free: " << req.conflict_free << "\n";
+        std::cout << "  reduction: " << req.reduction << "\n";
+        std::cout << "  numerical.mode: " << req.numerical_mode << "\n";
+        std::cout << "  effects.unknown_calls: "
+                  << (req.unknown_calls_allowed ? "true" : "false") << "\n";
+
+        std::cout << "\nEvidence budgets\n";
+        std::cout << "  max_inspected_elements: " << req.max_inspected_elements << "\n";
+        std::cout << "  max_certificate_bytes: " << req.max_certificate_bytes << "\n";
+
+        std::cout << "\nScheduling policy (profitability, not legality)\n";
+        std::cout << "  minimum_parallel_iterations: "
+                  << req.minimum_parallel_iterations << "\n";
+        std::cout << "  fallback: sequential\n";
+
+        const bool malformed_input = (pattern == "out_of_bounds");
+
+        // Phase 1+2+3+4: evidence, certificates, validation, leases, schedule.
+        const auto validation_start = Clock::now();
+        V5RunResult pipeline =
+            run_v5_pipeline(req, index, contract_result, generations);
+        const auto validation_end = Clock::now();
+        const double validation_ms =
+            milliseconds(validation_start, validation_end);
+
+        const std::size_t total_windows = pipeline.certs.size();
+        const bool rejected_region = pipeline.rejected_region;
+
+        long long conflict_free_windows = 0, atomic_windows = 0,
+                  sequential_windows = 0, unsafe_windows = 0;
+        long long conflict_free_iterations = 0, atomic_iterations = 0,
+                  sequential_iterations = 0, unsafe_iterations = 0;
+        long long bounds_proved = 0, bounds_disproved = 0, bounds_unknown = 0;
+        long long distinct_proved = 0, distinct_disproved = 0, distinct_unknown = 0;
+
+        for (std::size_t w = 0; w < total_windows; ++w) {
+            const auto& cert = pipeline.certs[w];
+            const long long iters = cert.window_end - cert.window_begin;
+            switch (cert.bounds_status) {
+                case EvidenceStatus::Proved: ++bounds_proved; break;
+                case EvidenceStatus::Disproved: ++bounds_disproved; break;
+                case EvidenceStatus::Unknown: ++bounds_unknown; break;
+            }
+            switch (cert.distinct_status) {
+                case EvidenceStatus::Proved: ++distinct_proved; break;
+                case EvidenceStatus::Disproved: ++distinct_disproved; break;
+                case EvidenceStatus::Unknown: ++distinct_unknown; break;
+            }
+            if (rejected_region) {
+                if (cert.bounds_status != EvidenceStatus::Proved) {
+                    ++unsafe_windows; unsafe_iterations += iters;
+                }
+                continue;
+            }
+            switch (pipeline.schedules[w].mode) {
+                case ScheduleMode::ConflictFreeParallel:
+                    ++conflict_free_windows; conflict_free_iterations += iters; break;
+                case ScheduleMode::AtomicParallel:
+                    ++atomic_windows; atomic_iterations += iters; break;
+                case ScheduleMode::Sequential:
+                    ++sequential_windows; sequential_iterations += iters; break;
+            }
+        }
+
+        bool application_work_started = false;
+        bool correct = true;
+        bool has_correctness_result = false;
+        double sequential_ms = 0.0, whole_loop_parallel_ms = 0.0, execution_ms = 0.0;
+
+        if (!rejected_region) {
+            if (!malformed_input) {
+                const auto s0 = Clock::now();
+                run_sequential(index, sequential_result);
+                const auto s1 = Clock::now();
+                sequential_ms = milliseconds(s0, s1);
+
+                if (pattern == "unique") {
+                    const auto p0 = Clock::now();
+                    run_parallel(index, parallel_result);
+                    const auto p1 = Clock::now();
+                    whole_loop_parallel_ms = milliseconds(p0, p1);
+                }
+            }
+
+            const auto e0 = Clock::now();
+            execute_region_v5(req, index, contract_result, pipeline.certs,
+                              pipeline.schedules, pipeline.leases, generations,
+                              application_work_started);
+            const auto e1 = Clock::now();
+            execution_ms = milliseconds(e0, e1);
+
+            if (!malformed_input) {
+                correct = (contract_result == sequential_result);
+                has_correctness_result = true;
+            }
+        }
+
+        const double total_ms = validation_ms + execution_ms;
+
+        std::cout << "\nContract-guided execution (V5 leases)\n";
+        std::cout << "Sequential execution time: " << sequential_ms << " ms\n";
+        if (pattern == "unique" && !rejected_region && !malformed_input) {
+            std::cout << "OpenMP whole-loop time: " << whole_loop_parallel_ms << " ms\n";
+            std::cout << "OpenMP whole-loop correct: "
+                      << (parallel_result == sequential_result ? "YES" : "NO") << "\n";
+        } else if (pattern != "unique") {
+            std::cout << "OpenMP whole-loop baseline: skipped "
+                         "(input contains cross-iteration conflicts)\n";
+        }
+
+        std::cout << "\nPhase separation\n";
+        std::cout << "Evidence + validation + lease time: " << validation_ms << " ms\n";
+        std::cout << "Execution time: " << execution_ms << " ms\n";
+        std::cout << "Total time: " << total_ms << " ms\n";
+        std::cout << "Inspection time: " << validation_ms << " ms\n";
+        std::cout << "Lease execution time: " << total_ms << " ms\n";
+
+        const double overhead_ms = total_ms - sequential_ms;
+        const double overhead_pct = sequential_ms > 0.0
+            ? (overhead_ms / sequential_ms) * 100.0 : 0.0;
+        std::cout << "Validation time per iteration: "
+                  << (N > 0 ? (validation_ms * 1000.0) / static_cast<double>(N) : 0.0) << " us\n";
+        std::cout << "Execution time per iteration: "
+                  << (N > 0 ? (execution_ms * 1000.0) / static_cast<double>(N) : 0.0) << " us\n";
+        std::cout << "Total contract time per iteration: "
+                  << (N > 0 ? (total_ms * 1000.0) / static_cast<double>(N) : 0.0) << " us\n";
+        std::cout << "Total contract overhead relative to sequential: " << overhead_ms << " ms\n";
+        std::cout << "Total contract overhead relative to sequential: " << overhead_pct << "%\n";
+
+        std::cout << "\nEvidence accounting\n";
+        std::cout << "Total windows: " << total_windows << "\n";
+        std::cout << "Bounds proved/disproved/unknown: " << bounds_proved << "/"
+                  << bounds_disproved << "/" << bounds_unknown << "\n";
+        std::cout << "Distinct proved/disproved/unknown: " << distinct_proved << "/"
+                  << distinct_disproved << "/" << distinct_unknown << "\n";
+        std::cout << "Certificates valid: "
+                  << (pipeline.certificates_valid ? "YES" : "NO") << "\n";
+
+        std::cout << "\nLease accounting\n";
+        std::cout << "Leases issued: " << pipeline.leases.issued << "\n";
+        std::cout << "Leases expired: " << pipeline.leases.expired << "\n";
+        std::cout << "Leases revoked: " << pipeline.leases.revoked << "\n";
+        std::cout << "Near-memory eligible windows (simulated matching): "
+                  << pipeline.near_memory_eligible_windows << "\n";
+
+        std::cout << "\nExecution decisions (after scheduling)\n";
+        std::cout << "Conflict-free parallel windows: " << conflict_free_windows << "\n";
+        std::cout << "Atomic reduction windows: " << atomic_windows << "\n";
+        std::cout << "Sequential windows: " << sequential_windows << "\n";
+        std::cout << "Unsafe windows: " << unsafe_windows << "\n";
+        std::cout << "Conflict-free iterations: " << conflict_free_iterations << "\n";
+        std::cout << "Atomic reduction iterations: " << atomic_iterations << "\n";
+        std::cout << "Sequential iterations: " << sequential_iterations << "\n";
+        std::cout << "Unsafe iterations: " << unsafe_iterations << "\n";
+        if (total_windows > 0) {
+            std::cout << "Conflict-free percentage: "
+                      << 100.0 * static_cast<double>(conflict_free_windows) /
+                         static_cast<double>(total_windows) << "%\n";
+        }
+        if (N > 0) {
+            std::cout << "Conflict-free iterations percentage: "
+                      << 100.0 * static_cast<double>(conflict_free_iterations) /
+                         static_cast<double>(N) << "%\n";
+            std::cout << "Atomic iterations percentage: "
+                      << 100.0 * static_cast<double>(atomic_iterations) /
+                         static_cast<double>(N) << "%\n";
+            std::cout << "Sequential iterations percentage: "
+                      << 100.0 * static_cast<double>(sequential_iterations) /
+                         static_cast<double>(N) << "%\n";
+        }
+
+        std::cout << "\nRejection status\n";
+        std::cout << "Rejected region: " << (rejected_region ? "YES" : "NO") << "\n";
+        std::cout << "Application work started: "
+                  << (application_work_started ? "YES" : "NO") << "\n";
+        std::cout << "application_work_started = "
+                  << (application_work_started ? "true" : "false") << "\n";
+        std::cout << "Rejected-region status: "
+                  << (rejected_region ? "REJECTED" : "ACCEPTED") << "\n";
+
+        if (rejected_region) {
+            std::cout << "Execution rejected safely before application computation.\n";
+            std::cout << "\nExperiment completed (safe rejection).\n";
+            return 0;
+        }
+        if (malformed_input && !rejected_region) {
+            std::cerr << "ERROR: malformed input was not rejected.\n";
+            return 2;
+        }
+
+        std::cout << "\nCorrectness\n";
+        std::cout << "Result correct: "
+                  << (has_correctness_result && correct ? "YES" : "NO") << "\n";
+        if (!has_correctness_result || !correct) {
+            std::cerr << "\nERROR: Results do not match!\n";
+            return 2;
+        }
+        std::cout << "\nExperiment completed successfully.\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+}
