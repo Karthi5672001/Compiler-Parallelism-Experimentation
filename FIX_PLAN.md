@@ -655,6 +655,79 @@ behind the same hardware gates.
   (no FP-reproducible port yet), cost terms calibrated in-container
   (bare-metal recalibration advisable), pipeline depth fixed at 2.
 
+## Stage 17 — Tier-3/4 extensions: FP parity, MLIR proofs, lowering spike, energy
+
+### 17.1 NVPTX FP-reproducible kernels (Tier-2 completion)
+
+- PTX ports of the Metal segmented FP design (`sl_fp_partial`,
+  `sl_fp_gather`, `sl_fp_tree_round`, `sl_fp_segment_finish`):
+  exact `float(work(i)) * 2^-10` partials, host-sorted
+  (destination, iteration) order, fixed pairwise tree rounds whose
+  association depends only on segment lengths. `--nvptx-fp-repro`
+  mirrors `--metal-fp-repro` (bitwise reproducible + tree-oracle
+  equal; naive OpenMP atomics 0/3). Two PTX bugs were found and
+  fixed via a stepwise Python isolation harness (stale address
+  register; partner index must be `gid+offset` in sorted layout).
+  `cvt.rn.f32.u64` rounding modifier is required by ptxas.
+
+### 17.2 PTX target floor and adaptive launch
+
+- Devices with CC 8.x load the same PTX text retargeted to
+  `sm_80` (all instructions used exist there); CC < 8.0 refused.
+  The sm_80 path is untested on hardware (no CC 8.x device here).
+- Block size adapts to the device thread limit via
+  `cuDeviceGetAttribute` (attr 1; attr 16 = SM count, recorded in
+  the backend description; both values verified empirically).
+
+### 17.3 MLIR dynamic alias proofs (Tier-3)
+
+- `affineRangesDisjoint` now also proves gaps that are
+  non-negative combinations of atoms known non-negative in valid
+  executions (values used directly as subview sizes, `memref.dim`
+  results) — e.g. gap `%sz` for [0,%sz) vs [2%sz,3%sz)
+  (`dynamic_gap_views.mlir`). Unrelated dynamic offsets still
+  refuse (`dynamic_unknown_views.mlir`).
+
+### 17.4 MLIR -> NVPTX lowering spike (Tier-3)
+
+- `mlir/tests/gpu_lowering_check.sh`: pass output -> stock MLIR
+  lowering (convert-scf-to-cf, convert-index/arith/func-to-llvm,
+  finalize-memref-to-llvm, reconcile) -> mlir-translate -> llc
+  nvptx64 reaches PTX with the SEML record embedded. Documented
+  limitation: the function is a host-loop `.func`, not a GPU
+  `.entry`; GPU-dialect outlining of the recognized region is the
+  remaining compiler step. The executor's embedded-PTX backend
+  remains the execution path.
+
+### 17.5 Energy (Tier-4, partial)
+
+- `--nvptx-energy`: NVML board-power probe (idle-baseline
+  subtracted) over a sustained conflict-free workload. RTX 5090 in
+  Docker: idle 56.6 W, active 101.7 W, 4.34 mJ/MB transferred,
+  86.9 mJ per million iterations. Container/DXG caveat applies.
+- `--nvptx-holdout` implemented; its refit was **rejected** on
+  held-out shapes (both fits ~80-90% error; reproducible outliers
+  at iters=262144/span=1M and 16384/16384 in the shim environment),
+  so the sweep-calibrated defaults stand pending bare-metal data.
+
+### 17.6 Deferred, with designs recorded
+
+- **Delta-buffer pattern** (`A[idx[i]] += B[i]`): needs the delta
+  load recognised in both passes, a delta input in the contract,
+  `ExecutionRequest` carrying the delta buffer, and kernel variants
+  consuming it in CPU/Metal/NVPTX backends — a cross-cutting change
+  to the executor data model, deliberately not rushed ahead of the
+  synthetic-`work(i)` path it would generalise.
+- **gem5**: scaffold and modelling plan in `scripts/gem5/README.md`
+  (vanilla gem5 SimObject for the staged device first; gem5-gpu
+  later). No gem5 build exists yet.
+- **Cross-process leases**: shared-memory lease table + epoch
+  broadcast sketch in `scripts/gem5/README.md`; needs a formal-model
+  interleaving extension before implementation.
+- **Vectorized kernels / FP frontend patterns**: contiguous-run
+  vector loads and fadd recognition are natural follow-ons once the
+  delta-buffer data model lands.
+
 ## Flaw → bug cross-reference (external analysis ↔ BUGS.md)
 
 | External analysis | BUGS.md entry | Status verified 2026-12-08 |

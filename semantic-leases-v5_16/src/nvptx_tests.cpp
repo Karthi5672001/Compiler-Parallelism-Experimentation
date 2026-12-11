@@ -30,6 +30,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 namespace {
@@ -519,6 +520,76 @@ void test_unsupported_modes_fail_closed(ExecutionBackend& nvptx) {
     }
 }
 
+void test_fp_reproducible() {
+    // Tree-mirror oracle (same association as the device kernels):
+    // gather partials in (destination, iteration) order, apply the
+    // fixed pairwise rounds, add segment totals to the initial
+    // values. Bitwise comparison, not tolerance.
+    const long long n = 4096;
+    const long long bins = 64;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] = static_cast<int>(i % bins);
+    }
+    std::vector<float> initial(static_cast<std::size_t>(bins));
+    for (long long i = 0; i < bins; ++i) {
+        initial[static_cast<std::size_t>(i)] =
+            100000.0f + static_cast<float>(i % 97) * 0.01f;
+    }
+    auto delta_of = [](long long i) {
+        return static_cast<float>(work(i, 1)) * 0.0009765625f;
+    };
+    std::vector<std::pair<int, long long>> pairs;
+    pairs.reserve(index.size());
+    for (long long i = 0; i < n; ++i) {
+        pairs.emplace_back(index[static_cast<std::size_t>(i)], i);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    std::vector<float> sorted_partials(static_cast<std::size_t>(n));
+    for (long long k = 0; k < n; ++k) {
+        sorted_partials[static_cast<std::size_t>(k)] =
+            delta_of(pairs[static_cast<std::size_t>(k)].second);
+    }
+    std::vector<float> oracle = initial;
+    for (long long start = 0; start < n;) {
+        long long end = start + 1;
+        while (end < n &&
+               pairs[static_cast<std::size_t>(end)].first ==
+                   pairs[static_cast<std::size_t>(start)].first) {
+            ++end;
+        }
+        const long long len = end - start;
+        for (long long offset = 1; offset < len; offset <<= 1) {
+            for (long long pos = 0; pos + offset < len; pos += 2 * offset) {
+                sorted_partials[static_cast<std::size_t>(start + pos)] +=
+                    sorted_partials[static_cast<std::size_t>(start + pos +
+                                                              offset)];
+            }
+        }
+        oracle[static_cast<std::size_t>(
+            pairs[static_cast<std::size_t>(start)].first)] +=
+            sorted_partials[static_cast<std::size_t>(start)];
+        start = end;
+    }
+    auto bitwise_equal = [](const std::vector<float>& a,
+                            const std::vector<float>& b) {
+        return a.size() == b.size() &&
+               std::memcmp(a.data(), b.data(),
+                           a.size() * sizeof(float)) == 0;
+    };
+
+    std::vector<float> result, again;
+    std::string why;
+    const bool ok = run_nvptx_fp_reproducible(index, initial, result, 1, why);
+    check(ok, "NVPTX FP reproducible run succeeds (" + why + ")");
+    check(ok && bitwise_equal(result, oracle),
+          "NVPTX FP result bitwise equals the tree oracle");
+    const bool ok2 =
+        run_nvptx_fp_reproducible(index, initial, again, 1, why);
+    check(ok2 && bitwise_equal(again, result),
+          "NVPTX FP result is bitwise reproducible across runs");
+}
+
 void test_invalid_span_fails_closed(ExecutionBackend& nvptx) {
     const std::vector<int> index = {0, 1};
     Data output(index.size(), 0);
@@ -588,6 +659,7 @@ int run_nvptx_tests() {
         test_pipelined_executor_region(*pipelined);
     }
     test_cost_aware_choice(*nvptx);
+    test_fp_reproducible();
     test_backend_stats();
     test_unsupported_modes_fail_closed(*nvptx);
     test_invalid_span_fails_closed(*nvptx);

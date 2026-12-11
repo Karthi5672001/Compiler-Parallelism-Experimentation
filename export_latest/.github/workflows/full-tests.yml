@@ -1,0 +1,39 @@
+name: full-tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux-llvm18:
+    name: Linux x86_64 (LLVM 18, CPU suite)
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            clang llvm llvm-dev libomp-dev nlohmann-json3-dev \
+            libmlir-18-dev mlir-18-tools \
+            make cmake ninja-build python3 git file
+
+      - name: Build LLVM plugin and run the runtime gate
+        run: |
+          bash scripts/build_llvm_plugin.sh
+          make -C semantic-leases-v5_16 gate
+
+      - name: Build the MLIR driver
+        run: |
+          cmake -S mlir -B mlir/build -G Ninja \
+            -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir \
+            -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm
+          cmake --build mlir/build --target semantic-leases-opt -j
+
+      - name: Full test suite (LLVM + MLIR + equivalence + end-to-end)
+        run: bash tests/run_tests.sh
+
+      - name: NVPTX tests SKIP cleanly without a GPU
+        run: ./semantic-leases-v5_16/contract_test --nvptx-tests

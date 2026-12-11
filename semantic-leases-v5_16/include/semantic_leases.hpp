@@ -840,6 +840,17 @@ bool query_nvptx_backend_stats(ExecutionBackend* backend,
                                NvptxBackendStats& out);
 // Human-readable device name for test/report output (empty if none).
 std::string nvptx_backend_description();
+// Tier-4 parity: reproducible floating-point indirect update on
+// NVPTX. Computes A[dest] += float(work(i)) * 2^-10 with the same
+// fixed association as the Metal path (per-destination pairwise
+// tree over iteration order), so results are bitwise reproducible
+// across runs and oracle-equal. Operates on float arrays directly;
+// returns false with `why` when NVPTX is unavailable (why is then
+// prefixed "NVPTX backend unavailable") or the input is invalid.
+bool run_nvptx_fp_reproducible(const std::vector<int>& index,
+                               const std::vector<float>& initial,
+                               std::vector<float>& result,
+                               int work_scale, std::string& why);
 
 // V7.0: mechanism-choice accounting for accelerator dispatch. The
 // executor increments this when an accelerator slot (conflict_free /
@@ -1146,6 +1157,7 @@ int run_metal_tests();
 // NVPTX conflict-free backend tests (hardware opt-in; SKIP + exit 0
 // when no suitable GPU/libcuda is available).
 int run_nvptx_tests();
+int run_nvptx_fp_repro(long long N);
 int run_metal_sweep();
 int run_nvptx_sweep();
 int run_metal_fp_repro(long long N);
@@ -1153,6 +1165,9 @@ int run_real_kernels(const std::string& contract_filename, long long N,
                      const CostModel& model);
 int run_metal_holdout(const CostModel& model);
 int run_nvptx_holdout(const CostModel& model);
+// NVML board-power energy probe for NVPTX execution (Linux only;
+// SKIP + exit 0 without libnvidia-ml or a GPU).
+int run_nvptx_energy();
 int run_pe_cores();
 
 // V5.13 experiments.

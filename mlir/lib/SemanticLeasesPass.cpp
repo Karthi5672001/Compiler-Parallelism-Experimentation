@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <string>
 
 using namespace mlir;
@@ -581,10 +582,13 @@ bool rangesDisjoint(const StaticMemrefRange &a, const StaticMemrefRange &b) {
 // Dynamic-offset ranges (loose end): affine expressions over SSA
 // index values for subview offsets/sizes, composed through the
 // same view chain as the static analysis. Disjointness is proven
-// only when the gap expression is identically zero (adjacent
-// ranges) or a non-negative constant -- both sound for every
-// assignment to the symbolic values, no sign assumptions needed.
-// Strides must still be static constants; everything else bails.
+// when the gap expression is identically zero (adjacent ranges), a
+// non-negative constant, or a non-negative combination of atoms
+// known non-negative in valid executions (a value used directly as
+// a subview size, or a memref.dim result) with a non-negative
+// constant -- sound for every assignment, no further sign
+// assumptions. Strides must still be static constants; everything
+// else bails.
 struct AffineExpr {
   struct ValueLess {
     bool operator()(Value a, Value b) const { return a.getImpl() < b.getImpl(); }
@@ -667,6 +671,10 @@ std::optional<AffineExpr> affineOf(Value value) {
 struct AffineRange {
   AffineExpr begin;  // first accessed element (hull)
   AffineExpr end;    // one past the last accessed element (hull)
+  // Atoms proven non-negative in valid executions: a value used
+  // directly as a subview size (single-atom size expression), or a
+  // memref.dim result. Used to prove symbolic gaps >= 0.
+  std::set<Value, AffineExpr::ValueLess> nonNegativeAtoms;
 };
 
 std::optional<AffineRange> affineMemrefRange(Value value) {
@@ -734,14 +742,39 @@ std::optional<AffineRange> affineMemrefRange(Value value) {
   end += sizeExpr->scaled(strideProd);
   end.constant += (1 - strideProd);
   range.end = end;
+  if (sizeExpr->terms.size() == 1 &&
+      sizeExpr->terms.begin()->second == 1) {
+    range.nonNegativeAtoms.insert(sizeExpr->terms.begin()->first);
+  }
+  for (const auto& [atom, coeff] : sizeExpr->terms) {
+    (void)coeff;
+    if (atom.getDefiningOp<memref::DimOp>()) {
+      range.nonNegativeAtoms.insert(atom);
+    }
+  }
   return range;
 }
 
 bool affineRangesDisjoint(const AffineRange& a, const AffineRange& b) {
   const AffineExpr gap1 = b.begin - a.end;
   const AffineExpr gap2 = a.begin - b.end;
+  // gap >= 0 for all assignments when its constant is non-negative
+  // and every symbolic term has a positive coefficient on an atom
+  // proven non-negative (direct size atoms / memref.dim results).
+  auto provablyNonNegative = [&](const AffineExpr& gap) {
+    if (gap.constant < 0) return false;
+    for (const auto& [atom, coeff] : gap.terms) {
+      if (coeff <= 0) return false;
+      if (!a.nonNegativeAtoms.count(atom) &&
+          !b.nonNegativeAtoms.count(atom)) {
+        return false;
+      }
+    }
+    return true;
+  };
   return gap1.isZero() || gap2.isZero() ||
-         gap1.isConstantNonNegative() || gap2.isConstantNonNegative();
+         gap1.isConstantNonNegative() || gap2.isConstantNonNegative() ||
+         provablyNonNegative(gap1) || provablyNonNegative(gap2);
 }
 
 // Strip index-width conversions that do not change the address. Used to

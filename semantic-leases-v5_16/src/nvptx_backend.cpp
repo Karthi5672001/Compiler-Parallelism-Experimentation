@@ -84,6 +84,11 @@ using PFN_cuDeviceGetCount = CUresult (*)(int*);
 using PFN_cuDeviceGet = CUresult (*)(CUdevice*, int);
 using PFN_cuDeviceGetName = CUresult (*)(char*, int, CUdevice);
 using PFN_cuDeviceComputeCapability = CUresult (*)(int*, int*, CUdevice);
+// CUdevice_attribute values used here (verified against libcuda on
+// an RTX 5090: attr 1 -> 1024 max threads/block, attr 16 -> 170 SMs).
+using PFN_cuDeviceGetAttribute = CUresult (*)(int*, int, CUdevice);
+constexpr int kCuDeviceAttributeMaxThreadsPerBlock = 1;
+constexpr int kCuDeviceAttributeMultiprocessorCount = 16;
 using PFN_cuDevicePrimaryCtxRetain = CUresult (*)(CUcontext*, CUdevice);
 using PFN_cuDevicePrimaryCtxRelease = CUresult (*)(CUdevice);
 using PFN_cuCtxSetCurrent = CUresult (*)(CUcontext);
@@ -118,6 +123,7 @@ struct DriverApi {
     PFN_cuDeviceGet cuDeviceGet = nullptr;
     PFN_cuDeviceGetName cuDeviceGetName = nullptr;
     PFN_cuDeviceComputeCapability cuDeviceComputeCapability = nullptr;
+    PFN_cuDeviceGetAttribute cuDeviceGetAttribute = nullptr;
     PFN_cuDevicePrimaryCtxRetain cuDevicePrimaryCtxRetain = nullptr;
     PFN_cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease = nullptr;
     PFN_cuCtxSetCurrent cuCtxSetCurrent = nullptr;
@@ -163,6 +169,8 @@ struct DriverApi {
         ok = load("cuDeviceGetName", cuDeviceGetName) && ok;
         ok = load("cuDeviceComputeCapability",
                   cuDeviceComputeCapability) && ok;
+        // Adaptive launch configuration only; tolerate absence.
+        load("cuDeviceGetAttribute", cuDeviceGetAttribute);
         ok = load("cuDevicePrimaryCtxRetain", cuDevicePrimaryCtxRetain) && ok;
         // Release is cleanup-only; tolerate its absence.
         load("cuDevicePrimaryCtxRelease", cuDevicePrimaryCtxRelease);
@@ -725,6 +733,313 @@ DONE:
 }
 )PTX";
 
+// FP-reproducible kernels (Tier-4 parity with the Metal path):
+// per-iteration partials float(work(i)) * 2^-10 (exact scaling, no
+// FMA contraction divergence), gathered into (destination,
+// iteration) order by the host, reduced by fixed-shape pairwise
+// tree rounds whose association depends only on segment lengths,
+// then added into the output by a segment-finish kernel. Bitwise
+// reproducible across runs/thread counts and oracle-equal.
+const char* kNvptxFpKernelSource = R"PTX(
+.version 8.0
+.target sm_90
+.address_size 64
+
+.visible .entry sl_fp_partial(
+    .param .u64 p_partials,
+    .param .u32 p_work_scale,
+    .param .u32 p_count)
+{
+    .reg .u32 %r_tid;
+    .reg .u32 %r_cta;
+    .reg .u32 %r_nt;
+    .reg .u32 %r_gid;
+    .reg .u32 %r_count;
+    .reg .u32 %r_scale;
+    .reg .u32 %r_iters;
+    .reg .u32 %r_twenty;
+    .reg .u32 %r_k;
+    .reg .u32 %r_shift;
+    .reg .b32 %r_sbits;
+    .reg .f32 %r_f;
+    .reg .f32 %r_scale_f;
+    .reg .f32 %r_val;
+    .reg .u64 %r_partials;
+    .reg .u64 %r_gid64;
+    .reg .u64 %r_four;
+    .reg .u64 %r_addr;
+    .reg .u64 %r_x;
+    .reg .u64 %r_tmp;
+    .reg .u64 %r_delta;
+    .reg .u64 %r_mul;
+    .reg .u64 %r_add;
+    .reg .u64 %r_mask;
+    .reg .pred %r_pred;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_cta, %ctaid.x;
+    mov.u32 %r_nt, %ntid.x;
+    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
+
+    ld.param.u32 %r_count, [p_count];
+    setp.ge.u32 %r_pred, %r_gid, %r_count;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_partials, [p_partials];
+    ld.param.u32 %r_scale, [p_work_scale];
+
+    cvt.u64.u32 %r_x, %r_gid;
+    add.u64 %r_x, %r_x, 1;
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_add, 1013904223;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+    mov.u32 %r_k, 0;
+WORK_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_iters;
+    @%r_pred bra WORK_DONE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_add;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_k, %r_k, 1;
+    bra WORK_LOOP;
+WORK_DONE:
+    and.b64 %r_delta, %r_x, %r_mask;
+    cvt.rn.f32.u64 %r_f, %r_delta;
+    mov.b32 %r_sbits, 0x3a800000;
+    mov.f32 %r_scale_f, %r_sbits;
+    mul.f32 %r_val, %r_f, %r_scale_f;
+
+    cvt.u64.u32 %r_gid64, %r_gid;
+    mov.u64 %r_four, 4;
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_partials, %r_addr;
+    st.global.f32 [%r_addr], %r_val;
+
+DONE:
+    ret;
+}
+
+.visible .entry sl_fp_gather(
+    .param .u64 p_order,
+    .param .u64 p_partials,
+    .param .u64 p_sorted,
+    .param .u32 p_count)
+{
+    .reg .u32 %r_tid;
+    .reg .u32 %r_cta;
+    .reg .u32 %r_nt;
+    .reg .u32 %r_gid;
+    .reg .u32 %r_count;
+    .reg .u32 %r_ord;
+    .reg .f32 %r_val;
+    .reg .u64 %r_order;
+    .reg .u64 %r_partials;
+    .reg .u64 %r_sorted;
+    .reg .u64 %r_gid64;
+    .reg .u64 %r_ord64;
+    .reg .u64 %r_four;
+    .reg .u64 %r_addr;
+    .reg .pred %r_pred;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_cta, %ctaid.x;
+    mov.u32 %r_nt, %ntid.x;
+    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
+
+    ld.param.u32 %r_count, [p_count];
+    setp.ge.u32 %r_pred, %r_gid, %r_count;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_order, [p_order];
+    ld.param.u64 %r_partials, [p_partials];
+    ld.param.u64 %r_sorted, [p_sorted];
+
+    cvt.u64.u32 %r_gid64, %r_gid;
+    mov.u64 %r_four, 4;
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_order, %r_addr;
+    ld.global.u32 %r_ord, [%r_addr];
+    cvt.u64.u32 %r_ord64, %r_ord;
+    mul.lo.u64 %r_addr, %r_ord64, %r_four;
+    add.u64 %r_addr, %r_partials, %r_addr;
+    ld.global.f32 %r_val, [%r_addr];
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_sorted, %r_addr;
+    st.global.f32 [%r_addr], %r_val;
+
+DONE:
+    ret;
+}
+
+.visible .entry sl_fp_tree_round(
+    .param .u64 p_in,
+    .param .u64 p_out,
+    .param .u64 p_seg_of,
+    .param .u64 p_pos,
+    .param .u64 p_lens,
+    .param .u32 p_offset,
+    .param .u32 p_count)
+{
+    .reg .u32 %r_tid;
+    .reg .u32 %r_cta;
+    .reg .u32 %r_nt;
+    .reg .u32 %r_gid;
+    .reg .u32 %r_count;
+    .reg .u32 %r_offset;
+    .reg .u32 %r_seg;
+    .reg .u32 %r_pos;
+    .reg .u32 %r_len;
+    .reg .u32 %r_two_off;
+    .reg .u32 %r_two;
+    .reg .u32 %r_rem;
+    .reg .u32 %r_sum;
+    .reg .f32 %r_a;
+    .reg .f32 %r_b;
+    .reg .u64 %r_in;
+    .reg .u64 %r_out;
+    .reg .u64 %r_seg_of;
+    .reg .u64 %r_pos_base;
+    .reg .u64 %r_lens;
+    .reg .u64 %r_gid64;
+    .reg .u64 %r_seg64;
+    .reg .u64 %r_four;
+    .reg .u64 %r_addr;
+    .reg .pred %r_pred;
+    .reg .pred %r_pred2;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_cta, %ctaid.x;
+    mov.u32 %r_nt, %ntid.x;
+    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
+
+    ld.param.u32 %r_count, [p_count];
+    setp.ge.u32 %r_pred, %r_gid, %r_count;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_in, [p_in];
+    ld.param.u64 %r_out, [p_out];
+    ld.param.u64 %r_seg_of, [p_seg_of];
+    ld.param.u64 %r_pos_base, [p_pos];
+    ld.param.u64 %r_lens, [p_lens];
+    ld.param.u32 %r_offset, [p_offset];
+
+    cvt.u64.u32 %r_gid64, %r_gid;
+    mov.u64 %r_four, 4;
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_seg_of, %r_addr;
+    ld.global.u32 %r_seg, [%r_addr];
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_pos_base, %r_addr;
+    ld.global.u32 %r_pos, [%r_addr];
+    cvt.u64.u32 %r_seg64, %r_seg;
+    mul.lo.u64 %r_addr, %r_seg64, %r_four;
+    add.u64 %r_addr, %r_lens, %r_addr;
+    ld.global.u32 %r_len, [%r_addr];
+
+    mov.u32 %r_two, 2;
+    mul.lo.u32 %r_two_off, %r_offset, %r_two;
+    rem.u32 %r_rem, %r_pos, %r_two_off;
+    setp.eq.u32 %r_pred, %r_rem, 0;
+    add.u32 %r_sum, %r_pos, %r_offset;
+    setp.lt.u32 %r_pred2, %r_sum, %r_len;
+    and.pred %r_pred, %r_pred, %r_pred2;
+    @!%r_pred bra COPY_ONLY;
+
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_in, %r_addr;
+    ld.global.f32 %r_a, [%r_addr];
+    // Partner element: in the sorted layout segment elements are
+    // contiguous and gid == seg_start + pos, so the element at
+    // (pos + offset) within this segment sits at gid + offset.
+    cvt.u64.u32 %r_seg64, %r_offset;
+    add.u64 %r_seg64, %r_gid64, %r_seg64;
+    mul.lo.u64 %r_addr, %r_seg64, %r_four;
+    add.u64 %r_addr, %r_in, %r_addr;
+    ld.global.f32 %r_b, [%r_addr];
+    add.f32 %r_a, %r_a, %r_b;
+    bra STORE;
+COPY_ONLY:
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_in, %r_addr;
+    ld.global.f32 %r_a, [%r_addr];
+STORE:
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_out, %r_addr;
+    st.global.f32 [%r_addr], %r_a;
+
+DONE:
+    ret;
+}
+
+.visible .entry sl_fp_segment_finish(
+    .param .u64 p_keys,
+    .param .u64 p_totals,
+    .param .u64 p_starts,
+    .param .u64 p_output,
+    .param .u32 p_segments)
+{
+    .reg .u32 %r_tid;
+    .reg .u32 %r_cta;
+    .reg .u32 %r_nt;
+    .reg .u32 %r_gid;
+    .reg .u32 %r_segments;
+    .reg .u32 %r_start;
+    .reg .f32 %r_tot;
+    .reg .f32 %r_out;
+    .reg .u64 %r_keys;
+    .reg .u64 %r_totals;
+    .reg .u64 %r_starts;
+    .reg .u64 %r_output;
+    .reg .u64 %r_gid64;
+    .reg .u64 %r_start64;
+    .reg .u64 %r_key;
+    .reg .u64 %r_four;
+    .reg .u64 %r_eight;
+    .reg .u64 %r_addr;
+    .reg .pred %r_pred;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_cta, %ctaid.x;
+    mov.u32 %r_nt, %ntid.x;
+    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
+
+    ld.param.u32 %r_segments, [p_segments];
+    setp.ge.u32 %r_pred, %r_gid, %r_segments;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_keys, [p_keys];
+    ld.param.u64 %r_totals, [p_totals];
+    ld.param.u64 %r_starts, [p_starts];
+    ld.param.u64 %r_output, [p_output];
+
+    cvt.u64.u32 %r_gid64, %r_gid;
+    mov.u64 %r_eight, 8;
+    mul.lo.u64 %r_addr, %r_gid64, %r_eight;
+    add.u64 %r_addr, %r_keys, %r_addr;
+    ld.global.u64 %r_key, [%r_addr];
+    mov.u64 %r_four, 4;
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_starts, %r_addr;
+    ld.global.u32 %r_start, [%r_addr];
+    cvt.u64.u32 %r_start64, %r_start;
+    mul.lo.u64 %r_addr, %r_start64, %r_four;
+    add.u64 %r_addr, %r_totals, %r_addr;
+    ld.global.f32 %r_tot, [%r_addr];
+    mul.lo.u64 %r_addr, %r_key, %r_four;
+    add.u64 %r_addr, %r_output, %r_addr;
+    ld.global.f32 %r_out, [%r_addr];
+    add.f32 %r_out, %r_out, %r_tot;
+    st.global.f32 [%r_addr], %r_out;
+
+DONE:
+    ret;
+}
+)PTX";
+
 std::string g_nvptx_description;
 
 struct ResolvedNvptxRequest {
@@ -815,7 +1130,8 @@ public:
 
     NvptxBackend(DriverApi api, CUmodule module, Kernels kernels,
                  std::vector<CUstream> streams, CUdevice device,
-                 bool use_managed, ComponentKind kind)
+                 bool use_managed, ComponentKind kind,
+                 unsigned int block_size)
         : api_(std::move(api)),
           module_(module),
           kernels_(kernels),
@@ -823,6 +1139,7 @@ public:
           device_(device),
           use_managed_(use_managed),
           kind_(kind),
+          block_size_(block_size),
           cpu_component_(make_cpu_component()),
           near_memory_component_(make_near_memory_component()) {}
 
@@ -1268,10 +1585,10 @@ private:
 
     CUresult launch(CUfunction kernel, long long items, CUstream stream,
                     void** args) {
-        const unsigned int grid =
-            static_cast<unsigned int>((items + 255) / 256);
-        return api_.cuLaunchKernel(kernel, grid, 1, 1, 256, 1, 1, 0, stream,
-                                   args, nullptr);
+        const unsigned int grid = static_cast<unsigned int>(
+            (items + block_size_ - 1) / block_size_);
+        return api_.cuLaunchKernel(kernel, grid, 1, 1, block_size_, 1, 1, 0,
+                                   stream, args, nullptr);
     }
 
     bool alloc_buffer(std::size_t bytes, CUdeviceptr& ptr,
@@ -1475,6 +1792,7 @@ private:
     CUdevice device_ = 0;
     bool use_managed_ = false;
     ComponentKind kind_ = ComponentKind::CpuClass;
+    unsigned int block_size_ = 256;
     Component cpu_component_;
     Component near_memory_component_;
     std::deque<BufferSet> pool_;
@@ -1488,6 +1806,10 @@ private:
 };
 
 using BackendKind = NvptxBackend::ComponentKind;
+
+// Defined after the factory below; declared here so the factory can
+// select the sm_80 PTX variant for CC 8.x devices.
+std::string select_ptx_source(const char* text, int device_major);
 
 std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
     BackendKind kind, unsigned int stream_count, std::string& why) {
@@ -1521,11 +1843,32 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
     api.cuDeviceGetName(name, static_cast<int>(sizeof(name)), device);
     int major = 0, minor = 0;
     api.cuDeviceComputeCapability(&major, &minor, device);
-    if (major < 9) {
-        return fail("NVPTX backend requires compute capability >= 9.0 "
-                    "for the embedded sm_90 PTX (device is " +
+    if (major < 8) {
+        return fail("NVPTX backend requires compute capability >= 8.0 "
+                    "for the embedded PTX (device is " +
                     std::to_string(major) + "." + std::to_string(minor) +
                     ")");
+    }
+
+    // Device-adaptive launch configuration: block size capped by
+    // the device's per-block thread limit (256 unless the device
+    // allows fewer); SM count recorded for the description.
+    unsigned int block_size = 256;
+    int sm_count = 0;
+    if (api.cuDeviceGetAttribute) {
+        int value = 0;
+        if (api.cuDeviceGetAttribute(
+                &value, kCuDeviceAttributeMaxThreadsPerBlock,
+                device) == kCudaSuccess &&
+            value >= 32) {
+            block_size =
+                static_cast<unsigned int>(std::min(value, 256));
+        }
+        if (api.cuDeviceGetAttribute(
+                &value, kCuDeviceAttributeMultiprocessorCount,
+                device) == kCudaSuccess) {
+            sm_count = value;
+        }
     }
 
     CUcontext context = nullptr;
@@ -1546,7 +1889,9 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
     int options[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
     void* values[] = {log_buffer, &log_bytes};
     CUmodule module = nullptr;
-    r = api.cuModuleLoadDataEx(&module, kNvptxKernelSource, 2, options,
+    const std::string ptx_source =
+        select_ptx_source(kNvptxKernelSource, major);
+    r = api.cuModuleLoadDataEx(&module, ptx_source.c_str(), 2, options,
                                values);
     if (r != kCudaSuccess) {
         std::string text = "NVPTX module load (JIT) failed: " +
@@ -1605,10 +1950,30 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                           std::to_string(major) + "." +
                           std::to_string(minor) + ", " +
                           (use_managed ? "managed" : "device") +
-                          " allocations)";
+                          " allocations" +
+                          (sm_count > 0
+                               ? ", " + std::to_string(sm_count) + " SMs"
+                               : std::string()) +
+                          ")";
     return std::unique_ptr<ExecutionBackend>(new NvptxBackend(
         std::move(api), module, kernels, std::move(streams), device,
-        use_managed, kind));
+        use_managed, kind, block_size));
+}
+
+// The embedded PTX targets sm_90 (compute capability 9.0). For
+// CC 8.x devices the same PTX text is retargeted to sm_80 at load
+// time (all instructions used are available there); the host driver
+// JIT-compiles either form to the device architecture.
+std::string select_ptx_source(const char* text, int device_major) {
+    std::string source(text);
+    if (device_major == 8) {
+        const std::string from = ".target sm_90";
+        const std::size_t at = source.find(from);
+        if (at != std::string::npos) {
+            source.replace(at, from.size(), ".target sm_80");
+        }
+    }
+    return source;
 }
 
 }  // namespace
@@ -1643,6 +2008,319 @@ std::string nvptx_backend_description() {
     return g_nvptx_description;
 }
 
+// Reproducible FP indirect update (mirrors
+// run_metal_fp_reproducible in metal_backend.mm): partials are
+// gathered into (destination, iteration) order and reduced by
+// fixed-shape pairwise tree rounds on device, so the association --
+// and every rounded result -- depends only on segment lengths.
+bool run_nvptx_fp_reproducible(const std::vector<int>& index,
+                               const std::vector<float>& initial,
+                               std::vector<float>& result, int work_scale,
+                               std::string& why) {
+    if (initial.empty()) {
+        why = "FP reproducible run has an empty output buffer";
+        return false;
+    }
+    result = initial;
+    if (index.empty()) {
+        why.clear();
+        return true;
+    }
+    if (index.size() > 0xffffffffULL) {
+        why = "FP reproducible run exceeds the 32-bit dispatch limit";
+        return false;
+    }
+    long long dest_min = static_cast<long long>(initial.size());
+    long long dest_max = -1;
+    for (int dest : index) {
+        if (dest < 0 ||
+            dest >= static_cast<long long>(initial.size())) {
+            why = "FP reproducible destination outside the output";
+            return false;
+        }
+        dest_min = std::min(dest_min, static_cast<long long>(dest));
+        dest_max = std::max(dest_max, static_cast<long long>(dest));
+    }
+    const long long span = dest_max - dest_min + 1;
+
+    // Canonical order: sort (destination, iteration) pairs so each
+    // destination's slice is summed in iteration order.
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> pairs;
+    pairs.reserve(index.size());
+    for (std::size_t i = 0; i < index.size(); ++i) {
+        pairs.emplace_back(
+            static_cast<std::uint64_t>(index[i] - dest_min),
+            static_cast<std::uint32_t>(i));
+    }
+    std::sort(pairs.begin(), pairs.end());
+    std::vector<std::uint64_t> keys;
+    std::vector<std::uint32_t> order;
+    std::vector<std::uint32_t> seg_starts;
+    std::vector<std::uint32_t> seg_of;
+    std::vector<std::uint32_t> pos_in_seg;
+    std::vector<std::uint32_t> seg_lens;
+    order.reserve(pairs.size());
+    seg_of.reserve(pairs.size());
+    pos_in_seg.reserve(pairs.size());
+    for (const auto& [dest, iter] : pairs) {
+        if (keys.empty() || keys.back() != dest) {
+            keys.push_back(dest);
+            seg_starts.push_back(static_cast<std::uint32_t>(order.size()));
+            seg_lens.push_back(0);
+        }
+        seg_of.push_back(static_cast<std::uint32_t>(keys.size() - 1));
+        pos_in_seg.push_back(seg_lens.back());
+        ++seg_lens.back();
+        order.push_back(iter);
+    }
+    seg_starts.push_back(static_cast<std::uint32_t>(order.size()));
+    std::uint32_t max_segment = 0;
+    for (std::uint32_t len : seg_lens) {
+        max_segment = std::max(max_segment, len);
+    }
+
+    DriverApi api;
+    if (!api.load_all(why)) {
+        why = "NVPTX backend unavailable: " + why;
+        return false;
+    }
+    CUmodule module = nullptr;
+    CUstream stream = nullptr;
+    CUdevice device = 0;
+    std::vector<CUdeviceptr> allocs;
+    auto cleanup = [&]() {
+        if (api.cuMemFree) {
+            for (CUdeviceptr ptr : allocs) {
+                if (ptr) api.cuMemFree(ptr);
+            }
+        }
+        allocs.clear();
+        if (api.cuStreamDestroy && stream) api.cuStreamDestroy(stream);
+        stream = nullptr;
+        if (api.cuModuleUnload && module) api.cuModuleUnload(module);
+        module = nullptr;
+        if (api.cuDevicePrimaryCtxRelease) {
+            api.cuDevicePrimaryCtxRelease(device);
+        }
+        api.close();
+    };
+    auto fail = [&](const std::string& text) {
+        why = text;
+        cleanup();
+        return false;
+    };
+
+    CUresult r = api.cuInit(0);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP cuInit failed: " + api.error_string(r));
+    }
+    int device_count = 0;
+    r = api.cuDeviceGetCount(&device_count);
+    if (r != kCudaSuccess || device_count < 1) {
+        return fail("NVPTX FP: no CUDA device visible");
+    }
+    r = api.cuDeviceGet(&device, 0);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP cuDeviceGet failed: " + api.error_string(r));
+    }
+    int major = 0, minor = 0;
+    api.cuDeviceComputeCapability(&major, &minor, device);
+    if (major < 8) {
+        return fail("NVPTX FP requires compute capability >= 8.0 "
+                    "(device is " +
+                    std::to_string(major) + "." + std::to_string(minor) +
+                    ")");
+    }
+    CUcontext context = nullptr;
+    r = api.cuDevicePrimaryCtxRetain(&context, device);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP context retain failed: " +
+                    api.error_string(r));
+    }
+    r = api.cuCtxSetCurrent(context);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP context set failed: " + api.error_string(r));
+    }
+
+    const std::string ptx_source =
+        select_ptx_source(kNvptxFpKernelSource, major);
+    char log_buffer[8192] = {};
+    unsigned int log_bytes = sizeof(log_buffer);
+    int options[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
+    void* values[] = {log_buffer, &log_bytes};
+    r = api.cuModuleLoadDataEx(&module, ptx_source.c_str(), 2, options,
+                               values);
+    if (r != kCudaSuccess) {
+        std::string text = "NVPTX FP module load (JIT) failed: " +
+                           api.error_string(r);
+        if (log_buffer[0] != '\0') {
+            text += ": ";
+            text += log_buffer;
+        }
+        return fail(text);
+    }
+    CUfunction fp_partial = nullptr, fp_gather = nullptr, fp_tree = nullptr,
+               fp_finish = nullptr;
+    const struct {
+        const char* name;
+        CUfunction* slot;
+    } fp_table[] = {{"sl_fp_partial", &fp_partial},
+                    {"sl_fp_gather", &fp_gather},
+                    {"sl_fp_tree_round", &fp_tree},
+                    {"sl_fp_segment_finish", &fp_finish}};
+    for (const auto& entry : fp_table) {
+        r = api.cuModuleGetFunction(entry.slot, module, entry.name);
+        if (r != kCudaSuccess) {
+            return fail(std::string("NVPTX FP kernel lookup failed for ") +
+                        entry.name + ": " + api.error_string(r));
+        }
+    }
+    r = api.cuStreamCreate(&stream, kCuStreamNonBlocking);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP stream creation failed: " +
+                    api.error_string(r));
+    }
+
+    bool use_managed = true;
+    CUdeviceptr probe_ptr = 0;
+    if (api.cuMemAlloc(&probe_ptr, 8) == kCudaSuccess) {
+        use_managed = false;
+        if (api.cuMemFree) api.cuMemFree(probe_ptr);
+    }
+    auto alloc = [&](std::size_t bytes, CUdeviceptr& ptr) {
+        if (use_managed) {
+            void* managed = nullptr;
+            r = api.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal,
+                                      0);
+            ptr = reinterpret_cast<CUdeviceptr>(managed);
+        } else {
+            r = api.cuMemAlloc(&ptr, bytes);
+        }
+        if (r == kCudaSuccess) allocs.push_back(ptr);
+        return r;
+    };
+    auto copy_in = [&](CUdeviceptr dst, const void* src, std::size_t bytes) {
+        if (use_managed) {
+            std::memcpy(reinterpret_cast<void*>(dst), src, bytes);
+            return kCudaSuccess;
+        }
+        return api.cuMemcpyHtoDAsync(dst, src, bytes, stream);
+    };
+    auto launch = [&](CUfunction kernel, long long items, void** args) {
+        const unsigned int grid =
+            static_cast<unsigned int>((items + 255) / 256);
+        return api.cuLaunchKernel(kernel, grid, 1, 1, 256, 1, 1, 0, stream,
+                                  args, nullptr);
+    };
+
+    const std::size_t count = index.size();
+    CUdeviceptr d_partials = 0, d_order = 0, d_keys = 0, d_starts = 0,
+                d_output = 0, d_sorted_a = 0, d_sorted_b = 0, d_seg_of = 0,
+                d_pos = 0, d_lens = 0;
+    const struct {
+        std::size_t bytes;
+        CUdeviceptr* slot;
+    } alloc_table[] = {
+        {count * sizeof(float), &d_partials},
+        {count * sizeof(std::uint32_t), &d_order},
+        {keys.size() * sizeof(std::uint64_t), &d_keys},
+        {seg_starts.size() * sizeof(std::uint32_t), &d_starts},
+        {static_cast<std::size_t>(span) * sizeof(float), &d_output},
+        {count * sizeof(float), &d_sorted_a},
+        {count * sizeof(float), &d_sorted_b},
+        {count * sizeof(std::uint32_t), &d_seg_of},
+        {count * sizeof(std::uint32_t), &d_pos},
+        {keys.size() * sizeof(std::uint32_t), &d_lens},
+    };
+    for (const auto& entry : alloc_table) {
+        r = alloc(entry.bytes, *entry.slot);
+        if (r != kCudaSuccess) {
+            return fail("NVPTX FP buffer allocation failed: " +
+                        api.error_string(r));
+        }
+    }
+
+    r = copy_in(d_order, order.data(), order.size() * sizeof(std::uint32_t));
+    if (r == kCudaSuccess) {
+        r = copy_in(d_keys, keys.data(), keys.size() * sizeof(std::uint64_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_starts, seg_starts.data(),
+                    seg_starts.size() * sizeof(std::uint32_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_seg_of, seg_of.data(),
+                    seg_of.size() * sizeof(std::uint32_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_pos, pos_in_seg.data(),
+                    pos_in_seg.size() * sizeof(std::uint32_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_lens, seg_lens.data(),
+                    seg_lens.size() * sizeof(std::uint32_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_output, initial.data() + dest_min,
+                    static_cast<std::size_t>(span) * sizeof(float));
+    }
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP copy-in failed: " + api.error_string(r));
+    }
+
+    std::uint32_t gpu_work_scale =
+        static_cast<std::uint32_t>(std::max(0, work_scale));
+    std::uint32_t gpu_count = static_cast<std::uint32_t>(count);
+    std::uint32_t gpu_segments = static_cast<std::uint32_t>(keys.size());
+    {
+        void* args[] = {&d_partials, &gpu_work_scale, &gpu_count};
+        r = launch(fp_partial, static_cast<long long>(count), args);
+    }
+    if (r == kCudaSuccess) {
+        void* args[] = {&d_order, &d_partials, &d_sorted_a, &gpu_count};
+        r = launch(fp_gather, static_cast<long long>(count), args);
+    }
+    CUdeviceptr current = d_sorted_a;
+    CUdeviceptr next_buffer = d_sorted_b;
+    for (std::uint32_t offset = 1;
+         r == kCudaSuccess && offset < max_segment; offset <<= 1) {
+        std::uint32_t gpu_offset = offset;
+        void* args[] = {&current,    &next_buffer, &d_seg_of, &d_pos,
+                        &d_lens,     &gpu_offset,  &gpu_count};
+        r = launch(fp_tree, static_cast<long long>(count), args);
+        std::swap(current, next_buffer);
+    }
+    if (r == kCudaSuccess) {
+        void* args[] = {&d_keys, &current, &d_starts, &d_output,
+                        &gpu_segments};
+        r = launch(fp_finish, static_cast<long long>(keys.size()), args);
+    }
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP kernel launch failed: " +
+                    api.error_string(r));
+    }
+    r = api.cuStreamSynchronize(stream);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP stream did not complete: " +
+                    api.error_string(r));
+    }
+
+    if (use_managed) {
+        std::memcpy(result.data() + dest_min,
+                    reinterpret_cast<const void*>(d_output),
+                    static_cast<std::size_t>(span) * sizeof(float));
+    } else {
+        r = api.cuMemcpyDtoH(result.data() + dest_min, d_output,
+                              static_cast<std::size_t>(span) * sizeof(float));
+        if (r != kCudaSuccess) {
+            return fail("NVPTX FP copy-out failed: " + api.error_string(r));
+        }
+    }
+    cleanup();
+    why.clear();
+    return true;
+}
+
 #else  // !__linux__
 
 // The driver-API implementation above is Linux-only (dlopen-based
@@ -1667,6 +2345,15 @@ std::unique_ptr<ExecutionBackend> make_nvptx_staged_backend(
 }
 
 bool query_nvptx_backend_stats(ExecutionBackend*, NvptxBackendStats&) {
+    return false;
+}
+
+bool run_nvptx_fp_reproducible(const std::vector<int>&,
+                               const std::vector<float>&,
+                               std::vector<float>&, int,
+                               std::string& why) {
+    why = "NVPTX backend unavailable: requires Linux with libcuda "
+          "(run on Linux, WSL2, or a GPU-enabled Docker container)";
     return false;
 }
 

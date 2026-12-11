@@ -1,6 +1,9 @@
 #include "semantic_leases.hpp"
 
 #include <array>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 // V7.0 Tier-2 P/E-core experiment (Apple only at runtime; headers
 // and buffers below are guarded so non-Apple builds compile the
@@ -1816,6 +1819,312 @@ int run_nvptx_sweep() {
     return 0;
 }
 
+// NVPTX disciplined refit of the cost terms (mirrors
+// run_metal_holdout): measures submit+wait medians on a calibration
+// grid varying iterations and span independently, fits
+//   nvptx_ns = launch + per_iter*iters + transfer*bytes
+// by least squares (normal equations), then scores both the fit and
+// the current CostModel defaults against held-out shapes. Prints
+// suggested values; applying them is a deliberate header edit.
+// Note: measurements in a GPU-passthrough container include shim
+// transfer overhead; recalibrate on bare metal/WSL2 when available.
+int run_nvptx_holdout(const CostModel& current_model) {
+    std::string why;
+    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
+    if (!nvptx) {
+        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
+        return 0;
+    }
+    SemanticRequirements req;
+    req.work_scale = 1;
+
+    auto measure_median_ms = [&](long long iters, long long span) {
+        const long long step = span >= iters ? ((span / iters) | 1LL) : 1;
+        std::vector<int> index(static_cast<std::size_t>(iters));
+        for (long long i = 0; i < iters; ++i) {
+            index[static_cast<std::size_t>(i)] =
+                step == 1 && span < iters
+                    ? static_cast<int>(i % span)
+                    : static_cast<int>((i * step) % span);
+        }
+        std::vector<double> samples;
+        for (int trial = 0; trial < 6; ++trial) {
+            Data output(static_cast<std::size_t>(span), 0);
+            ExecutionRequest request;
+            request.requirements = &req;
+            request.index = &index;
+            request.output = &output;
+            request.begin = 0;
+            request.end = iters;
+            request.mode = ScheduleMode::ConflictFreeParallel;
+            request.destination_min = 0;
+            request.destination_span = span;
+            CompletionToken token;
+            std::string fail;
+            const auto start = Clock::now();
+            nvptx->submit(request, token, fail);
+            nvptx->wait(token, fail);
+            const auto stop = Clock::now();
+            if (trial >= 1) samples.push_back(milliseconds(start, stop));
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    struct Shape {
+        long long iters;
+        long long span;
+    };
+    const Shape calibration[] = {{4096, 4096},
+                                 {65536, 65536},
+                                 {262144, 262144},
+                                 {1048576, 1048576},
+                                 {4096, 1048576},
+                                 {65536, 1048576}};
+    const Shape holdout[] = {{262144, 1048576}, {16384, 16384}};
+
+    // Normal equations for [1, iters, bytes] -> ns.
+    double ata[3][3] = {};
+    double aty[3] = {};
+    auto row_for = [](const Shape& s) {
+        const double bytes =
+            static_cast<double>(accelerator_transfer_bytes(s.iters, s.span));
+        return std::array<double, 3>{1.0, static_cast<double>(s.iters),
+                                     bytes};
+    };
+    std::cout << "nvptx_holdout calibration (device: "
+              << nvptx_backend_description() << "):\n";
+    for (const Shape& shape : calibration) {
+        const double ns = measure_median_ms(shape.iters, shape.span) * 1e6;
+        const auto x = row_for(shape);
+        for (int r = 0; r < 3; ++r) {
+            aty[r] += x[r] * ns;
+            for (int c = 0; c < 3; ++c) ata[r][c] += x[r] * x[c];
+        }
+        std::cout << "  iters=" << shape.iters << " span=" << shape.span
+                  << " median_ns=" << ns << "\n";
+    }
+    // Gaussian elimination with partial pivoting.
+    double aug[3][4];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) aug[r][c] = ata[r][c];
+        aug[r][3] = aty[r];
+    }
+    bool singular = false;
+    for (int col = 0; col < 3 && !singular; ++col) {
+        int pivot = col;
+        for (int r = col + 1; r < 3; ++r) {
+            if (std::fabs(aug[r][col]) > std::fabs(aug[pivot][col])) {
+                pivot = r;
+            }
+        }
+        if (std::fabs(aug[pivot][col]) < 1e-12) {
+            singular = true;
+            break;
+        }
+        if (pivot != col) {
+            for (int c = col; c < 4; ++c) std::swap(aug[pivot][c], aug[col][c]);
+        }
+        for (int r = col + 1; r < 3; ++r) {
+            const double factor = aug[r][col] / aug[col][col];
+            for (int c = col; c < 4; ++c) aug[r][c] -= factor * aug[col][c];
+        }
+    }
+    double fitted[3] = {current_model.nvptx_launch_overhead_ns,
+                        current_model.nvptx_ns_per_iter,
+                        current_model.nvptx_transfer_ns_per_byte};
+    if (!singular) {
+        for (int r = 2; r >= 0; --r) {
+            double value = aug[r][3];
+            for (int c = r + 1; c < 3; ++c) value -= aug[r][c] * fitted[c];
+            fitted[r] = value / aug[r][r];
+        }
+    }
+    std::cout << "nvptx_holdout " << (singular ? "SINGULAR fallback=current\n"
+                                               : "fit complete\n");
+    std::cout << "suggested_nvptx_launch_overhead_ns=" << fitted[0] << "\n";
+    std::cout << "suggested_nvptx_ns_per_iter=" << fitted[1] << "\n";
+    std::cout << "suggested_nvptx_transfer_ns_per_byte=" << fitted[2] << "\n";
+
+    auto predict_ns = [](const double params[3], const Shape& s) {
+        const double bytes =
+            static_cast<double>(accelerator_transfer_bytes(s.iters, s.span));
+        return params[0] + params[1] * static_cast<double>(s.iters) +
+               params[2] * bytes;
+    };
+    const double current_params[3] = {
+        current_model.nvptx_launch_overhead_ns,
+        current_model.nvptx_ns_per_iter,
+        current_model.nvptx_transfer_ns_per_byte};
+    std::cout << "nvptx_holdout held-out:\n";
+    for (const Shape& shape : holdout) {
+        const double measured = measure_median_ms(shape.iters, shape.span) * 1e6;
+        const double fit_pred = predict_ns(fitted, shape);
+        const double cur_pred = predict_ns(current_params, shape);
+        auto pct = [](double pred, double actual) {
+            return actual > 0.0 ? std::fabs(pred - actual) / actual * 100.0
+                                : 0.0;
+        };
+        std::cout << "  iters=" << shape.iters << " span=" << shape.span
+                  << " measured_ns=" << measured
+                  << " fit_ns=" << fit_pred << " fit_err_pct=" << pct(fit_pred, measured)
+                  << " current_ns=" << cur_pred
+                  << " current_err_pct=" << pct(cur_pred, measured) << "\n";
+    }
+    return 0;
+}
+
+// NVPTX board-power energy probe (Tier-4): measures whole-GPU
+// power via NVML while sustaining conflict-free submissions, and
+// reports idle-baseline-subtracted energy per iteration and per MB
+// transferred. This is the NVPTX analogue of the powermetrics-based
+// energy_check.sh flow on Apple hardware; in a passthrough container
+// the reading is board power including the passthrough overhead
+// floor, so treat absolute values as environment-specific.
+int run_nvptx_energy() {
+#if defined(__linux__)
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libnvidia-ml.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(libnvidia-ml not visible)\n";
+        return 0;
+    }
+    using NvmlResult = int;
+    using PFN_init = NvmlResult (*)();
+    using PFN_handle = NvmlResult (*)(unsigned int, void**);
+    using PFN_power = NvmlResult (*)(void*, unsigned int*);
+    using PFN_name = NvmlResult (*)(void*, char*, unsigned int);
+    using PFN_shutdown = NvmlResult (*)();
+    auto sym = [&](const char* name) { return dlsym(lib, name); };
+    auto nvml_init = reinterpret_cast<PFN_init>(sym("nvmlInit_v2"));
+    auto nvml_handle =
+        reinterpret_cast<PFN_handle>(sym("nvmlDeviceGetHandleByIndex"));
+    auto nvml_power =
+        reinterpret_cast<PFN_power>(sym("nvmlDeviceGetPowerUsage"));
+    auto nvml_name = reinterpret_cast<PFN_name>(sym("nvmlDeviceGetName"));
+    auto nvml_shutdown = reinterpret_cast<PFN_shutdown>(sym("nvmlShutdown"));
+    if (!nvml_init || !nvml_handle || !nvml_power || !nvml_shutdown) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(NVML symbols missing)\n";
+        dlclose(lib);
+        return 0;
+    }
+    if (nvml_init() != 0) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(nvmlInit failed)\n";
+        dlclose(lib);
+        return 0;
+    }
+    void* handle = nullptr;
+    if (nvml_handle(0, &handle) != 0) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(no NVML device)\n";
+        nvml_shutdown();
+        dlclose(lib);
+        return 0;
+    }
+    char name[64] = {};
+    if (nvml_name) nvml_name(handle, name, sizeof(name));
+    auto read_power_mw = [&]() {
+        unsigned int mw = 0;
+        return nvml_power(handle, &mw) == 0 ? static_cast<double>(mw) : -1.0;
+    };
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+
+    std::string why;
+    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
+    if (!nvptx) {
+        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
+        nvml_shutdown();
+        dlclose(lib);
+        return 0;
+    }
+
+    // Idle baseline (median board power with no work submitted).
+    std::vector<double> idle;
+    for (int i = 0; i < 20; ++i) {
+        const double mw = read_power_mw();
+        if (mw >= 0.0) idle.push_back(mw);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const double idle_mw = idle.empty() ? 0.0 : median_of(idle);
+
+    // Sustained conflict-free workload with periodic power samples.
+    SemanticRequirements req;
+    req.work_scale = 1;
+    const long long iters = 65536;
+    std::vector<int> index(static_cast<std::size_t>(iters));
+    for (long long i = 0; i < iters; ++i) {
+        index[static_cast<std::size_t>(i)] = static_cast<int>(i);
+    }
+    Data output(static_cast<std::size_t>(iters), 0);
+    std::vector<double> active;
+    long long total_iterations = 0;
+    long long batches = 0;
+    const auto t0 = Clock::now();
+    auto next_sample = t0;
+    while (true) {
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &output;
+        request.begin = 0;
+        request.end = iters;
+        request.mode = ScheduleMode::ConflictFreeParallel;
+        request.destination_min = 0;
+        request.destination_span = iters;
+        CompletionToken token;
+        std::string fail;
+        nvptx->submit(request, token, fail);
+        nvptx->wait(token, fail);
+        ++batches;
+        total_iterations += iters;
+        const auto now = Clock::now();
+        if (now >= next_sample) {
+            const double mw = read_power_mw();
+            if (mw >= 0.0) active.push_back(mw);
+            next_sample = now + std::chrono::milliseconds(20);
+        }
+        if (now - t0 > std::chrono::milliseconds(3000)) break;
+    }
+    const double seconds = milliseconds(t0, Clock::now()) / 1000.0;
+    double active_mw = 0.0;
+    for (double v : active) active_mw += v;
+    active_mw = active.empty() ? 0.0 : active_mw / active.size();
+    const double delta_w = (active_mw - idle_mw) / 1000.0;
+    const double energy_j = delta_w * seconds;
+    const long long bytes = batches *
+        accelerator_transfer_bytes(iters, iters);
+    std::cout << "nvptx_energy device=" << name
+              << " backend=" << nvptx_backend_description() << "\n";
+    std::cout << "idle_board_power_w=" << idle_mw / 1000.0
+              << " active_board_power_w=" << active_mw / 1000.0
+              << " delta_w=" << delta_w << "\n";
+    std::cout << "duration_s=" << seconds << " batches=" << batches
+              << " iterations=" << total_iterations << "\n";
+    if (bytes > 0) {
+        std::cout << "energy_mj_per_mb="
+                  << energy_j * 1000.0 / (bytes / 1e6) << "\n";
+    }
+    if (total_iterations > 0) {
+        std::cout << "energy_mj_per_million_iterations="
+                  << energy_j * 1000.0 / (total_iterations / 1e6) << "\n";
+    }
+
+    nvptx.reset();
+    nvml_shutdown();
+    dlclose(lib);
+    return 0;
+#else
+    std::cout << "SKIP: NVPTX energy probe requires Linux with NVML\n";
+    return 0;
+#endif
+}
+
 // V7.0 loose end: disciplined refit of the Metal cost terms.
 // Measures submit+wait medians on a calibration grid varying
 // iterations and span independently, fits
@@ -2324,6 +2633,119 @@ int run_pe_cores() {
     std::cout << "SKIP: P/E core probe requires macOS\n";
     return 0;
 #endif
+}
+
+// Tier-4 parity: reproducible FP indirect update on NVPTX vs naive
+// atomic FP (mirrors run_metal_fp_repro below; same dataset, same
+// tree-mirror oracle, bitwise comparisons).
+int run_nvptx_fp_repro(long long N) {
+    if (N <= 0) {
+        std::cout << "FAIL: N must be positive\n";
+        return 1;
+    }
+    const long long bins = 4096;
+    std::vector<int> index(static_cast<std::size_t>(N));
+    std::uint64_t rng_state = 0x2545f4914f6cdd1dULL;
+    auto next_u32 = [&]() {
+        rng_state = rng_state * 6364136223846793005ULL +
+                    1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rng_state >> 32);
+    };
+    for (long long i = 0; i < N; ++i) {
+        const double u =
+            static_cast<double>(next_u32()) / 4294967296.0;
+        index[static_cast<std::size_t>(i)] = static_cast<int>(
+            static_cast<long long>(bins * u * u) % bins);
+    }
+    std::vector<float> initial(static_cast<std::size_t>(bins));
+    for (long long i = 0; i < bins; ++i) {
+        initial[static_cast<std::size_t>(i)] =
+            100000.0f + static_cast<float>(i % 97) * 0.01f;
+    }
+    auto delta_of = [](long long i) {
+        return static_cast<float>(work(i, 1)) * 0.0009765625f;
+    };
+    std::vector<std::pair<int, long long>> pairs;
+    pairs.reserve(index.size());
+    for (long long i = 0; i < N; ++i) {
+        pairs.emplace_back(index[static_cast<std::size_t>(i)], i);
+    }
+    std::sort(pairs.begin(), pairs.end());
+    std::vector<float> sorted_partials(static_cast<std::size_t>(N));
+    for (long long k = 0; k < N; ++k) {
+        sorted_partials[static_cast<std::size_t>(k)] =
+            delta_of(pairs[static_cast<std::size_t>(k)].second);
+    }
+    std::vector<float> oracle = initial;
+    for (long long start = 0; start < N;) {
+        long long end = start + 1;
+        while (end < N &&
+               pairs[static_cast<std::size_t>(end)].first ==
+                   pairs[static_cast<std::size_t>(start)].first) {
+            ++end;
+        }
+        const long long len = end - start;
+        for (long long offset = 1; offset < len; offset <<= 1) {
+            for (long long pos = 0; pos + offset < len;
+                 pos += 2 * offset) {
+                sorted_partials[static_cast<std::size_t>(start + pos)] +=
+                    sorted_partials[static_cast<std::size_t>(start + pos +
+                                                              offset)];
+            }
+        }
+        const int dest = pairs[static_cast<std::size_t>(start)].first;
+        oracle[static_cast<std::size_t>(dest)] +=
+            sorted_partials[static_cast<std::size_t>(start)];
+        start = end;
+    }
+    auto bitwise_equal = [](const std::vector<float>& a,
+                            const std::vector<float>& b) {
+        return a.size() == b.size() &&
+               std::memcmp(a.data(), b.data(),
+                           a.size() * sizeof(float)) == 0;
+    };
+
+    std::vector<float> repro_result;
+    std::string why;
+    const bool repro_ok =
+        run_nvptx_fp_reproducible(index, initial, repro_result, 1, why);
+    if (!repro_ok) {
+        if (why.rfind("NVPTX backend unavailable", 0) == 0) {
+            std::cout << "SKIP: " << why << "\n";
+            return 0;
+        }
+        std::cout << "FAIL: NVPTX FP reproducible run failed: " << why
+                  << "\n";
+        return 1;
+    }
+    bool repro_identical = true;
+    bool repro_matches_oracle = bitwise_equal(repro_result, oracle);
+    for (int run = 0; run < 2; ++run) {
+        std::vector<float> again;
+        if (!run_nvptx_fp_reproducible(index, initial, again, 1, why) ||
+            !bitwise_equal(again, repro_result)) {
+            repro_identical = false;
+        }
+    }
+    std::cout << "nvptx_fp_repro,impl=nvptx_segmented,reproducible="
+              << (repro_identical ? "yes" : "NO")
+              << ",equals_tree_oracle="
+              << (repro_matches_oracle ? "yes" : "NO") << "\n";
+
+    int atomic_matches = 0;
+    for (int run = 0; run < 3; ++run) {
+        std::vector<float> naive = initial;
+        #pragma omp parallel for schedule(static)
+        for (long long i = 0; i < N; ++i) {
+            #pragma omp atomic update
+            naive[static_cast<std::size_t>(
+                index[static_cast<std::size_t>(i)])] += delta_of(i);
+        }
+        if (bitwise_equal(naive, oracle)) ++atomic_matches;
+    }
+    std::cout << "nvptx_fp_repro,impl=openmp_atomic_fp,oracle_matches="
+              << atomic_matches << "/3\n";
+    return (repro_identical && repro_matches_oracle) ? 0 : 1;
 }
 
 // Tier-4: reproducible FP indirect update on Metal vs naive atomic

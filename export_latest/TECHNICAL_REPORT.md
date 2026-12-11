@@ -660,10 +660,9 @@ Tests (`mlir/tests/run_tests.sh`, `FileCheck`): positive indirect
 update, `affine.for`, `affine.load`, affine/scaled subscripts, nested
 regions/loops, cast-normalized read-modify-write, negative aliased
 bases and direct index, per-loop call scoping, and empty-loop trip
-count. Limitations: reduction recognition is i64 addition only, alias
-analysis is conservative through view bases, and MLIR metadata is
-still emitted as JSON rather than lowered into the embedded binary
-section.
+count. Limitations: reduction recognition is i64 addition only, and
+alias analysis is conservative through view bases (general dynamic
+offsets without an affine relation remain refusals).
 
 ## 6. Limitations and next steps
 
@@ -689,13 +688,21 @@ section.
   cost-model mechanism choice (`--metal` picks per batch by estimated
   cost, `--metal-force` is unconditional) and staged (near-memory)
   execution via a device staging buffer; the Stage 6 asynchronous test
-  backend remains a test double. NVPTX and broader accelerator
-  evaluation remain future work.
+  backend remains a test double. The NVPTX adapter (Stages 15–16)
+  executes conflict-free, integer-atomic and staged windows on an
+  NVIDIA RTX 5090 (sm_120) via embedded PTX JIT-compiled by the host
+  driver, with cost-aware CPU/NVPTX mechanism choice calibrated by
+  `--nvptx-sweep` and 2-stream pipelining; broader accelerator
+  evaluation (gem5, pre-Hopper PTX targets) remains future work.
 - The Linux build is supported by the Makefile, CMake project and
   bash scripts (no Apple framework dependency outside `APPLE` guards)
   and was executed in an ARM64 Ubuntu 24.04 VM (`verify_linux_vm.sh`,
   LLVM 18: plugin/runtime/executor/stage5/gate pass, Metal SKIPs).
-  Native x86_64 hardware is unrun; native MSVC/PE is unsupported.
+  Native x86_64 hardware is now run via Docker on a Windows PC
+  (Ubuntu 24.04, LLVM 18: full suite passes; NVPTX passes on the
+  host RTX 5090 through GPU passthrough). The WSL2-on-Windows path
+  is documented but not yet exercised on that PC (distro install
+  requires elevation); native MSVC/PE is unsupported.
 - Revocation is synchronised in software (ownership mutex);
   hardware-enforced invalidation remains future work.
 - Numerical scope is strict integer-modular addition

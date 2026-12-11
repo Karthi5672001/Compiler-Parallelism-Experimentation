@@ -133,9 +133,18 @@ int main(int argc, char* argv[]) {
             return run_nvptx_holdout(cost_model);
         }
 
+        if (argc > 1 && std::string(argv[1]) == "--nvptx-energy") {
+            return run_nvptx_energy();
+        }
+
         if (argc > 1 && std::string(argv[1]) == "--metal-fp-repro") {
             const long long fp_N = argc > 2 ? std::stoll(argv[2]) : N;
             return run_metal_fp_repro(fp_N);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--nvptx-fp-repro") {
+            const long long fp_N = argc > 2 ? std::stoll(argv[2]) : N;
+            return run_nvptx_fp_repro(fp_N);
         }
 
         if (argc > 1 && std::string(argv[1]) == "--sign-contract") {

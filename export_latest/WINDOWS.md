@@ -147,7 +147,10 @@ kernel is in flight segfaults the shim — reproduced standalone).
 hardware gate (SKIP + exit 0 without a GPU);
 `./semantic-leases-v5_16/contract_test 200000 mixed contract_from_llvm.json --nvptx`
 runs cost-aware (add `--nvptx-force` or `--nvptx-pipeline` to force
-GPU execution; `--nvptx-sweep` recalibrates the cost terms).
+GPU execution; `--nvptx-sweep` recalibrates the cost terms,
+`--nvptx-holdout` refits with held-out scoring, `--nvptx-energy`
+reports NVML board-power energy, and `--nvptx-fp-repro` checks the
+bitwise-reproducible FP kernels).
 
 ## Path C (experimental, unverified): native Windows
 

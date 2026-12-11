@@ -356,6 +356,26 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   forced and pipelined 200k mixed run all 49 windows on GPU. All
   `Result correct: YES`; CPU-only gate/full suite re-verified green
   with NVPTX tests SKIPPING.
+- Tier 1-4 extensions (2026-12-11): NVPTX FP-reproducible kernels
+  (`--nvptx-fp-repro`, bitwise + tree-oracle equal, `--nvptx-tests`
+  now 41 checks); CC 8.x PTX retargeting (sm_80 variant, untested on
+  hardware here) and device-adaptive block size/SM count via
+  `cuDeviceGetAttribute`; MLIR dynamic-gap alias proofs for
+  non-negative size atoms (`dynamic_gap_views.mlir`), MLIR suite
+  green; MLIR->PTX lowering spike scripted (`gpu_lowering_check.sh`
+  — PTX reached with SEML embedded, host-loop `.func`; GPU-dialect
+  outlining remains future work); `--nvptx-holdout` implemented but
+  its refit rejected on held-out shapes (reproducible shim outliers;
+  sweep defaults retained); `--nvptx-energy` NVML probe (RTX 5090
+  in Docker: idle 56.6 W, active 101.7 W, 4.34 mJ/MB, 86.9 mJ/Miter).
+  Repo initialized (`.gitignore` covers artifacts/checkpoints),
+  dev Dockerfile + CI workflow added. Still pending a user action:
+  WSL2 Ubuntu install on the PC requires elevation (`wsl --install`
+  returned Access denied from the agent shell), so the native-WSL
+  run and the explicit-`cuMemAlloc` device path remain unexercised;
+  delta-buffer frontends, gem5, and cross-process leases are
+  designed/documented (`scripts/gem5/README.md`, FIX_PLAN Stage 17)
+  but not implemented.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
@@ -413,9 +433,11 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   with cost-aware CPU/Metal mechanism choice, and the NVPTX adapter
   executes conflict-free, integer-atomic and staged windows on an
   RTX 5090 with cost-aware CPU/NVPTX choice and 2-stream pipelining.
-  Remaining NVPTX refinements: a lower sm_ PTX target for pre-Hopper
-  GPUs (currently CC >= 9.0), bare-metal (non-container) cost
-  calibration, and FP-reproducible kernels.
+  Remaining NVPTX refinements: hardware-test the CC 8.x (sm_80) PTX
+  variant, bare-metal (non-container) cost calibration (holdout
+  refit currently rejected on shim outliers), and exercising the
+  explicit-allocation path natively (WSL2 install pending elevation
+  on the PC; Docker shim forces the managed path).
 - Energy correlation is measured at N=1M (median ~68 mJ/MB mixed
   activity, range 63-89 across three runs, user-run powermetrics
   under sudo); N=200k samples are noise-dominated. Re-measure on

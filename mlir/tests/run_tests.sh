@@ -175,6 +175,8 @@ else
   fi
 fi
 
+bash "$HERE/gpu_lowering_check.sh" || failures=$((failures + 1))
+
 if [[ $failures -eq 0 ]]; then
   echo "ALL MLIR PASS TESTS PASSED"
   exit 0
