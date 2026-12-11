@@ -58,9 +58,19 @@
 
 #include "semantic_leases.hpp"
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <cstring>
 #include <deque>
@@ -181,11 +191,29 @@ struct DriverApi {
 
     template <typename Fn>
     bool load(const char* name, Fn& slot) {
+#if defined(_WIN32)
+        slot = reinterpret_cast<Fn>(reinterpret_cast<void*>(
+            GetProcAddress(static_cast<HMODULE>(handle), name)));
+#else
         slot = reinterpret_cast<Fn>(dlsym(handle, name));
+#endif
         return slot != nullptr;
     }
 
     bool load_all(std::string& why) {
+#if defined(_WIN32)
+        // The Windows driver-API library is nvcuda.dll (the
+        // libcuda.dll name is the Linux convention).
+        handle = reinterpret_cast<void*>(LoadLibraryA("nvcuda.dll"));
+        if (!handle) {
+            handle = reinterpret_cast<void*>(LoadLibraryA("libcuda.dll"));
+        }
+        if (!handle) {
+            why = "CUDA driver library (nvcuda.dll/libcuda.dll) not "
+                  "available (NVIDIA driver not visible to this process)";
+            return false;
+        }
+#else
         handle = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!handle) handle = dlopen("libcuda.so", RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
@@ -198,6 +226,7 @@ struct DriverApi {
             }
             return false;
         }
+#endif
         bool ok = true;
         ok = load("cuInit", cuInit) && ok;
         ok = load("cuDeviceGetCount", cuDeviceGetCount) && ok;
@@ -234,8 +263,7 @@ struct DriverApi {
         load("cuGraphExecDestroy", cuGraphExecDestroy);
         if (!ok) {
             why = "libcuda is missing required driver-API entry points";
-            dlclose(handle);
-            handle = nullptr;
+            close();
             return false;
         }
         return true;
@@ -243,7 +271,11 @@ struct DriverApi {
 
     void close() {
         if (handle) {
+#if defined(_WIN32)
+            FreeLibrary(static_cast<HMODULE>(handle));
+#else
             dlclose(handle);
+#endif
             handle = nullptr;
         }
     }
@@ -2729,8 +2761,9 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
 // tests SKIP.
 
 std::unique_ptr<ExecutionBackend> make_nvptx_backend(std::string& why) {
-    why = "NVPTX backend requires Linux with libcuda "
-          "(run on Linux, WSL2, or a GPU-enabled Docker container)";
+    why = "NVPTX backend requires Linux or Windows with libcuda "
+          "(run on Linux, WSL2, a GPU-enabled Docker container, or "
+          "native Windows)";
     return nullptr;
 }
 

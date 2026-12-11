@@ -412,8 +412,12 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   `wsl --import` works). Full suite passes natively;
   `--nvptx-tests` 42/42 on the 5090 through `/usr/lib/wsl/lib`.
   `cuMemAlloc` returns CUDA_ERROR_INVALID_CONTEXT (201) on the
-  WSL/DXG driver natively as in Docker — explicit allocations need
-  bare-metal Linux; the managed path is primary on this PC. Native
+  WSL/DXG driver natively as in Docker; the native Windows driver
+  (nvcuda.dll direct) rejects it identically, and `cuMemCreate`
+  returns invalid-argument with header-correct parameters despite
+  the VMM-supported device attribute — explicit allocations are
+  unavailable on driver 621.40 in all three environments and the
+  managed path is primary on this PC. Native
   sweep: launch 66.4 us, ~0.96 ns/iter, 0.0304 ns/B — same ballpark
   as the Docker fits (defaults unchanged). Holdout outliers
   reproduce natively (managed-memory shape effect), refit remains
