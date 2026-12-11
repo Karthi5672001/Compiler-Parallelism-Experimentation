@@ -406,6 +406,19 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   racecheck on native Linux. The managed-allocation declaration was
   widened to the trailing-stream 5-arg form for cross-CUDA ABI
   safety.
+- WSL2 native validation (2026-12-11): Ubuntu installed via rootfs
+  tarball import (`wsl --install` download returns E_ACCESSDENIED
+  on this PC elevated and non-elevated; cloud-images tarball +
+  `wsl --import` works). Full suite passes natively;
+  `--nvptx-tests` 42/42 on the 5090 through `/usr/lib/wsl/lib`.
+  `cuMemAlloc` returns CUDA_ERROR_INVALID_CONTEXT (201) on the
+  WSL/DXG driver natively as in Docker — explicit allocations need
+  bare-metal Linux; the managed path is primary on this PC. Native
+  sweep: launch 66.4 us, ~0.96 ns/iter, 0.0304 ns/B — same ballpark
+  as the Docker fits (defaults unchanged). Holdout outliers
+  reproduce natively (managed-memory shape effect), refit remains
+  rejected. CUDA graphs verified natively; PDL `cuLaunchKernelEx`
+  still returns 400 (DXG driver limitation, not Docker-specific).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

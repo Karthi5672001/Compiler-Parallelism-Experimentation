@@ -72,6 +72,10 @@ if ($distros -match "Ubuntu") {
         Write-Host "If the web download still returns E_ACCESSDENIED, retry the"
         Write-Host "install command from a NON-elevated user PowerShell (features"
         Write-Host "are already enabled above; distro registration is per-user)."
+        Write-Host "Last resort (verified on a PC where both paths were denied):"
+        Write-Host "download ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz from"
+        Write-Host "https://cloud-images.ubuntu.com/wsl/releases/24.04/current/ and run:"
+        Write-Host "  wsl --import Ubuntu `"`$env:LOCALAPPDATA\WSL\Ubuntu`" <tarball> --version 2"
         exit $LASTEXITCODE
     }
     Write-Host ""
