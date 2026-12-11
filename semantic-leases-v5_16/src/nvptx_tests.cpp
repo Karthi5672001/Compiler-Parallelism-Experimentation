@@ -354,6 +354,37 @@ void test_direct_subspan_and_poll(ExecutionBackend& nvptx) {
           "wait() after poll-copy-back succeeds exactly once");
 }
 
+void test_direct_vec2_contiguous(ExecutionBackend& nvptx) {
+    // Contiguous slice (index[i] == dest_min + i): exercises the
+    // vectorized vec2 kernel plus the scalar tail (5 = 2 + 2 + 1).
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {4, 5, 6, 7, 8};
+    Data output(10, 100);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 0;
+    request.end = static_cast<long long>(index.size());
+    request.mode = ScheduleMode::ConflictFreeParallel;
+    request.destination_min = 4;
+    request.destination_span = 5;
+
+    CompletionToken token;
+    std::string why;
+    Data expected(10, 100);
+    for (long long i = 0; i < static_cast<long long>(index.size()); ++i) {
+        expected[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
+            work(i, req.work_scale);
+    }
+    const bool ok = nvptx.submit(request, token, why) &&
+                    nvptx.wait(token, why) && output == expected;
+    check(ok, "NVPTX vec2 contiguous direct submission (2+2+tail) "
+              "matches the oracle");
+}
+
 void test_pipelined_direct_submissions(ExecutionBackend& pipelined) {
     SemanticRequirements req =
         parse_requirements(make_entry(1, "8899aabbccddeeff"));
@@ -657,6 +688,7 @@ int run_nvptx_tests() {
         test_staged_sparse_direct_submission(*staged);
     }
     test_direct_subspan_and_poll(*nvptx);
+    test_direct_vec2_contiguous(*nvptx);
     if (pipelined) {
         test_pipelined_direct_submissions(*pipelined);
         test_pipelined_executor_region(*pipelined);

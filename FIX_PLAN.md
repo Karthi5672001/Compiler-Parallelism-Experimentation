@@ -743,9 +743,12 @@ behind the same hardware gates.
 - **Cross-process leases**: shared-memory lease table + epoch
   broadcast sketch in `scripts/gem5/README.md`; needs a formal-model
   interleaving extension before implementation.
-- **Vectorized kernels / FP frontend patterns**: contiguous-run
-  vector loads and fadd recognition are natural follow-ons once the
-  delta-buffer data model lands.
+- **Vectorized kernels**: vec2 (`ld.global.v2.u64`) conflict-free
+  kernel implemented for host-verified contiguous slices (scalar
+  tail; graph-captured as its own mode). v4.u64 loads need PTX ISA
+  8.8 / sm_100 (ptxas rejects them on sm_90) — revisit with an
+  ISA 8.8 PTX variant. FP frontend patterns (fadd recognition) wait
+  on an FP executor workload beyond the standalone FP-repro APIs.
 
 ## Flaw → bug cross-reference (external analysis ↔ BUGS.md)
 

@@ -386,6 +386,20 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   to native environments; TMA deferred (symbol present, marginal
   for 1D span copies on the managed path). `--nvptx-tests` now 42
   checks; forced 200k mixed still all-GPU correct.
+- Vec2 kernel + image validation (2026-12-11): NVPTX conflict-free
+  submissions with host-verified contiguous slices use a vec2
+  kernel (`ld.global.v2.u64`, scalar tail; v4.u64 needs PTX ISA 8.8
+  / sm_100 and is rejected by ptxas on sm_90). The sm_80 PTX variant
+  was additionally JIT-verified on the 5090 via a standalone probe
+  (correct results). The built `semantic-leases-dev` image was
+  validated end-to-end (plugin, gate, MLIR build, full suite,
+  NVPTX SKIP) — the same recipe as CI. Note: the PC disk filled
+  during a toolkit install (Temp had grown to 10 GB; Docker VM
+  crashed with SIGBUS and needed a desktop restart); 12 GB was
+  reclaimed from old temp files and the corrupted GPU container
+  was recreated from the dev image. compute-sanitizer numbers are
+  still pending a working toolkit install (dpkg postinst for
+  libnvidia-compute fails in-container; binaries unpack regardless).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

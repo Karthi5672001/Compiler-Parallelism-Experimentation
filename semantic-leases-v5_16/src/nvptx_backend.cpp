@@ -769,6 +769,119 @@ DONE:
 DONE:
     ret;
 }
+
+// Vectorized conflict-free kernel for host-verified contiguous
+// destination slices (index[begin+i] == dest_min+i for i < count):
+// one thread handles two consecutive elements with a 128-bit v2
+// load/store and per-element work() deltas (v4.u64 would need
+// PTX ISA 8.8 / sm_100). The host guarantees contiguity before
+// selecting this kernel (scalar tail launched separately).
+.visible .entry sl_indirect_add_cf_vec2(
+    .param .u64 p_output,
+    .param .u32 p_work_scale,
+    .param .u32 p_groups,
+    .param .u32 p_begin)
+{
+    .reg .u32 %r_tid;
+    .reg .u32 %r_cta;
+    .reg .u32 %r_nt;
+    .reg .u32 %r_gid;
+    .reg .u32 %r_groups;
+    .reg .u32 %r_begin;
+    .reg .u32 %r_scale;
+    .reg .u32 %r_iters;
+    .reg .u32 %r_twenty;
+    .reg .u32 %r_k;
+    .reg .u32 %r_shift;
+    .reg .u64 %r_output;
+    .reg .u64 %r_i;
+    .reg .u64 %r_x;
+    .reg .u64 %r_tmp;
+    .reg .u64 %r_four;
+    .reg .u64 %r_addr;
+    .reg .u64 %r_d0;
+    .reg .u64 %r_d1;
+    .reg .u64 %r_d2;
+    .reg .u64 %r_d3;
+    .reg .u64 %r_two;
+    .reg .u64 %r_o0;
+    .reg .u64 %r_o1;
+    .reg .u64 %r_o2;
+    .reg .u64 %r_o3;
+    .reg .u64 %r_eight;
+    .reg .u64 %r_mul;
+    .reg .u64 %r_add;
+    .reg .u64 %r_mask;
+    .reg .pred %r_pred;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_cta, %ctaid.x;
+    mov.u32 %r_nt, %ntid.x;
+    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
+
+    ld.param.u32 %r_groups, [p_groups];
+    setp.ge.u32 %r_pred, %r_gid, %r_groups;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_output, [p_output];
+    ld.param.u32 %r_begin, [p_begin];
+    ld.param.u32 %r_scale, [p_work_scale];
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_add, 1013904223;
+    mov.u64 %r_eight, 8;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+    mov.u64 %r_two, 2;
+
+    cvt.u64.u32 %r_i, %r_begin;
+    mov.u64 %r_four, 4;
+    cvt.u64.u32 %r_tmp, %r_gid;
+    mul.lo.u64 %r_tmp, %r_tmp, %r_two;
+    add.u64 %r_i, %r_i, %r_tmp;
+
+    add.u64 %r_x, %r_i, 1;
+    mov.u32 %r_k, 0;
+W0_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_iters;
+    @%r_pred bra W0_DONE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_add;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_k, %r_k, 1;
+    bra W0_LOOP;
+W0_DONE:
+    and.b64 %r_d0, %r_x, %r_mask;
+
+    add.u64 %r_i, %r_i, 1;
+    add.u64 %r_x, %r_i, 1;
+    mov.u32 %r_k, 0;
+W1_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_iters;
+    @%r_pred bra W1_DONE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_add;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_k, %r_k, 1;
+    bra W1_LOOP;
+W1_DONE:
+    and.b64 %r_d1, %r_x, %r_mask;
+
+    cvt.u64.u32 %r_tmp, %r_gid;
+    mul.lo.u64 %r_addr, %r_tmp, %r_four;
+    mul.lo.u64 %r_addr, %r_addr, %r_four;
+    add.u64 %r_addr, %r_output, %r_addr;
+    ld.global.v2.u64 {%r_o0, %r_o1}, [%r_addr];
+    add.u64 %r_o0, %r_o0, %r_d0;
+    add.u64 %r_o1, %r_o1, %r_d1;
+    st.global.v2.u64 [%r_addr], {%r_o0, %r_o1};
+
+DONE:
+    ret;
+}
 )PTX";
 
 // FP-reproducible kernels (Tier-4 parity with the Metal path):
@@ -1209,6 +1322,7 @@ struct GraphKeyHash {
 
 struct Kernels {
     CUfunction conflict_free = nullptr;
+    CUfunction cf_vec2 = nullptr;
     CUfunction atomic = nullptr;
     CUfunction stage_add = nullptr;
     CUfunction stage_merge = nullptr;
@@ -1426,9 +1540,35 @@ private:
         void* args[] = {&dev_output, &dev_index,   &work_scale,
                         &gpu_count,   &gpu_begin,   &gpu_dest_min,
                         &gpu_span};
+        // Vectorized path: when the host verifies the slice is
+        // contiguous (index[begin+i] == dest_min+i for all i), a
+        // vec2 kernel handles pairs of iterations and the scalar
+        // kernel covers the tail. Host verification is the
+        // precondition; the vec2 kernel trusts it.
+        bool use_vec2 = false;
+        long long vec_count = 0;
+        if (request.mode == ScheduleMode::ConflictFreeParallel &&
+            count >= 2) {
+            bool contiguous = true;
+            for (long long i = 0; i < count; ++i) {
+                if (static_cast<long long>(
+                        (*request.index)[static_cast<std::size_t>(
+                            request.begin + i)]) != dest_min + i) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (contiguous) {
+                use_vec2 = true;
+                vec_count = (count / 2) * 2;
+            }
+        }
         GraphKey graph_key;
-        graph_key.mode =
-            request.mode == ScheduleMode::AtomicParallel ? 1 : 0;
+        graph_key.mode = use_vec2 ? 4
+                                  : (request.mode ==
+                                             ScheduleMode::AtomicParallel
+                                         ? 1
+                                         : 0);
         graph_key.index_ptr = dev_index;
         graph_key.output_ptr = dev_output;
         graph_key.work_scale = work_scale;
@@ -1436,8 +1576,35 @@ private:
         graph_key.begin = gpu_begin;
         graph_key.dest_min = gpu_dest_min;
         graph_key.span = gpu_span;
-        const CUresult launched = launch_or_graph(
-            graph_key, stream, [&]() { return launch(kernel, count, stream, args); });
+        std::uint32_t gpu_groups =
+            static_cast<std::uint32_t>(vec_count / 2);
+        std::uint32_t gpu_tail_begin =
+            static_cast<std::uint32_t>(request.begin + vec_count);
+        std::uint32_t gpu_tail_count =
+            static_cast<std::uint32_t>(count - vec_count);
+        void* vec_args[] = {&dev_output, &work_scale, &gpu_groups,
+                            &gpu_begin};
+        // The scalar tail reads the index slice starting at
+        // vec_count, so its index pointer must be offset (the CF
+        // kernel indexes from the pointer it is given; begin only
+        // shifts the work() iteration index).
+        CUdeviceptr dev_index_tail =
+            dev_index + static_cast<CUdeviceptr>(vec_count) * sizeof(int);
+        void* tail_args[] = {&dev_output,   &dev_index_tail, &work_scale,
+                             &gpu_tail_count, &gpu_tail_begin, &gpu_dest_min,
+                             &gpu_span};
+        const CUresult launched = launch_or_graph(graph_key, stream, [&]() {
+            if (use_vec2) {
+                CUresult lr = launch(kernels_.cf_vec2, vec_count / 2, stream,
+                                     vec_args);
+                if (lr == kCudaSuccess && gpu_tail_count > 0) {
+                    lr = launch(kernels_.conflict_free, count - vec_count,
+                                stream, tail_args);
+                }
+                return lr;
+            }
+            return launch(kernel, count, stream, args);
+        });
         if (launched != kCudaSuccess) {
             release_buffers(buffer_index);
             why = "NVPTX kernel launch failed: " +
@@ -2086,6 +2253,7 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
         CUfunction* slot;
     } kernel_table[] = {
         {"sl_indirect_add_cf", &kernels.conflict_free},
+        {"sl_indirect_add_cf_vec2", &kernels.cf_vec2},
         {"sl_indirect_add_atomic", &kernels.atomic},
         {"sl_stage_add", &kernels.stage_add},
         {"sl_stage_merge", &kernels.stage_merge},

@@ -726,6 +726,9 @@ bash tests/run_tests.sh
 # Runtime (current modular build, V5.16 + V6.x)
 make -C semantic-leases-v5_16 gate
 ./semantic-leases-v5_16/contract_test --adversarial-tests contract_from_llvm.json
+# NVPTX hardware gate + run (GPU container or WSL2 only; SKIP elsewhere)
+./semantic-leases-v5_16/contract_test --nvptx-tests
+./semantic-leases-v5_16/contract_test 200000 mixed contract_from_llvm.json --nvptx-force
 OMP_NUM_THREADS=4 ./semantic-leases-v5_16/contract_test --benchmark 1000000 contract_from_llvm.json
 OMP_NUM_THREADS=4 ./semantic-leases-v5_16/contract_test --conflict-sweep 1000000 contract_from_llvm.json
 OMP_NUM_THREADS=4 ./semantic-leases-v5_16/contract_test --estimator-holdout 200000 contract_from_llvm.json
@@ -734,5 +737,6 @@ OMP_NUM_THREADS=4 ./semantic-leases-v5_16/contract_test --estimator-holdout 2000
 Build commands for the pass and runtime, including the Linux/WSL2
 prerequisites and overrides, are in `README.md`,
 `semantic-leases-v5_16/README.md` and `HANDOFF.md`. The Linux build was
-executed in an ARM64 VM (`scripts/verify_linux_vm.sh`); only the macOS
-build and Metal hardware tests are claimed on physical hardware.
+executed in an ARM64 VM (`scripts/verify_linux_vm.sh`); physical
+hardware claims cover the macOS/Metal build and the RTX 5090 NVPTX
+build (the latter through Docker GPU passthrough on a Windows PC).
