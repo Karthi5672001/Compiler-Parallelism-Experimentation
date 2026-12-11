@@ -105,8 +105,12 @@ using PFN_cuModuleGetFunction = CUresult (*)(CUfunction*, CUmodule,
                                              const char*);
 using PFN_cuModuleUnload = CUresult (*)(CUmodule);
 using PFN_cuMemAlloc = CUresult (*)(CUdeviceptr*, std::size_t);
+// cuMemAllocManaged: declared with the trailing stream parameter
+// (NULL = legacy default stream). Harmless on drivers whose
+// signature ends at flags (extra SysV arguments are ignored) and
+// correct where the stream parameter exists (CUDA 12.8+).
 using PFN_cuMemAllocManaged = CUresult (*)(void**, std::size_t, unsigned int,
-                                           unsigned int);
+                                           unsigned int, CUstream);
 using PFN_cuMemFree = CUresult (*)(CUdeviceptr);
 using PFN_cuMemsetD32Async = CUresult (*)(CUdeviceptr, unsigned int,
                                           std::size_t, CUstream);
@@ -1940,7 +1944,7 @@ private:
         if (use_managed_) {
             void* managed = nullptr;
             r = api_.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal,
-                                       0);
+                                       0, nullptr);
             ptr = reinterpret_cast<CUdeviceptr>(managed);
         } else {
             r = api_.cuMemAlloc(&ptr, bytes);
@@ -2586,8 +2590,8 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
     auto alloc = [&](std::size_t bytes, CUdeviceptr& ptr) {
         if (use_managed) {
             void* managed = nullptr;
-            r = api.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal,
-                                      0);
+            r = api.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal, 0,
+                                      nullptr);
             ptr = reinterpret_cast<CUdeviceptr>(managed);
         } else {
             r = api.cuMemAlloc(&ptr, bytes);

@@ -397,9 +397,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   during a toolkit install (Temp had grown to 10 GB; Docker VM
   crashed with SIGBUS and needed a desktop restart); 12 GB was
   reclaimed from old temp files and the corrupted GPU container
-  was recreated from the dev image. compute-sanitizer numbers are
-  still pending a working toolkit install (dpkg postinst for
-  libnvidia-compute fails in-container; binaries unpack regardless).
+  was recreated from the dev image. compute-sanitizer was attempted
+  (toolkit unpacks in-container despite the libnvidia-compute dpkg
+  postinst failure; frontend needs its libs beside the executable),
+  but injection fails under DXG passthrough ("terminated before
+  first instrumented API call", even for a trivial direct-linked
+  probe) — a known WSL/DXG platform limitation; run memcheck/
+  racecheck on native Linux. The managed-allocation declaration was
+  widened to the trailing-stream 5-arg form for cross-CUDA ABI
+  safety.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
