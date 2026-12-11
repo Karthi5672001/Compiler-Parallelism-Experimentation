@@ -665,11 +665,18 @@ behind the same hardware gates.
   direct launches. `SL_NVPTX_GRAPHS=0` forces the direct path.
   Verified in the Docker/WSL shim (graphs work there; backend
   description reports `, graphs`).
-- PDL probed standalone: `cuLaunchKernelEx` with a correctly sized
-  64-byte `CUlaunchAttribute` returns 400 (invalid resource handle)
-  for all attribute ids in the shim — deferred to native
-  environments, where the kernel-side `griddepcontrol` protocol
-  would also be needed.
+- PDL implemented (CUDA Programming Guide §4.5): primary kernels
+  execute `griddepcontrol.launch_dependents` at their end; a
+  same-stream successor with a disjoint destination span launches
+  early via `cuLaunchKernelEx` (config-first signature, attribute
+  ID 6 `PROGRAMMATIC_STREAM_SERIALIZATION=1`), and staged merges
+  `griddepcontrol.wait` before reading staging. Earlier probes
+  concluding "PDL rejected" (400 invalid resource handle) used the
+  wrong argument order (function-first) and wrong attribute IDs —
+  corrected probes pass in Docker, native WSL and native Windows.
+  Note the managed-path quiesce serializes before copy-in, so PDL
+  overlap is mostly latent on managed allocations; it pays off on
+  the explicit-allocation path.
 - TMA: `cuTensorMapEncodeTiled` exists in the shim, but tensor-map
   copies buy little for 1-D span copies on the managed path;
   deferred to a bare-metal revisit.

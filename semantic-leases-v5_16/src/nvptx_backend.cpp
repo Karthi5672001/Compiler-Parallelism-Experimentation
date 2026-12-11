@@ -53,8 +53,14 @@
 //     (kernel, buffers, parameters) shape when the factory probe
 //     succeeds (SL_NVPTX_GRAPHS=0 disables); capture/instantiate
 //     failures fall back permanently to direct launches. PDL
-//     (cuLaunchKernelEx) is rejected by the Docker/WSL shim and is
-//     not used.
+//     (CUDA Programming Guide 4.5): primary kernels trigger
+//     dependents via griddepcontrol.launch_dependents; a successor
+//     on the same stream with a disjoint destination span launches
+//     early via cuLaunchKernelEx (config-first, attribute 6), and
+//     staged merges griddepcontrol.wait before reading staging.
+//     Note the managed-path quiesce (above) serializes before
+//     copy-in, so on managed allocations PDL overlap is mostly
+//     latent; it pays off on the explicit-allocation path.
 
 #include "semantic_leases.hpp"
 
@@ -148,6 +154,12 @@ using PFN_cuGraphInstantiate = CUresult (*)(CUgraphExec*, CUgraph,
 using PFN_cuGraphLaunch = CUresult (*)(CUgraphExec, CUstream);
 using PFN_cuGraphDestroy = CUresult (*)(CUgraph);
 using PFN_cuGraphExecDestroy = CUresult (*)(CUgraphExec);
+// Driver launch with attributes: (config, function, params,
+// extra) -- config FIRST (unlike cuLaunchKernel). The
+// programmatic-stream-serialization attribute ID is 6.
+using PFN_cuLaunchKernelEx = CUresult (*)(const void*, CUfunction, void**,
+                                         void**);
+constexpr std::uint32_t kCuLaunchAttributeProgrammaticStreamSerialization = 6;
 
 struct DriverApi {
     void* handle = nullptr;
@@ -182,6 +194,7 @@ struct DriverApi {
     PFN_cuGraphLaunch cuGraphLaunch = nullptr;
     PFN_cuGraphDestroy cuGraphDestroy = nullptr;
     PFN_cuGraphExecDestroy cuGraphExecDestroy = nullptr;
+    PFN_cuLaunchKernelEx cuLaunchKernelEx = nullptr;
 
     bool has_graph_api() const {
         return cuStreamBeginCapture && cuStreamEndCapture &&
@@ -261,6 +274,7 @@ struct DriverApi {
         load("cuGraphLaunch", cuGraphLaunch);
         load("cuGraphDestroy", cuGraphDestroy);
         load("cuGraphExecDestroy", cuGraphExecDestroy);
+        load("cuLaunchKernelEx", cuLaunchKernelEx);
         if (!ok) {
             why = "libcuda is missing required driver-API entry points";
             close();
@@ -401,6 +415,7 @@ WORK_DONE:
     st.global.u64 [%r_addr], %r_old;
 
 DONE:
+    griddepcontrol.launch_dependents;
     ret;
 }
 
@@ -504,6 +519,7 @@ WORK_DONE:
     atom.global.add.u64 %r_old, [%r_addr], %r_delta;
 
 DONE:
+    griddepcontrol.launch_dependents;
     ret;
 }
 
@@ -608,6 +624,7 @@ WORK_DONE:
     atom.global.add.u64 %r_old, [%r_addr], %r_delta;
 
 DONE:
+    griddepcontrol.launch_dependents;
     ret;
 }
 
@@ -645,6 +662,7 @@ DONE:
     ld.param.u64 %r_staging, [p_staging];
     ld.param.u64 %r_output, [p_output];
     mov.u64 %r_eight, 8;
+    griddepcontrol.wait;
     mul.lo.u64 %r_off, %r_gid64, %r_eight;
     add.u64 %r_addr, %r_staging, %r_off;
     ld.global.u64 %r_val, [%r_addr];
@@ -749,6 +767,7 @@ SEARCH_DONE:
     atom.global.add.u64 %r_old, [%r_addr], %r_delta;
 
 DONE:
+    griddepcontrol.launch_dependents;
     ret;
 }
 
@@ -793,6 +812,7 @@ DONE:
     mul.lo.u64 %r_addr, %r_gid64, %r_eight;
     add.u64 %r_addr, %r_keys, %r_addr;
     ld.global.u64 %r_key, [%r_addr];
+    griddepcontrol.wait;
     mul.lo.u64 %r_addr, %r_gid64, %r_eight;
     add.u64 %r_addr, %r_staging, %r_addr;
     ld.global.u64 %r_val, [%r_addr];
@@ -916,6 +936,7 @@ W1_DONE:
     st.global.v2.u64 [%r_addr], {%r_o0, %r_o1};
 
 DONE:
+    griddepcontrol.launch_dependents;
     ret;
 }
 )PTX";
@@ -1322,6 +1343,7 @@ struct GraphKey {
     std::uint64_t dest_min = 0;
     std::uint64_t span = 0;
     std::uint64_t keys_count = 0;
+    bool pdl = false;  // launched with programmatic stream serialization
     bool operator==(const GraphKey& o) const {
         return mode == o.mode && index_ptr == o.index_ptr &&
                output_ptr == o.output_ptr && staging_ptr == o.staging_ptr &&
@@ -1329,7 +1351,7 @@ struct GraphKey {
                keys_ptr == o.keys_ptr && work_scale == o.work_scale &&
                count == o.count && begin == o.begin &&
                dest_min == o.dest_min && span == o.span &&
-               keys_count == o.keys_count;
+               keys_count == o.keys_count && pdl == o.pdl;
     }
 };
 
@@ -1352,6 +1374,7 @@ struct GraphKeyHash {
         mix(k.dest_min);
         mix(k.span);
         mix(k.keys_count);
+        mix(k.pdl ? 1 : 0);
         return h;
     }
 };
@@ -1612,6 +1635,13 @@ private:
         graph_key.begin = gpu_begin;
         graph_key.dest_min = gpu_dest_min;
         graph_key.span = gpu_span;
+        // PDL when a disjoint predecessor is still in flight on this
+        // stream (the primary kernels trigger dependents near their
+        // end; disjoint spans need no griddepcontrol.wait).
+        const bool use_pdl =
+            api_.cuLaunchKernelEx != nullptr &&
+            stream_predecessor_disjoint(stream, dest_min, span);
+        graph_key.pdl = use_pdl;
         std::uint32_t gpu_groups =
             static_cast<std::uint32_t>(vec_count / 2);
         std::uint32_t gpu_tail_begin =
@@ -1630,16 +1660,20 @@ private:
                              &gpu_tail_count, &gpu_tail_begin, &gpu_dest_min,
                              &gpu_span};
         const CUresult launched = launch_or_graph(graph_key, stream, [&]() {
+            auto do_launch = [&](CUfunction k, long long items, void** a) {
+                return use_pdl ? launch_ex_pdl(k, items, stream, a)
+                               : launch(k, items, stream, a);
+            };
             if (use_vec2) {
-                CUresult lr = launch(kernels_.cf_vec2, vec_count / 2, stream,
-                                     vec_args);
+                CUresult lr = do_launch(kernels_.cf_vec2, vec_count / 2,
+                                        vec_args);
                 if (lr == kCudaSuccess && gpu_tail_count > 0) {
-                    lr = launch(kernels_.conflict_free, count - vec_count,
-                                stream, tail_args);
+                    lr = do_launch(kernels_.conflict_free, count - vec_count,
+                                   tail_args);
                 }
                 return lr;
             }
-            return launch(kernel, count, stream, args);
+            return do_launch(kernel, count, args);
         });
         if (launched != kCudaSuccess) {
             release_buffers(buffer_index);
@@ -1749,7 +1783,11 @@ private:
             CUresult lr = launch(kernels_.stage_add, count, stream, stage_args);
             if (lr == kCudaSuccess) {
                 void* merge_args[] = {&dev_staging, &dev_output, &gpu_span};
-                lr = launch(kernels_.stage_merge, span, stream, merge_args);
+                // PDL: merge may start as soon as stage_add triggers
+                // dependents; it griddepcontrol.waits before reading
+                // staging in-kernel.
+                lr = launch_ex_pdl(kernels_.stage_merge, span, stream,
+                                   merge_args);
             }
             return lr;
         });
@@ -1880,9 +1918,9 @@ private:
             if (lr == kCudaSuccess) {
                 void* merge_args[] = {&dev_keys, &dev_staging, &dev_output,
                                       &gpu_keys};
-                lr = launch(kernels_.merge_sparse,
-                            static_cast<long long>(keys.size()), stream,
-                            merge_args);
+                lr = launch_ex_pdl(kernels_.merge_sparse,
+                                   static_cast<long long>(keys.size()), stream,
+                                   merge_args);
             }
             return lr;
         });
@@ -1929,6 +1967,74 @@ private:
             (items + block_size_ - 1) / block_size_);
         return api_.cuLaunchKernel(kernel, grid, 1, 1, block_size_, 1, 1, 0,
                                    stream, args, nullptr);
+    }
+
+    // Programmatic Dependent Launch (PDL): launch via
+    // cuLaunchKernelEx(config, fn, args) with
+    // CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION=6 set,
+    // so this kernel may start as soon as the primary kernel's
+    // blocks execute griddepcontrol.launch_dependents. Falls back
+    // to a plain launch when the entry point is unavailable or the
+    // extended launch is rejected (a rejected launch did not
+    // execute, so retrying directly is safe). Callers must ensure
+    // the dependent kernel either does not read the primary's
+    // outputs (disjoint spans, checked by stream_predecessor_disjoint)
+    // or waits via griddepcontrol.wait in-kernel (merge kernels).
+    CUresult launch_ex_pdl(CUfunction kernel, long long items,
+                           CUstream stream, void** args) {
+        if (!api_.cuLaunchKernelEx) {
+            return launch(kernel, items, stream, args);
+        }
+        struct alignas(8) LaunchAttr {
+            std::uint32_t id = 0;
+            std::uint32_t pad = 0;
+            std::uint64_t value[7] = {};
+        };
+        struct LaunchConfig {
+            unsigned int gridX, gridY, gridZ;
+            unsigned int blockX, blockY, blockZ;
+            unsigned int sharedMemBytes;
+            CUstream hStream;
+            LaunchAttr* attrs;
+            unsigned int numAttrs;
+        };
+        LaunchAttr attr{};
+        attr.id = kCuLaunchAttributeProgrammaticStreamSerialization;
+        attr.value[0] = 1;  // programmaticStreamSerializationAllowed
+        LaunchConfig cfg{};
+        cfg.gridX = static_cast<unsigned int>((items + block_size_ - 1) /
+                                              block_size_);
+        cfg.gridY = 1;
+        cfg.gridZ = 1;
+        cfg.blockX = block_size_;
+        cfg.blockY = 1;
+        cfg.blockZ = 1;
+        cfg.sharedMemBytes = 0;
+        cfg.hStream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        CUresult r = api_.cuLaunchKernelEx(&cfg, kernel, args, nullptr);
+        if (r != kCudaSuccess) {
+            return launch(kernel, items, stream, args);
+        }
+        return r;
+    }
+
+    // True when the stream has pending work whose destination span
+    // is disjoint from [dest_min, dest_min+span) -- the precondition
+    // for launching this submission early via PDL without a
+    // griddepcontrol.wait (the kernels touch disjoint outputs).
+    bool stream_predecessor_disjoint(CUstream stream, long long dest_min,
+                                     long long span) {
+        bool any = false;
+        for (const auto& entry : pending_) {
+            if (entry.second.stream != stream) continue;
+            any = true;
+            const long long b = entry.second.dest_min;
+            const long long e = b + entry.second.span;
+            if (dest_min < e && b < dest_min + span) return false;
+        }
+        return any;
     }
 
     // Execute launch_fn either directly (graphs disabled or capture
@@ -2386,7 +2492,7 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                                ? ", " + std::to_string(sm_count) + " SMs"
                                : std::string()) +
                           (graphs_enabled ? ", graphs" : ", direct launches") +
-                          ")";
+                          (api.cuLaunchKernelEx ? ", pdl" : "") + ")";
     return std::unique_ptr<ExecutionBackend>(new NvptxBackend(
         std::move(api), module, kernels, std::move(streams), device,
         use_managed, kind, block_size, graphs_enabled));

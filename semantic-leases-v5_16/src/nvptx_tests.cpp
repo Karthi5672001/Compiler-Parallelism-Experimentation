@@ -169,6 +169,8 @@ void test_capability_declaration(ExecutionBackend& nvptx) {
     check(nvptx_backend_description().find(", graphs") !=
               std::string::npos,
           "NVPTX backend reports CUDA graph capture support");
+    check(nvptx_backend_description().find(", pdl") != std::string::npos,
+          "NVPTX backend reports programmatic dependent launch support");
 }
 
 void test_staged_capability(ExecutionBackend& staged) {

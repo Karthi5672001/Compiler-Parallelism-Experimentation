@@ -381,11 +381,14 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   after a factory probe (capture/instantiate/launch of a count=0
   kernel); `SL_NVPTX_GRAPHS=0` disables, capture failures fall back
   permanently to direct launches. Backend description reports
-  `, graphs`. PDL (`cuLaunchKernelEx`) was probed standalone and is
-  rejected by the Docker/WSL shim (400 on all attributes) — deferred
-  to native environments; TMA deferred (symbol present, marginal
-  for 1D span copies on the managed path). `--nvptx-tests` now 42
-  checks; forced 200k mixed still all-GPU correct.
+  `, graphs`. PDL is implemented (see correction below): primary
+  kernels trigger dependents with `griddepcontrol.launch_dependents`,
+  disjoint same-stream successors launch early via
+  `cuLaunchKernelEx` (config-first, attribute 6), staged merges
+  `griddepcontrol.wait` before reading staging; TMA deferred
+  (symbol present, marginal for 1D span copies on the managed path).
+  `--nvptx-tests` now 43 checks; forced 200k mixed still all-GPU
+  correct.
 - Vec2 kernel + image validation (2026-12-11): NVPTX conflict-free
   submissions with host-verified contiguous slices use a vec2
   kernel (`ld.global.v2.u64`, scalar tail; v4.u64 needs PTX ISA 8.8
@@ -421,8 +424,12 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   sweep: launch 66.4 us, ~0.96 ns/iter, 0.0304 ns/B — same ballpark
   as the Docker fits (defaults unchanged). Holdout outliers
   reproduce natively (managed-memory shape effect), refit remains
-  rejected. CUDA graphs verified natively; PDL `cuLaunchKernelEx`
-  still returns 400 (DXG driver limitation, not Docker-specific).
+  rejected. CUDA graphs verified natively. Correction (2026-12-11
+  later): earlier PDL probes were wrong — the driver prototype is
+  `cuLaunchKernelEx(&config, f, …)` (config first) with attribute ID
+  6; with the correct protocol PDL passes in Docker, native WSL and
+  native Windows alike and is now implemented in the backend
+  (description reports `, pdl`).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
