@@ -23,6 +23,18 @@ Alternatively run `scripts/windows/setup_wsl2.ps1` from an elevated
 PowerShell — it performs the same check/install and prints the next
 steps.
 
+Distros installed via `--import` (tarball fallback above) have no
+first-run user and default to root. To create a normal user, run
+inside Ubuntu as root once:
+
+```bash
+sudo useradd -m -s /bin/bash <username>
+sudo usermod -aG sudo <username>
+printf '[user]\ndefault=<username>\n' | sudo tee /etc/wsl.conf
+```
+
+then `wsl --terminate Ubuntu` on the host so the default applies.
+
 ### 2. Install the toolchain (inside Ubuntu)
 
 ```bash
