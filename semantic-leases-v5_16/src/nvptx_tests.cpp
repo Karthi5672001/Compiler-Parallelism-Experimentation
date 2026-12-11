@@ -166,6 +166,9 @@ void test_capability_declaration(ExecutionBackend& nvptx) {
           "NVPTX CPU-class adapter refuses staged execution");
     check(!nvptx.supports(ScheduleMode::Sequential),
           "NVPTX adapter refuses sequential execution");
+    check(nvptx_backend_description().find(", graphs") !=
+              std::string::npos,
+          "NVPTX backend reports CUDA graph capture support");
 }
 
 void test_staged_capability(ExecutionBackend& staged) {

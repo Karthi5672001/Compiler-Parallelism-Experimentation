@@ -655,6 +655,25 @@ behind the same hardware gates.
   (no FP-reproducible port yet), cost terms calibrated in-container
   (bare-metal recalibration advisable), pipeline depth fixed at 2.
 
+### 16.6 CUDA graphs; PDL/TMA findings
+
+- Launch sequences (direct, staged dense/sparse pairs) are captured
+  into CUDA graphs keyed by (mode, buffer pointers, scalar params)
+  after a factory-time probe (capture + instantiate + launch of a
+  count=0 conflict-free launch on a scratch basis); captures that
+  fail at any step disable graphs for that backend and fall back to
+  direct launches. `SL_NVPTX_GRAPHS=0` forces the direct path.
+  Verified in the Docker/WSL shim (graphs work there; backend
+  description reports `, graphs`).
+- PDL probed standalone: `cuLaunchKernelEx` with a correctly sized
+  64-byte `CUlaunchAttribute` returns 400 (invalid resource handle)
+  for all attribute ids in the shim — deferred to native
+  environments, where the kernel-side `griddepcontrol` protocol
+  would also be needed.
+- TMA: `cuTensorMapEncodeTiled` exists in the shim, but tensor-map
+  copies buy little for 1-D span copies on the managed path;
+  deferred to a bare-metal revisit.
+
 ## Stage 17 — Tier-3/4 extensions: FP parity, MLIR proofs, lowering spike, energy
 
 ### 17.1 NVPTX FP-reproducible kernels (Tier-2 completion)

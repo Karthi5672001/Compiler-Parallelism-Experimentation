@@ -376,6 +376,16 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   delta-buffer frontends, gem5, and cross-process leases are
   designed/documented (`scripts/gem5/README.md`, FIX_PLAN Stage 17)
   but not implemented.
+- NVPTX CUDA graphs (Tier-2 completion, 2026-12-11): launch
+  sequences are captured per (kernel, buffers, parameters) shape
+  after a factory probe (capture/instantiate/launch of a count=0
+  kernel); `SL_NVPTX_GRAPHS=0` disables, capture failures fall back
+  permanently to direct launches. Backend description reports
+  `, graphs`. PDL (`cuLaunchKernelEx`) was probed standalone and is
+  rejected by the Docker/WSL shim (400 on all attributes) — deferred
+  to native environments; TMA deferred (symbol present, marginal
+  for 1D span copies on the managed path). `--nvptx-tests` now 42
+  checks; forced 200k mixed still all-GPU correct.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

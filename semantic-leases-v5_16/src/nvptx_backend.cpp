@@ -49,6 +49,12 @@
 //     remains idempotent afterwards. A failed submission never copies
 //     back: the output is untouched and the caller fails the leases
 //     without retrying.
+//   * Launch sequences are captured into CUDA graphs per
+//     (kernel, buffers, parameters) shape when the factory probe
+//     succeeds (SL_NVPTX_GRAPHS=0 disables); capture/instantiate
+//     failures fall back permanently to direct launches. PDL
+//     (cuLaunchKernelEx) is rejected by the Docker/WSL shim and is
+//     not used.
 
 #include "semantic_leases.hpp"
 
@@ -115,6 +121,19 @@ using PFN_cuLaunchKernel = CUresult (*)(CUfunction, unsigned int, unsigned int,
                                         unsigned int, unsigned int, unsigned int,
                                         unsigned int, unsigned int, CUstream,
                                         void**, void**);
+// CUDA graphs (optional, probed at factory time): capture a launch
+// sequence once per (kernel, buffers, parameters) shape and replay
+// it with cuGraphLaunch, cutting per-submission launch overhead.
+using CUgraph = void*;
+using CUgraphExec = void*;
+using CUgraphNode = void*;
+using PFN_cuStreamBeginCapture = CUresult (*)(CUstream, int);
+using PFN_cuStreamEndCapture = CUresult (*)(CUstream, CUgraph*);
+using PFN_cuGraphInstantiate = CUresult (*)(CUgraphExec*, CUgraph,
+                                            CUgraphNode*, char*, std::size_t);
+using PFN_cuGraphLaunch = CUresult (*)(CUgraphExec, CUstream);
+using PFN_cuGraphDestroy = CUresult (*)(CUgraph);
+using PFN_cuGraphExecDestroy = CUresult (*)(CUgraphExec);
 
 struct DriverApi {
     void* handle = nullptr;
@@ -142,6 +161,19 @@ struct DriverApi {
     PFN_cuStreamQuery cuStreamQuery = nullptr;
     PFN_cuStreamSynchronize cuStreamSynchronize = nullptr;
     PFN_cuLaunchKernel cuLaunchKernel = nullptr;
+    // Optional graph entry points (probed, not required).
+    PFN_cuStreamBeginCapture cuStreamBeginCapture = nullptr;
+    PFN_cuStreamEndCapture cuStreamEndCapture = nullptr;
+    PFN_cuGraphInstantiate cuGraphInstantiate = nullptr;
+    PFN_cuGraphLaunch cuGraphLaunch = nullptr;
+    PFN_cuGraphDestroy cuGraphDestroy = nullptr;
+    PFN_cuGraphExecDestroy cuGraphExecDestroy = nullptr;
+
+    bool has_graph_api() const {
+        return cuStreamBeginCapture && cuStreamEndCapture &&
+               cuGraphInstantiate && cuGraphLaunch && cuGraphDestroy &&
+               cuGraphExecDestroy;
+    }
 
     template <typename Fn>
     bool load(const char* name, Fn& slot) {
@@ -190,6 +222,12 @@ struct DriverApi {
         ok = load("cuStreamQuery", cuStreamQuery) && ok;
         ok = load("cuStreamSynchronize", cuStreamSynchronize) && ok;
         ok = load("cuLaunchKernel", cuLaunchKernel) && ok;
+        load("cuStreamBeginCapture", cuStreamBeginCapture);
+        load("cuStreamEndCapture", cuStreamEndCapture);
+        load("cuGraphInstantiate", cuGraphInstantiate);
+        load("cuGraphLaunch", cuGraphLaunch);
+        load("cuGraphDestroy", cuGraphDestroy);
+        load("cuGraphExecDestroy", cuGraphExecDestroy);
         if (!ok) {
             why = "libcuda is missing required driver-API entry points";
             dlclose(handle);
@@ -1115,6 +1153,60 @@ struct PendingWork {
     bool copied_back = false;
 };
 
+// Cache key for graph-captured launch sequences: every input that
+// determines the captured kernel launches (mode, buffer pointers,
+// scalar parameters). Graphs are never evicted (destroying an exec
+// with launches in flight would be illegal); the cache is bounded
+// by the distinct shapes the executor submits and destroyed with
+// the backend.
+struct GraphKey {
+    int mode = 0;  // 0 CF, 1 atomic, 2 staged dense, 3 staged sparse
+    CUdeviceptr index_ptr = 0;
+    CUdeviceptr output_ptr = 0;
+    CUdeviceptr staging_ptr = 0;
+    CUdeviceptr dests_ptr = 0;
+    CUdeviceptr deltas_ptr = 0;
+    CUdeviceptr keys_ptr = 0;
+    std::uint32_t work_scale = 0;
+    std::uint32_t count = 0;
+    std::uint64_t begin = 0;
+    std::uint64_t dest_min = 0;
+    std::uint64_t span = 0;
+    std::uint64_t keys_count = 0;
+    bool operator==(const GraphKey& o) const {
+        return mode == o.mode && index_ptr == o.index_ptr &&
+               output_ptr == o.output_ptr && staging_ptr == o.staging_ptr &&
+               dests_ptr == o.dests_ptr && deltas_ptr == o.deltas_ptr &&
+               keys_ptr == o.keys_ptr && work_scale == o.work_scale &&
+               count == o.count && begin == o.begin &&
+               dest_min == o.dest_min && span == o.span &&
+               keys_count == o.keys_count;
+    }
+};
+
+struct GraphKeyHash {
+    std::size_t operator()(const GraphKey& k) const {
+        std::size_t h = static_cast<std::size_t>(k.mode) + 1;
+        auto mix = [&h](std::uint64_t v) {
+            h ^= std::hash<std::uint64_t>{}(v + 0x9e3779b97f4a7c15ULL +
+                                            (h << 6) + (h >> 2));
+        };
+        mix(k.index_ptr);
+        mix(k.output_ptr);
+        mix(k.staging_ptr);
+        mix(k.dests_ptr);
+        mix(k.deltas_ptr);
+        mix(k.keys_ptr);
+        mix(k.work_scale);
+        mix(k.count);
+        mix(k.begin);
+        mix(k.dest_min);
+        mix(k.span);
+        mix(k.keys_count);
+        return h;
+    }
+};
+
 struct Kernels {
     CUfunction conflict_free = nullptr;
     CUfunction atomic = nullptr;
@@ -1131,7 +1223,7 @@ public:
     NvptxBackend(DriverApi api, CUmodule module, Kernels kernels,
                  std::vector<CUstream> streams, CUdevice device,
                  bool use_managed, ComponentKind kind,
-                 unsigned int block_size)
+                 unsigned int block_size, bool graphs_enabled)
         : api_(std::move(api)),
           module_(module),
           kernels_(kernels),
@@ -1140,10 +1232,17 @@ public:
           use_managed_(use_managed),
           kind_(kind),
           block_size_(block_size),
+          graphs_enabled_(graphs_enabled),
           cpu_component_(make_cpu_component()),
           near_memory_component_(make_near_memory_component()) {}
 
     ~NvptxBackend() override {
+        if (api_.cuGraphExecDestroy) {
+            for (auto& entry : graph_cache_) {
+                api_.cuGraphExecDestroy(entry.second);
+            }
+        }
+        graph_cache_.clear();
         if (api_.cuStreamDestroy) {
             for (CUstream stream : streams_) {
                 if (stream) api_.cuStreamDestroy(stream);
@@ -1327,7 +1426,18 @@ private:
         void* args[] = {&dev_output, &dev_index,   &work_scale,
                         &gpu_count,   &gpu_begin,   &gpu_dest_min,
                         &gpu_span};
-        const CUresult launched = launch(kernel, count, stream, args);
+        GraphKey graph_key;
+        graph_key.mode =
+            request.mode == ScheduleMode::AtomicParallel ? 1 : 0;
+        graph_key.index_ptr = dev_index;
+        graph_key.output_ptr = dev_output;
+        graph_key.work_scale = work_scale;
+        graph_key.count = gpu_count;
+        graph_key.begin = gpu_begin;
+        graph_key.dest_min = gpu_dest_min;
+        graph_key.span = gpu_span;
+        const CUresult launched = launch_or_graph(
+            graph_key, stream, [&]() { return launch(kernel, count, stream, args); });
         if (launched != kCudaSuccess) {
             release_buffers(buffer_index);
             why = "NVPTX kernel launch failed: " +
@@ -1422,11 +1532,24 @@ private:
         void* stage_args[] = {&dev_staging, &dev_index, &work_scale,
                               &gpu_count,   &gpu_begin, &gpu_dest_min,
                               &gpu_span};
-        r = launch(kernels_.stage_add, count, stream, stage_args);
-        if (r == kCudaSuccess) {
-            void* merge_args[] = {&dev_staging, &dev_output, &gpu_span};
-            r = launch(kernels_.stage_merge, span, stream, merge_args);
-        }
+        GraphKey graph_key;
+        graph_key.mode = 2;
+        graph_key.index_ptr = dev_index;
+        graph_key.output_ptr = dev_output;
+        graph_key.staging_ptr = dev_staging;
+        graph_key.work_scale = work_scale;
+        graph_key.count = gpu_count;
+        graph_key.begin = gpu_begin;
+        graph_key.dest_min = gpu_dest_min;
+        graph_key.span = gpu_span;
+        r = launch_or_graph(graph_key, stream, [&]() {
+            CUresult lr = launch(kernels_.stage_add, count, stream, stage_args);
+            if (lr == kCudaSuccess) {
+                void* merge_args[] = {&dev_staging, &dev_output, &gpu_span};
+                lr = launch(kernels_.stage_merge, span, stream, merge_args);
+            }
+            return lr;
+        });
         if (r != kCudaSuccess) {
             release_buffers(buffer_index);
             why = "NVPTX staged kernel launch failed: " +
@@ -1538,14 +1661,28 @@ private:
         CUdeviceptr dev_output = buffers.output_ptr;
         void* stage_args[] = {&dev_dests, &dev_deltas, &dev_keys,
                               &dev_staging, &gpu_keys,  &gpu_count};
-        r = launch(kernels_.stage_sparse_add, count, stream, stage_args);
-        if (r == kCudaSuccess) {
-            void* merge_args[] = {&dev_keys, &dev_staging, &dev_output,
-                                  &gpu_keys};
-            r = launch(kernels_.merge_sparse,
-                       static_cast<long long>(keys.size()), stream,
-                       merge_args);
-        }
+        GraphKey graph_key;
+        graph_key.mode = 3;
+        graph_key.output_ptr = dev_output;
+        graph_key.staging_ptr = dev_staging;
+        graph_key.dests_ptr = dev_dests;
+        graph_key.deltas_ptr = dev_deltas;
+        graph_key.keys_ptr = dev_keys;
+        graph_key.count = static_cast<std::uint32_t>(count);
+        graph_key.span = static_cast<std::uint64_t>(span);
+        graph_key.keys_count = gpu_keys;
+        r = launch_or_graph(graph_key, stream, [&]() {
+            CUresult lr =
+                launch(kernels_.stage_sparse_add, count, stream, stage_args);
+            if (lr == kCudaSuccess) {
+                void* merge_args[] = {&dev_keys, &dev_staging, &dev_output,
+                                      &gpu_keys};
+                lr = launch(kernels_.merge_sparse,
+                            static_cast<long long>(keys.size()), stream,
+                            merge_args);
+            }
+            return lr;
+        });
         if (r != kCudaSuccess) {
             release_buffers(buffer_index);
             why = "NVPTX sparse staged launch failed: " +
@@ -1589,6 +1726,45 @@ private:
             (items + block_size_ - 1) / block_size_);
         return api_.cuLaunchKernel(kernel, grid, 1, 1, block_size_, 1, 1, 0,
                                    stream, args, nullptr);
+    }
+
+    // Execute launch_fn either directly (graphs disabled or capture
+    // failed) or via a cached CUDA graph for this launch shape.
+    // Capture/instantiate failures disable graphs permanently for
+    // this backend and fall back to the direct launch, so graph
+    // support can never break a submission that would otherwise work.
+    CUresult launch_or_graph(const GraphKey& key, CUstream stream,
+                             const std::function<CUresult()>& launch_fn) {
+        if (!graphs_enabled_) return launch_fn();
+        auto it = graph_cache_.find(key);
+        if (it != graph_cache_.end()) {
+            return api_.cuGraphLaunch(it->second, stream);
+        }
+        CUresult r = api_.cuStreamBeginCapture(stream, 0);
+        if (r != kCudaSuccess) {
+            graphs_enabled_ = false;
+            return launch_fn();
+        }
+        r = launch_fn();
+        CUgraph graph = nullptr;
+        const CUresult end_r = api_.cuStreamEndCapture(stream, &graph);
+        if (r != kCudaSuccess || end_r != kCudaSuccess) {
+            if (graph) api_.cuGraphDestroy(graph);
+            graphs_enabled_ = false;
+            return launch_fn();
+        }
+        CUgraphExec exec = nullptr;
+        CUgraphNode error_node = nullptr;
+        char log_buffer[1024] = {};
+        r = api_.cuGraphInstantiate(&exec, graph, &error_node, log_buffer,
+                                    sizeof(log_buffer));
+        api_.cuGraphDestroy(graph);
+        if (r != kCudaSuccess) {
+            graphs_enabled_ = false;
+            return launch_fn();
+        }
+        graph_cache_[key] = exec;
+        return api_.cuGraphLaunch(exec, stream);
     }
 
     bool alloc_buffer(std::size_t bytes, CUdeviceptr& ptr,
@@ -1793,6 +1969,8 @@ private:
     bool use_managed_ = false;
     ComponentKind kind_ = ComponentKind::CpuClass;
     unsigned int block_size_ = 256;
+    bool graphs_enabled_ = false;
+    std::unordered_map<GraphKey, CUgraphExec, GraphKeyHash> graph_cache_;
     Component cpu_component_;
     Component near_memory_component_;
     std::deque<BufferSet> pool_;
@@ -1935,6 +2113,55 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
         streams.push_back(stream);
     }
 
+    // CUDA-graph support probe: capture a no-op (count=0) launch of
+    // the conflict-free kernel on the first stream, instantiate and
+    // launch it once. Any failure leaves graphs disabled (direct
+    // launches); SL_NVPTX_GRAPHS=0 forces that path. Captured
+    // launches do not execute, and the count=0 launch is a no-op
+    // even when replayed by the probe graph launch.
+    bool graphs_enabled = false;
+    {
+        const char* env = std::getenv("SL_NVPTX_GRAPHS");
+        const bool env_off = env && std::string(env) == "0";
+        if (!env_off && api.has_graph_api() && !streams.empty()) {
+            CUdeviceptr zero_ptr = 0;
+            std::uint32_t zero32 = 0;
+            std::uint64_t zero64 = 0;
+            void* zero_args[] = {&zero_ptr, &zero_ptr, &zero32, &zero32,
+                                 &zero32,   &zero64,   &zero64};
+            CUresult pr =
+                api.cuStreamBeginCapture(streams[0], 0);
+            if (pr == kCudaSuccess) {
+                pr = api.cuLaunchKernel(kernels.conflict_free, 1, 1, 1, 256,
+                                        1, 1, 0, streams[0], zero_args,
+                                        nullptr);
+                CUgraph probe_graph = nullptr;
+                const CUresult end_r =
+                    api.cuStreamEndCapture(streams[0], &probe_graph);
+                if (pr == kCudaSuccess && end_r == kCudaSuccess &&
+                    probe_graph) {
+                    CUgraphExec probe_exec = nullptr;
+                    CUgraphNode error_node = nullptr;
+                    char log_buffer[1024] = {};
+                    pr = api.cuGraphInstantiate(&probe_exec, probe_graph,
+                                                &error_node, log_buffer,
+                                                sizeof(log_buffer));
+                    api.cuGraphDestroy(probe_graph);
+                    if (pr == kCudaSuccess && probe_exec) {
+                        pr = api.cuGraphLaunch(probe_exec, streams[0]);
+                        if (pr == kCudaSuccess) {
+                            pr = api.cuStreamSynchronize(streams[0]);
+                        }
+                        api.cuGraphExecDestroy(probe_exec);
+                        graphs_enabled = pr == kCudaSuccess;
+                    }
+                } else if (probe_graph) {
+                    api.cuGraphDestroy(probe_graph);
+                }
+            }
+        }
+    }
+
     // Allocation strategy probe: prefer explicit device allocations;
     // some environments (notably Docker/WSL DXG shims) reject
     // cuMemAlloc with CUDA_ERROR_INVALID_CONTEXT while managed
@@ -1954,10 +2181,11 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                           (sm_count > 0
                                ? ", " + std::to_string(sm_count) + " SMs"
                                : std::string()) +
+                          (graphs_enabled ? ", graphs" : ", direct launches") +
                           ")";
     return std::unique_ptr<ExecutionBackend>(new NvptxBackend(
         std::move(api), module, kernels, std::move(streams), device,
-        use_managed, kind, block_size));
+        use_managed, kind, block_size, graphs_enabled));
 }
 
 // The embedded PTX targets sm_90 (compute capability 9.0). For

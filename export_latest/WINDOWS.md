@@ -150,7 +150,9 @@ runs cost-aware (add `--nvptx-force` or `--nvptx-pipeline` to force
 GPU execution; `--nvptx-sweep` recalibrates the cost terms,
 `--nvptx-holdout` refits with held-out scoring, `--nvptx-energy`
 reports NVML board-power energy, and `--nvptx-fp-repro` checks the
-bitwise-reproducible FP kernels).
+bitwise-reproducible FP kernels). Launch sequences are CUDA-graph
+captured automatically when the driver supports it
+(`SL_NVPTX_GRAPHS=0` disables).
 
 ## Path C (experimental, unverified): native Windows
 
