@@ -1,0 +1,1308 @@
+#include "semantic_leases.hpp"
+
+// Tier-4 observability: os_signpost intervals (Apple) around region
+// execution and backend submit/wait, visible in Instruments. No-op
+// on other platforms. RAII so every return path ends its intervals.
+#if defined(__APPLE__)
+#include <os/signpost.h>
+namespace {
+os_log_t sl_signpost_log() {
+    static os_log_t log =
+        os_log_create("com.semantic-leases.runtime", "execute");
+    return log;
+}
+enum class SignpostKind { Region, Submit, Wait };
+// Interval names must be string literals at the callsite macro, so
+// the RAII guard switches on kind (names: execute_region/submit/wait).
+struct SignpostInterval {
+    explicit SignpostInterval(SignpostKind interval_kind)
+        : kind(interval_kind),
+          id(os_signpost_id_make_with_pointer(sl_signpost_log(), this)) {
+        switch (kind) {
+            case SignpostKind::Region:
+                os_signpost_interval_begin(sl_signpost_log(), id,
+                                           "execute_region");
+                break;
+            case SignpostKind::Submit:
+                os_signpost_interval_begin(sl_signpost_log(), id, "submit");
+                break;
+            case SignpostKind::Wait:
+                os_signpost_interval_begin(sl_signpost_log(), id, "wait");
+                break;
+        }
+    }
+    ~SignpostInterval() {
+        switch (kind) {
+            case SignpostKind::Region:
+                os_signpost_interval_end(sl_signpost_log(), id,
+                                         "execute_region");
+                break;
+            case SignpostKind::Submit:
+                os_signpost_interval_end(sl_signpost_log(), id, "submit");
+                break;
+            case SignpostKind::Wait:
+                os_signpost_interval_end(sl_signpost_log(), id, "wait");
+                break;
+        }
+    }
+    SignpostInterval(const SignpostInterval&) = delete;
+    SignpostInterval& operator=(const SignpostInterval&) = delete;
+    SignpostKind kind;
+    os_signpost_id_t id;
+};
+}  // namespace
+#else
+enum class SignpostKind { Region, Submit, Wait };
+struct SignpostInterval {
+    explicit SignpostInterval(SignpostKind) {}
+};
+#endif
+
+std::uint64_t work(long long i, int work_scale) {
+    std::uint64_t x = static_cast<std::uint64_t>(i + 1);
+
+    for (int k = 0; k < 20 * work_scale; ++k) {
+        x = x * 1664525ULL + 1013904223ULL;
+        x ^= (x >> 13);
+    }
+
+    return x & 1023ULL;
+}
+
+double milliseconds(
+    Clock::time_point a,
+    Clock::time_point b
+) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// Single source of truth for the dense-vs-hash staging decision.
+// Used by the near-memory backend, the cost estimator and the
+// benchmark feature extraction so they cannot classify the same
+// window differently (V5.6 correction).
+bool use_dense_staging(long long span, long long iterations) {
+    return span > 0 &&
+           span <= std::max<long long>(4096, 4 * iterations);
+}
+
+void run_sequential(
+    const std::vector<int>& index,
+    Data& A,
+    int work_scale
+) {
+    for (long long i = 0;
+         i < static_cast<long long>(index.size());
+         ++i) {
+
+        A[static_cast<std::size_t>(index[i])] += work(i, work_scale);
+    }
+}
+
+// Conventional whole-loop OpenMP baseline. Correct ONLY when all
+// indices are known distinct (unique pattern); it has no atomics
+// and must never be used on conflicting input.
+void run_parallel_conflictfree_baseline(
+    const std::vector<int>& index,
+    Data& A,
+    int work_scale
+) {
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0;
+         i < static_cast<long long>(index.size());
+         ++i) {
+
+        A[static_cast<std::size_t>(index[i])] += work(i, work_scale);
+    }
+}
+
+// V5.5 staged backend with two strategies:
+//  * dense: direct-addressed local buffer over [dest_min, +span),
+//    modelling SRAM-indexed staging (chosen when the certificate's
+//    destination span is bounded);
+//  * hash: unordered_map staging (fallback for wide spans).
+// Both sub-measure allocation / accumulation / merge separately.
+// Unsigned addition is associative/commutative, so both are exact.
+void execute_near_memory_window(
+    const std::vector<int>& index,
+    long long begin,
+    long long end,
+    Data& A,
+    NearMemoryStats* stats,
+    long long dest_min_hint,
+    long long dest_span_hint,
+    int work_scale
+) {
+    const long long iters = std::max<long long>(0, end - begin);
+    bool dense_requested =
+        dest_min_hint >= 0 && use_dense_staging(dest_span_hint, iters);
+
+    // Defensive range check before any staging: a destination outside
+    // the hinted [dest_min, dest_min+span) range means the hint cannot
+    // be trusted, so dense staging is abandoned.
+    if (dense_requested) {
+        for (long long i = begin; i < end; ++i) {
+            const long long dest =
+                static_cast<long long>(index[static_cast<std::size_t>(i)]);
+            if (dest < dest_min_hint ||
+                dest >= dest_min_hint + dest_span_hint) {
+                dense_requested = false;
+                break;
+            }
+        }
+    }
+
+    // V5.9: parallel staging with per-thread private buffers, merged
+    // once at commit. work() is pure and unsigned addition is
+    // associative/commutative, so the result is exact regardless of
+    // partitioning or merge order.
+    // Parallel staging only pays off when the window carries enough
+    // work to amortise a parallel-region fork/join. At window 1024 it
+    // was measured to be slower than serial staging, so the threshold
+    // is 4096 iteration-units of work (scaled by the work knob).
+    const int thread_count = std::max(1, omp_get_max_threads());
+    const bool parallel_staging =
+        thread_count > 1 && iters * work_scale >= 4096;
+
+    const bool parallel_dense =
+        parallel_staging && dense_requested &&
+        static_cast<long long>(thread_count) *
+                static_cast<long long>(dest_span_hint) * 8
+            <= (16LL << 20);
+
+    enum class Strategy {
+        SerialDense,
+        SerialHash,
+        ParallelDense,
+        ParallelHash
+    };
+
+    Strategy strategy = Strategy::SerialHash;
+    if (parallel_dense) strategy = Strategy::ParallelDense;
+    else if (parallel_staging) strategy = Strategy::ParallelHash;
+    else if (dense_requested) strategy = Strategy::SerialDense;
+
+    const auto alloc_start = Clock::now();
+
+    std::vector<std::vector<std::uint64_t>> dense_buffers;
+    std::vector<std::unordered_map<int, std::uint64_t>> hash_buffers;
+    std::vector<std::uint64_t> dense_buffer;
+    std::unordered_map<int, std::uint64_t> hash_staging;
+
+    switch (strategy) {
+        case Strategy::ParallelDense:
+            dense_buffers.assign(
+                static_cast<std::size_t>(thread_count),
+                std::vector<std::uint64_t>(
+                    static_cast<std::size_t>(dest_span_hint), 0));
+            break;
+        case Strategy::ParallelHash:
+            hash_buffers.resize(static_cast<std::size_t>(thread_count));
+            break;
+        case Strategy::SerialDense:
+            dense_buffer.assign(
+                static_cast<std::size_t>(dest_span_hint), 0);
+            break;
+        case Strategy::SerialHash:
+            hash_staging.reserve(static_cast<std::size_t>(iters));
+            break;
+    }
+    const auto accum_start = Clock::now();
+
+    switch (strategy) {
+        case Strategy::ParallelDense:
+            #pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                auto& buffer = dense_buffers[static_cast<std::size_t>(tid)];
+                #pragma omp for schedule(static)
+                for (long long i = begin; i < end; ++i) {
+                    buffer[static_cast<std::size_t>(
+                        static_cast<long long>(
+                            index[static_cast<std::size_t>(i)]) -
+                        dest_min_hint)] += work(i, work_scale);
+                }
+            }
+            break;
+
+        case Strategy::ParallelHash:
+            #pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                auto& local = hash_buffers[static_cast<std::size_t>(tid)];
+                #pragma omp for schedule(static)
+                for (long long i = begin; i < end; ++i) {
+                    local[index[static_cast<std::size_t>(i)]] += work(i, work_scale);
+                }
+            }
+            break;
+
+        case Strategy::SerialDense:
+            for (long long i = begin; i < end; ++i) {
+                dense_buffer[static_cast<std::size_t>(
+                    static_cast<long long>(
+                        index[static_cast<std::size_t>(i)]) -
+                    dest_min_hint)] += work(i, work_scale);
+            }
+            break;
+
+        case Strategy::SerialHash:
+            for (long long i = begin; i < end; ++i) {
+                hash_staging[index[static_cast<std::size_t>(i)]] += work(i, work_scale);
+            }
+            break;
+    }
+    const auto merge_start = Clock::now();
+    long long merged_entries = 0;
+
+    switch (strategy) {
+        case Strategy::ParallelDense:
+            for (long long off = 0; off < dest_span_hint; ++off) {
+                std::uint64_t sum = 0;
+                for (int t = 0; t < thread_count; ++t) {
+                    sum += dense_buffers[static_cast<std::size_t>(t)]
+                                        [static_cast<std::size_t>(off)];
+                }
+                if (sum != 0) {
+                    A[static_cast<std::size_t>(dest_min_hint + off)] += sum;
+                    ++merged_entries;
+                }
+            }
+            break;
+
+        case Strategy::ParallelHash:
+            for (auto& local : hash_buffers) {
+                for (const auto& entry : local) {
+                    A[static_cast<std::size_t>(entry.first)] += entry.second;
+                    ++merged_entries;
+                }
+            }
+            break;
+
+        case Strategy::SerialDense:
+            for (long long off = 0; off < dest_span_hint; ++off) {
+                const std::uint64_t value =
+                    dense_buffer[static_cast<std::size_t>(off)];
+                if (value != 0) {
+                    A[static_cast<std::size_t>(dest_min_hint + off)] += value;
+                    ++merged_entries;
+                }
+            }
+            break;
+
+        case Strategy::SerialHash:
+            for (const auto& entry : hash_staging) {
+                A[static_cast<std::size_t>(entry.first)] += entry.second;
+                ++merged_entries;
+            }
+            break;
+    }
+    const auto merge_end = Clock::now();
+
+    if (stats) {
+        const double alloc_ms = milliseconds(alloc_start, accum_start);
+        const double accum_ms = milliseconds(accum_start, merge_start);
+        stats->allocation_ms += alloc_ms;
+        stats->accumulation_ms += accum_ms;
+        stats->staging_ms += alloc_ms + accum_ms;
+        stats->merge_ms += milliseconds(merge_start, merge_end);
+        ++stats->staged_windows;
+        if (strategy == Strategy::ParallelDense ||
+            strategy == Strategy::SerialDense) {
+            ++stats->dense_staged_windows;
+        }
+        else {
+            ++stats->hash_staged_windows;
+        }
+
+        // V5.14 activity accounting.
+        long long staging_bytes = 0;
+        switch (strategy) {
+            case Strategy::ParallelDense:
+                staging_bytes = static_cast<long long>(thread_count) *
+                                static_cast<long long>(dest_span_hint) * 8;
+                break;
+            case Strategy::SerialDense:
+                staging_bytes =
+                    static_cast<long long>(dest_span_hint) * 8;
+                break;
+            case Strategy::ParallelHash:
+                for (const auto& local : hash_buffers) {
+                    staging_bytes +=
+                        static_cast<long long>(local.size()) * 8;
+                }
+                break;
+            case Strategy::SerialHash:
+                staging_bytes =
+                    static_cast<long long>(hash_staging.size()) * 8;
+                break;
+        }
+        stats->staged_bytes += iters * 8;
+        stats->merged_bytes += merged_entries * 8;
+        stats->peak_staging_bytes =
+            std::max(stats->peak_staging_bytes, staging_bytes);
+    }
+}
+
+namespace {
+
+ExecutionBackend* backend_for_mode(const ExecutionBackendSet& backends,
+                                   ScheduleMode mode) {
+    if (mode == ScheduleMode::NearMemoryStaged) {
+        return backends.staged ? backends.staged : backends.near_memory;
+    }
+    if (mode == ScheduleMode::Sequential) return backends.sequential;
+    if (mode == ScheduleMode::ConflictFreeParallel &&
+        backends.conflict_free) {
+        return backends.conflict_free;
+    }
+    if (mode == ScheduleMode::AtomicParallel && backends.atomic) {
+        return backends.atomic;
+    }
+    return backends.cpu;
+}
+
+// V7.0: mechanism-level profitability. Legality and the scheduled
+// mode are already fixed by the pipeline; this only chooses *which*
+// authorised backend executes one batch/window. A null cost model
+// means "forced accelerator" (legacy --metal behaviour): a supplied
+// accelerator slot is used unconditionally.
+bool accelerator_is_profitable(long long iterations,
+                               long long destination_span, int work_scale,
+                               AcceleratorKind kind,
+                               const CostModel* model) {
+    if (!model) return true;
+    const int threads = omp_get_max_threads();
+    const double cpu_ms =
+        estimate_cpu_parallel_ms(iterations, threads, work_scale, *model);
+    const long long bytes =
+        accelerator_transfer_bytes(iterations, destination_span);
+    const double accelerator_ms =
+        kind == AcceleratorKind::Nvptx
+            ? estimate_nvptx_ms(iterations, bytes, work_scale, *model)
+            : estimate_metal_ms(iterations, bytes, work_scale, *model);
+    return accelerator_ms < cpu_ms;
+}
+
+int component_id_for_mode(ScheduleMode mode) {
+    return mode == ScheduleMode::NearMemoryStaged ? 1 : 0;
+}
+
+unsigned actions_for_mode(ScheduleMode mode) {
+    return mode == ScheduleMode::NearMemoryStaged
+               ? (LeaseCompute | LeaseStageData)
+               : LeaseCompute;
+}
+
+bool supports_leased_execution(ScheduleMode mode) {
+    return mode == ScheduleMode::ConflictFreeParallel ||
+           mode == ScheduleMode::AtomicParallel ||
+           mode == ScheduleMode::NearMemoryStaged;
+}
+
+bool backend_matches(ExecutionBackend* backend, ScheduleMode mode,
+                     int component_id) {
+    return backend != nullptr &&
+           backend->component().id == component_id &&
+           backend->supports(mode);
+}
+
+bool submit_leases(LeaseManager& manager,
+                   const std::vector<Certificate>& certs,
+                   std::size_t begin, std::size_t end,
+                   int component_id,
+                   const ObjectGenerations& generations,
+                   unsigned actions,
+                   const std::string& requirements_hash,
+                   std::vector<std::size_t>& submitted) {
+    submitted.clear();
+    for (std::size_t k = begin; k < end; ++k) {
+        if (!manager.submit(certs[k].region_id, static_cast<int>(k),
+                            component_id, generations, actions,
+                            requirements_hash)) {
+            return false;
+        }
+        submitted.push_back(k);
+    }
+    return true;
+}
+
+void fail_submitted_leases(LeaseManager& manager,
+                           const std::vector<Certificate>& certs,
+                           const std::vector<std::size_t>& submitted,
+                           int component_id,
+                           const std::string& why) {
+    for (std::size_t k : submitted) {
+        manager.fail(certs[k].region_id, static_cast<int>(k),
+                     component_id, why);
+    }
+}
+
+void complete_submitted_leases(LeaseManager& manager,
+                               const std::vector<Certificate>& certs,
+                               const std::vector<std::size_t>& submitted,
+                               int component_id,
+                               bool retire,
+                               bool& all_completed) {
+    all_completed = true;
+    for (std::size_t k : submitted) {
+        if (!manager.complete(certs[k].region_id, static_cast<int>(k),
+                              component_id, retire)) {
+            all_completed = false;
+            return;
+        }
+    }
+}
+
+}  // namespace
+
+void execute_region_v5(
+    const SemanticRequirements& req,
+    const std::vector<int>& index,
+    Data& A,
+    const std::vector<Certificate>& certs,
+    const std::vector<ScheduleDecision>& schedules,
+    LeaseManager& lease_manager,
+    const ObjectGenerations& generations,
+    bool& application_work_started,
+    const std::function<void()>* inside_execution_hook,
+    NearMemoryStats* near_memory_stats,
+    bool expire_after_use,
+    const ExecutionBackendSet* backends,
+    const CostModel* accelerator_cost_model,
+    AcceleratorStats* accelerator_stats
+) {
+    application_work_started = false;
+    SignpostInterval region_interval(SignpostKind::Region);
+
+    // TOCTOU model (V5.1): hold lease ownership for the whole
+    // execution. Generation re-checks happen under this lock, so a
+    // mutation/invalidation synchronised through the same mutex
+    // cannot slip between checking and use. (A real system needs
+    // hardware/runtime synchronisation; this models the contract.)
+    std::lock_guard<std::mutex> ownership_lock(*lease_manager.ownership_mutex);
+    lease_manager.revoke_stale(generations);
+
+    if (schedules.size() != certs.size()) {
+        return;  // defensive: caller must supply one decision per window
+    }
+
+    const int cpu_component_id = 0;
+
+    // V6.0: resolve the execution backends once. Missing entries fall
+    // back to the built-in adapters, so existing callers keep the
+    // exact previous CPU/near-memory behaviour.
+    std::unique_ptr<ExecutionBackend> owned_cpu;
+    std::unique_ptr<ExecutionBackend> owned_near_memory;
+    ExecutionBackendSet effective;
+    if (backends) effective = *backends;
+    if (!effective.cpu) {
+        owned_cpu = make_cpu_execution_backend();
+        effective.cpu = owned_cpu.get();
+    }
+    if (!effective.near_memory) {
+        owned_near_memory = make_near_memory_execution_backend();
+        effective.near_memory = owned_near_memory.get();
+    }
+    if (!effective.sequential) effective.sequential = effective.cpu;
+
+    // No leased execution if any window lacks a usable lease where
+    // one is required, is unsafe, or has no backend that matches the
+    // planned component and mode. Caller checks rejection first;
+    // this is the defensive second check using lease state only.
+    for (std::size_t w = 0; w < certs.size(); ++w) {
+        if (certs[w].bounds_status != EvidenceStatus::Proved) return;
+
+        const ScheduleMode mode = schedules[w].mode;
+        const int component_id = component_id_for_mode(mode);
+        if (!backend_matches(backend_for_mode(effective, mode), mode,
+                             component_id)) {
+            return;
+        }
+
+        // V7.0: with a cost-aware accelerator the executor may fall
+        // back to the CPU backend per batch, so both candidates must
+        // match the plan before any work starts. A mismatched
+        // accelerator still aborts the whole region (fail-closed);
+        // it is never silently ignored.
+        if (accelerator_cost_model) {
+            ExecutionBackend* accelerator = nullptr;
+            if (mode == ScheduleMode::ConflictFreeParallel) {
+                accelerator = effective.conflict_free;
+            } else if (mode == ScheduleMode::AtomicParallel) {
+                accelerator = effective.atomic;
+            } else if (mode == ScheduleMode::NearMemoryStaged) {
+                accelerator = effective.staged;
+            }
+            if (accelerator &&
+                (!backend_matches(accelerator, mode, component_id) ||
+                 !backend_matches(mode == ScheduleMode::NearMemoryStaged
+                                      ? effective.near_memory
+                                      : effective.cpu,
+                                  mode, component_id))) {
+                return;
+            }
+        }
+
+        // A lease is required only for parallel-scheduled windows.
+        // Sequentially scheduled windows (profitability, required
+        // conflict-free, or no eligible component) use the
+        // conventional fallback and need no lease (V5.1 fix).
+        if (supports_leased_execution(mode)) {
+            if (!lease_manager.is_usable(certs[w].region_id,
+                                         static_cast<int>(w),
+                                         component_id, generations,
+                                         actions_for_mode(mode),
+                                         req.requirements_hash)) return;
+        }
+    }
+
+    // Test hook invoked while ownership is held (concurrency tests).
+    if (inside_execution_hook && *inside_execution_hook) {
+        (*inside_execution_hook)();
+    }
+
+    const long long N = static_cast<long long>(index.size());
+    const long long window = static_cast<long long>(req.window_size);
+
+    std::size_t w = 0;
+    while (w < certs.size()) {
+        const long long s = static_cast<long long>(w) * window;
+        const long long e = std::min(s + window, N);
+        const ScheduleMode mode = schedules[w].mode;
+        const int component_id = component_id_for_mode(mode);
+
+        // Per-window re-check under ownership immediately before use.
+        {
+            const Permission perm = determine_permission(certs[w], req);
+
+            // Mode/permission consistency: a schedule mode must not
+            // exceed the permission the certificate supports.
+            const bool mode_exceeds_permission =
+                (mode == ScheduleMode::ConflictFreeParallel &&
+                 perm != Permission::ConflictFreeParallel) ||
+                ((mode == ScheduleMode::AtomicParallel ||
+                  mode == ScheduleMode::NearMemoryStaged) &&
+                 perm != Permission::AtomicReduction);
+            if (mode_exceeds_permission) {
+                lease_manager.expire_all();
+                return;
+            }
+
+            if (supports_leased_execution(mode) &&
+                (perm == Permission::ConflictFreeParallel ||
+                 perm == Permission::AtomicReduction) &&
+                !lease_manager.is_usable(certs[w].region_id,
+                                         static_cast<int>(w),
+                                         component_id, generations,
+                                         actions_for_mode(mode),
+                                         req.requirements_hash)) {
+                lease_manager.expire_all();
+                return;
+            }
+        }
+
+        // A window that reached this point has passed the per-window
+        // legality re-check. Application work is marked as started
+        // only once the backend submission is about to be attempted,
+        // because a rejected lease submission performs no work.
+
+        if (mode == ScheduleMode::ConflictFreeParallel) {
+            // V5.9: batch consecutive conflict-free windows into one
+            // parallel region. Safe only because each window is
+            // certified internally distinct AND the certificate
+            // destination ranges are pairwise disjoint; both are
+            // checked here before extending the batch.
+            struct CfBatchInfo {
+                std::size_t run_end = 0;
+                long long batch_begin = 0;
+                long long batch_end = 0;
+                long long run_min = 0;
+                long long run_max = 0;
+            };
+            auto compute_cf_batch = [&](std::size_t first) {
+                CfBatchInfo info;
+                info.run_end = first + 1;
+                info.run_min = certs[first].destination_min;
+                info.run_max = certs[first].destination_min +
+                               certs[first].destination_span - 1;
+                long long run_iterations =
+                    certs[first].window_end - certs[first].window_begin;
+                // V5.9 cap for CPU batches. V7.0: with an accelerator
+                // slot present the cap rises, because GPU launch
+                // latency is only amortised over large batches (the
+                // measured break-even is ~10^5-10^6 iterations); the
+                // cost-aware choice below still falls back to the
+                // CPU for batches where the estimate says so.
+                // Without an accelerator the historical 64K cap is
+                // unchanged.
+                const long long batch_iteration_limit =
+                    effective.conflict_free ? (1LL << 20) : 65536;
+                while (info.run_end < certs.size() &&
+                       run_iterations <= batch_iteration_limit) {
+                    if (schedules[info.run_end].mode !=
+                        ScheduleMode::ConflictFreeParallel) {
+                        break;
+                    }
+                    if (!lease_manager.is_usable(
+                            certs[info.run_end].region_id,
+                            static_cast<int>(info.run_end), cpu_component_id,
+                            generations, LeaseCompute,
+                            req.requirements_hash)) {
+                        break;
+                    }
+                    const long long next_min =
+                        certs[info.run_end].destination_min;
+                    const long long next_max =
+                        next_min + certs[info.run_end].destination_span - 1;
+                    if (!(next_max < info.run_min ||
+                          next_min > info.run_max)) {
+                        break;  // ranges overlap: separate batch
+                    }
+                    info.run_min = std::min(info.run_min, next_min);
+                    info.run_max = std::max(info.run_max, next_max);
+                    run_iterations += certs[info.run_end].window_end -
+                                      certs[info.run_end].window_begin;
+                    ++info.run_end;
+                }
+                info.batch_begin =
+                    static_cast<long long>(first) * window;
+                info.batch_end = std::min(
+                    static_cast<long long>(info.run_end) * window, N);
+                return info;
+            };
+
+            // Tier-4/5 multi-queue pipelining: when a pipeline depth
+            // is configured and an accelerator slot is present,
+            // submit up to `pipeline_depth` consecutive batches with
+            // pairwise-disjoint destination spans before waiting on
+            // any of them (the backend round-robins command queues).
+            // Lease lifecycle is unchanged: leases are marked
+            // Submitted up front, and completion -- only after every
+            // wait -- retires them. Any failure fails every in-flight
+            // batch terminally; nothing is retried.
+            if (effective.pipeline_depth > 1 && effective.conflict_free) {
+                struct PendingBatch {
+                    std::vector<std::size_t> leases;
+                    CompletionToken token;
+                    long long iterations = 0;
+                    std::size_t first_window = 0;
+                    std::size_t run_end = 0;
+                    long long span_min = 0;
+                    long long span_max = 0;
+                };
+                std::vector<PendingBatch> pending;
+                std::vector<std::size_t> failed_leases;
+                std::string failure_why;
+                bool failed = false;
+                bool any_submitted = false;
+                std::size_t cur = w;
+                while (static_cast<int>(pending.size()) <
+                           effective.pipeline_depth &&
+                       cur < certs.size() &&
+                       schedules[cur].mode ==
+                           ScheduleMode::ConflictFreeParallel) {
+                    CfBatchInfo batch = compute_cf_batch(cur);
+                    const long long batch_span =
+                        batch.run_max - batch.run_min + 1;
+                    const long long batch_iterations =
+                        batch.batch_end - batch.batch_begin;
+                    if (!accelerator_is_profitable(
+                            batch_iterations, batch_span, req.work_scale,
+                            effective.accelerator_kind,
+                            accelerator_cost_model)) {
+                        break;
+                    }
+                    bool overlaps = false;
+                    for (const PendingBatch& pb : pending) {
+                        if (!(batch.run_max < pb.span_min ||
+                              batch.run_min > pb.span_max)) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if (overlaps) break;
+
+                    std::vector<std::size_t> submitted;
+                    if (!submit_leases(lease_manager, certs, cur,
+                                       batch.run_end, cpu_component_id,
+                                       generations, LeaseCompute,
+                                       req.requirements_hash, submitted)) {
+                        failed_leases = submitted;
+                        failure_why = "lease submission rejected";
+                        failed = true;
+                        break;
+                    }
+                    ExecutionRequest request;
+                    request.requirements = &req;
+                    request.index = &index;
+                    request.output = &A;
+                    request.begin = batch.batch_begin;
+                    request.end = batch.batch_end;
+                    request.mode = mode;
+                    request.destination_min = batch.run_min;
+                    request.destination_span = batch_span;
+                    request.near_memory_stats = near_memory_stats;
+                    application_work_started = true;
+                    any_submitted = true;
+                    CompletionToken token;
+                    std::string why;
+                    bool submit_ok;
+                    {
+                        SignpostInterval interval(SignpostKind::Submit);
+                        submit_ok =
+                            effective.conflict_free->submit(request, token,
+                                                            why);
+                    }
+                    if (!submit_ok) {
+                        failed_leases = submitted;
+                        failure_why = why;
+                        failed = true;
+                        break;
+                    }
+                    if (token.state == ExecutionCompletion::Completed) {
+                        bool all_completed = false;
+                        complete_submitted_leases(lease_manager, certs,
+                                                  submitted, cpu_component_id,
+                                                  expire_after_use,
+                                                  all_completed);
+                        if (!all_completed) {
+                            failed_leases = submitted;
+                            failure_why = "completion transition rejected";
+                            failed = true;
+                            break;
+                        }
+                        if (accelerator_stats) {
+                            accelerator_stats->windows +=
+                                static_cast<long long>(batch.run_end - cur);
+                            accelerator_stats->iterations +=
+                                batch_iterations;
+                        }
+                        cur = batch.run_end;
+                        continue;
+                    }
+                    if (token.state != ExecutionCompletion::Pending) {
+                        failed_leases = submitted;
+                        failure_why = why.empty()
+                                          ? "asynchronous execution failed"
+                                          : why;
+                        failed = true;
+                        break;
+                    }
+                    pending.push_back(PendingBatch{submitted, token,
+                                                   batch_iterations, cur,
+                                                   batch.run_end,
+                                                   batch.run_min,
+                                                   batch.run_max});
+                    cur = batch.run_end;
+                }
+                // Single drain path: wait for every in-flight batch
+                // (discarding results) and fail its leases terminally.
+                auto drain_pending = [&](const std::string& why_for_fail) {
+                    for (PendingBatch& pb : pending) {
+                        std::string wait_why;
+                        {
+                            SignpostInterval interval(SignpostKind::Wait);
+                            effective.conflict_free->wait(pb.token, wait_why);
+                        }
+                        fail_submitted_leases(lease_manager, certs, pb.leases,
+                                              cpu_component_id, why_for_fail);
+                    }
+                };
+                if (failed) {
+                    fail_submitted_leases(lease_manager, certs, failed_leases,
+                                          cpu_component_id, failure_why);
+                    drain_pending(failure_why);
+                    lease_manager.expire_all();
+                    return;
+                }
+                if (!pending.empty()) {
+                    bool any_fail = false;
+                    for (PendingBatch& pb : pending) {
+                        std::string why;
+                        bool ok = true;
+                        if (pb.token.state == ExecutionCompletion::Pending) {
+                            SignpostInterval interval(SignpostKind::Wait);
+                            if (!effective.conflict_free->wait(pb.token,
+                                                                why)) {
+                                ok = false;
+                            }
+                        }
+                        if (pb.token.state !=
+                            ExecutionCompletion::Completed) {
+                            ok = false;
+                        }
+                        if (ok) {
+                            bool all_completed = false;
+                            complete_submitted_leases(
+                                lease_manager, certs, pb.leases,
+                                cpu_component_id, expire_after_use,
+                                all_completed);
+                            if (!all_completed) ok = false;
+                        }
+                        if (ok) {
+                            if (accelerator_stats) {
+                                accelerator_stats->windows +=
+                                    static_cast<long long>(pb.run_end -
+                                                           pb.first_window);
+                                accelerator_stats->iterations +=
+                                    pb.iterations;
+                            }
+                        } else {
+                            any_fail = true;
+                            fail_submitted_leases(
+                                lease_manager, certs, pb.leases,
+                                cpu_component_id,
+                                why.empty() ? "asynchronous execution failed"
+                                            : why);
+                        }
+                    }
+                    if (any_fail) {
+                        lease_manager.expire_all();
+                        return;
+                    }
+                    w = cur;
+                    continue;
+                }
+                if (any_submitted) {
+                    w = cur;
+                    continue;
+                }
+                // Nothing pipelined (first batch not profitable):
+                // fall through to the sequential path below.
+            }
+
+            CfBatchInfo cf_batch = compute_cf_batch(w);
+            const std::size_t run_end = cf_batch.run_end;
+            const long long run_min = cf_batch.run_min;
+            const long long run_max = cf_batch.run_max;
+            const long long batch_begin = cf_batch.batch_begin;
+            const long long batch_end = cf_batch.batch_end;
+
+            // V6.0: mark every covered lease in flight before
+            // submitting the batch. No lease can be reused while the
+            // component owns it.
+            std::vector<std::size_t> submitted;
+            bool submitted_ok = submit_leases(
+                lease_manager, certs, w, run_end, cpu_component_id,
+                generations, LeaseCompute, req.requirements_hash,
+                submitted);
+            if (!submitted_ok) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      cpu_component_id,
+                                      "lease submission rejected");
+                lease_manager.expire_all();
+                return;
+            }
+
+            ExecutionRequest request;
+            request.requirements = &req;
+            request.index = &index;
+            request.output = &A;
+            request.begin = batch_begin;
+            request.end = batch_end;
+            request.mode = mode;
+            // V7.0: report the batch's union destination span (the
+            // windows are pairwise disjoint), so an accelerator can
+            // transfer only the touched span instead of all of A.
+            // The CPU backend ignores these fields for this mode.
+            request.destination_min = run_min;
+            request.destination_span = run_max - run_min + 1;
+            request.near_memory_stats = near_memory_stats;
+
+            application_work_started = true;
+            const long long batch_span = run_max - run_min + 1;
+            const long long batch_iterations = batch_end - batch_begin;
+            ExecutionBackend* accelerator = effective.conflict_free;
+            const bool use_accelerator =
+                accelerator != nullptr &&
+                accelerator_is_profitable(batch_iterations, batch_span,
+                                          req.work_scale,
+                                          effective.accelerator_kind,
+                                          accelerator_cost_model);
+            ExecutionBackend* backend =
+                use_accelerator ? accelerator : effective.cpu;
+            CompletionToken token;
+            std::string why;
+            bool submit_ok;
+            {
+                SignpostInterval interval(SignpostKind::Submit);
+                submit_ok = backend->submit(request, token, why);
+            }
+            if (!submit_ok) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      cpu_component_id, why);
+                lease_manager.expire_all();
+                return;
+            }
+            if (token.state == ExecutionCompletion::Pending) {
+                SignpostInterval interval(SignpostKind::Wait);
+                if (!backend->wait(token, why)) {
+                    token.state = ExecutionCompletion::Failed;
+                }
+            }
+            if (token.state != ExecutionCompletion::Completed) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      cpu_component_id,
+                                      why.empty()
+                                          ? "asynchronous execution failed"
+                                          : why);
+                lease_manager.expire_all();
+                return;
+            }
+
+            // Completion (not submission) is what retires the leases.
+            bool all_completed = false;
+            complete_submitted_leases(lease_manager, certs, submitted,
+                                      cpu_component_id, expire_after_use,
+                                      all_completed);
+            if (!all_completed) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      cpu_component_id,
+                                      "completion transition rejected");
+                lease_manager.expire_all();
+                return;
+            }
+            if (use_accelerator && accelerator != effective.cpu &&
+                accelerator_stats) {
+                accelerator_stats->windows +=
+                    static_cast<long long>(run_end - w);
+                accelerator_stats->iterations += batch_iterations;
+            }
+            w = run_end;
+            continue;
+        }
+
+        bool completed = false;
+        if (mode == ScheduleMode::AtomicParallel ||
+            mode == ScheduleMode::NearMemoryStaged) {
+            std::vector<std::size_t> submitted;
+            if (!submit_leases(lease_manager, certs, w, w + 1,
+                               component_id, generations,
+                               actions_for_mode(mode),
+                               req.requirements_hash, submitted)) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id,
+                                      "lease submission rejected");
+                lease_manager.expire_all();
+                return;
+            }
+
+            ExecutionRequest request;
+            request.requirements = &req;
+            request.index = &index;
+            request.output = &A;
+            request.begin = s;
+            request.end = e;
+            request.mode = mode;
+            request.destination_min = certs[w].destination_min;
+            request.destination_span = certs[w].destination_span;
+            request.near_memory_stats = near_memory_stats;
+
+            application_work_started = true;
+            // V7.0: atomic windows may use the atomic accelerator
+            // slot and staged windows the staged slot, subject to
+            // the same mechanism-level profitability choice as
+            // conflict-free batches. The staged backend selects its
+            // dense or sparse staging internally by span width.
+            ExecutionBackend* accelerator =
+                mode == ScheduleMode::AtomicParallel
+                    ? effective.atomic
+                : mode == ScheduleMode::NearMemoryStaged
+                    ? effective.staged
+                    : nullptr;
+            const bool use_accelerator =
+                accelerator != nullptr &&
+                accelerator_is_profitable(e - s, certs[w].destination_span,
+                                          req.work_scale,
+                                          effective.accelerator_kind,
+                                          accelerator_cost_model);
+            ExecutionBackend* backend =
+                use_accelerator ? accelerator
+                : mode == ScheduleMode::AtomicParallel
+                    ? effective.cpu
+                    : effective.near_memory;
+            CompletionToken token;
+            std::string why;
+            bool submit_ok;
+            {
+                SignpostInterval interval(SignpostKind::Submit);
+                submit_ok = backend->submit(request, token, why);
+            }
+            if (!submit_ok) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id, why);
+                lease_manager.expire_all();
+                return;
+            }
+            if (token.state == ExecutionCompletion::Pending) {
+                SignpostInterval interval(SignpostKind::Wait);
+                if (!backend->wait(token, why)) {
+                    token.state = ExecutionCompletion::Failed;
+                }
+            }
+            if (token.state != ExecutionCompletion::Completed) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id,
+                                      why.empty()
+                                          ? "asynchronous execution failed"
+                                          : why);
+                lease_manager.expire_all();
+                return;
+            }
+
+            bool all_completed = false;
+            complete_submitted_leases(lease_manager, certs, submitted,
+                                      component_id, expire_after_use,
+                                      all_completed);
+            if (!all_completed) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id,
+                                      "completion transition rejected");
+                lease_manager.expire_all();
+                return;
+            }
+            if (use_accelerator && accelerator != effective.cpu &&
+                accelerator_stats) {
+                accelerator_stats->windows += 1;
+                accelerator_stats->iterations += (e - s);
+            }
+            completed = true;
+        }
+
+        if (!completed) {
+            ExecutionRequest request;
+            request.requirements = &req;
+            request.index = &index;
+            request.output = &A;
+            request.begin = s;
+            request.end = e;
+            request.mode = ScheduleMode::Sequential;
+            request.destination_min = certs[w].destination_min;
+            request.destination_span = certs[w].destination_span;
+            request.near_memory_stats = near_memory_stats;
+
+            application_work_started = true;
+            ExecutionBackend* backend = backend_for_mode(effective,
+                                                         request.mode);
+            CompletionToken token;
+            std::string why;
+            bool submit_ok;
+            {
+                SignpostInterval interval(SignpostKind::Submit);
+                submit_ok = backend->submit(request, token, why);
+            }
+            bool wait_ok = true;
+            if (submit_ok &&
+                token.state == ExecutionCompletion::Pending) {
+                SignpostInterval interval(SignpostKind::Wait);
+                wait_ok = backend->wait(token, why);
+            }
+            if (!submit_ok || !wait_ok ||
+                token.state != ExecutionCompletion::Completed) {
+                lease_manager.expire_all();
+                return;
+            }
+            if (expire_after_use) {
+                lease_manager.expire_any_component(
+                    certs[w].region_id, static_cast<int>(w));
+            }
+        }
+        ++w;
+    }
+    if (expire_after_use) {
+        // Invocation-scoped leases end here; process-scoped leases
+        // deliberately survive.
+        lease_manager.expire_invocation_scoped();
+    }
+}
+
+// Inspector-executor baseline (V3-style): validate one window,
+// execute it immediately, then move on. No whole-region rejection
+// guarantee: earlier windows may already have executed when a
+// later window proves unsafe. Returns false if stopped early.
+bool run_inspector_executor(
+    const SemanticRequirements& req,
+    const std::vector<int>& index,
+    Data& A
+) {
+    const int work_scale = req.work_scale;
+    const ObjectGenerations generations{1, 1};
+    const long long N = static_cast<long long>(index.size());
+    const long long window = static_cast<long long>(req.window_size);
+
+    for (long long s = 0; s < N; s += window) {
+        const long long e = std::min(s + window, N);
+        const Certificate cert = evaluate_window(
+            req, index, A.size(),
+            static_cast<int>(s / window), s, e, generations);
+
+        if (cert.bounds_status != EvidenceStatus::Proved) {
+            return false;  // stop; prior windows already executed
+        }
+
+        const Permission perm = determine_permission(cert, req);
+        const ScheduleDecision decision =
+            schedule_window(perm, e - s, req);
+
+        if (decision.mode == ScheduleMode::ConflictFreeParallel) {
+            #pragma omp parallel for schedule(static)
+            for (long long i = s; i < e; ++i) {
+                A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] += work(i, work_scale);
+            }
+        }
+        else if (decision.mode == ScheduleMode::AtomicParallel) {
+            #pragma omp parallel for schedule(static)
+            for (long long i = s; i < e; ++i) {
+                const std::size_t target =
+                    static_cast<std::size_t>(index[static_cast<std::size_t>(i)]);
+                const std::uint64_t delta = work(i, work_scale);
+                #pragma omp atomic update
+                A[target] += delta;
+            }
+        }
+        else {
+            for (long long i = s; i < e; ++i) {
+                A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] += work(i, work_scale);
+            }
+        }
+    }
+    return true;
+}
+
+// V5.6 shared workload generation.
+// distribution controls the destination span for colliding windows:
+//   compact: destinations packed in the first half of the window
+//   medium:  destinations spread across the window
+//   wide:    destinations spread across the whole array A
+// Patterns additionally support graph_scatter (irregular scatter
+// across A). Windows still execute sequentially, so cross-window
+// destinations remain correct by construction.
+std::vector<int> generate_workload(
+    long long N,
+    int window_size,
+    const std::string& pattern,
+    const std::string& distribution
+) {
+    std::vector<int> index(static_cast<std::size_t>(N));
+
+    for (long long i = 0; i < N; ++i) {
+        const long long window = i / window_size;
+        const long long local = i % window_size;
+
+        if (pattern == "graph_scatter") {
+            // Graph-like scatter: pairs of edges share a vertex and
+            // vertices are spread across the whole array, so windows
+            // contain duplicates over a wide destination span.
+            index[static_cast<std::size_t>(i)] = static_cast<int>(
+                ((i / 2) * 2654435761LL) % N);
+            continue;
+        }
+
+        if (pattern == "csr_spmv" || pattern == "bfs_frontier") {
+            // V5.13 sparse/graph index streams.
+            //  csr_spmv: destination rows follow a skewed degree
+            //    distribution (min-of-two uniforms) with a few hub
+            //    rows hit often, as in sparse assembly y[row[j]] += ...
+            //  bfs_frontier: vertices of one BFS level per window,
+            //    each level spanning a bounded slice of the vertex
+            //    set, as in frontier scatter.
+            // These are synthetic index streams with sparse/graph
+            // characteristics, not full kernel implementations.
+            std::uint64_t state =
+                pattern == "csr_spmv"
+                    ? 0x243f6a8885a308d3ULL
+                    : 0x13198a2e03707344ULL;
+            state ^= static_cast<std::uint64_t>(i) *
+                     0x9e3779b97f4a7c15ULL;
+            auto next = [&state]() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                return state;
+            };
+
+            const long long vertices = std::max<long long>(1, N / 2);
+            long long dest = 0;
+
+            if (pattern == "csr_spmv") {
+                if ((next() & 31u) == 0) {
+                    dest = static_cast<long long>(next() % 8);  // hub rows
+                }
+                else {
+                    const long long u1 =
+                        static_cast<long long>(next() % vertices);
+                    const long long u2 =
+                        static_cast<long long>(next() % vertices);
+                    dest = std::min(u1, u2);  // triangular skew
+                }
+            }
+            else {
+                const long long level_width = std::max<long long>(
+                    1, static_cast<long long>(window_size) / 2);
+                const long long levels =
+                    std::max<long long>(1, vertices / level_width);
+                const long long level = window % levels;
+                dest = (level * level_width +
+                        static_cast<long long>(next() % level_width)) %
+                       vertices;
+            }
+
+            index[static_cast<std::size_t>(i)] = static_cast<int>(dest);
+            continue;
+        }
+
+        if (pattern == "scaled_index") {
+            // Mirrors the compiler-side scaled-index family:
+            // A[(index[i] * 2) % N] += ...
+            index[static_cast<std::size_t>(i)] = static_cast<int>(
+                (i * 2) % N);
+            continue;
+        }
+
+        const bool collision =
+            pattern == "collide" ||
+            (pattern == "mixed" && window % 4 == 0);
+
+        if (collision) {
+            long long dest = 0;
+            if (distribution == "wide") {
+                dest = ((window * window_size + local / 2) * 7919) % N;
+            }
+            else if (distribution == "medium") {
+                // Spread within the window; wrap to stay in bounds
+                // for the final partial window.
+                dest = (window * window_size +
+                        ((local / 2) * 4) % window_size) % N;
+            }
+            else {
+                dest = window * window_size + local / 2;
+            }
+            index[static_cast<std::size_t>(i)] = static_cast<int>(dest);
+        }
+        else {
+            index[static_cast<std::size_t>(i)] = static_cast<int>(i);
+        }
+    }
+
+    if (pattern == "boundary_collision" && window_size > 0) {
+        // Collision at EVERY window boundary (V5.1).
+        for (long long boundary = window_size; boundary < N;
+             boundary += window_size) {
+            index[static_cast<std::size_t>(boundary - 1)] =
+                static_cast<int>(boundary - 1);
+            index[static_cast<std::size_t>(boundary)] =
+                static_cast<int>(boundary - 1);
+        }
+    }
+    if (pattern == "repeated_indices" && N > 0) {
+        const long long repeated = std::min<long long>(3, N);
+        for (long long i = 0; i < repeated; ++i) {
+            index[static_cast<std::size_t>(i)] = 0;
+        }
+    }
+    if (pattern == "out_of_bounds" && N > 0) {
+        index[static_cast<std::size_t>(N / 2)] = static_cast<int>(N);
+    }
+
+    return index;
+}

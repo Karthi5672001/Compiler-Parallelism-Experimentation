@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Karthi5672001/Compiler-Parallelism-Experimentation/schema/semantic_requirements.schema.json",
+  "title": "SemanticLeasesRequirements",
+  "description": "Canonical contract emitted by both the LLVM and MLIR Semantic Leases frontends. One document per compilation; `regions` lists every recognized region (possibly empty). The first region's fields are duplicated at top level as a V5.16 compatibility view. Keys are snake_case.",
+  "type": "object",
+  "required": ["schemaVersion", "regions"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 2
+    },
+    "producer": {
+      "type": "string",
+      "enum": ["llvm", "mlir"]
+    },
+    "regions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/RegionEntry" }
+    },
+    "region_id": { "type": "integer", "minimum": 1 },
+    "requirements_hash": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+    "region": { "$ref": "#/$defs/Region" },
+    "requirements": { "$ref": "#/$defs/Requirements" },
+    "semantic_requirements": { "$ref": "#/$defs/SemanticRequirements" },
+    "plan_requirements": { "$ref": "#/$defs/PlanRequirements" },
+    "evidence": { "$ref": "#/$defs/Evidence" },
+    "scheduling_policy": { "$ref": "#/$defs/SchedulingPolicy" }
+  },
+  "$defs": {
+    "RegionEntry": {
+      "type": "object",
+      "required": [
+        "region_id",
+        "requirements_hash",
+        "region",
+        "requirements",
+        "evidence",
+        "scheduling_policy"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "region_id": { "type": "integer", "minimum": 1 },
+        "requirements_hash": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "region": { "$ref": "#/$defs/Region" },
+        "requirements": { "$ref": "#/$defs/Requirements" },
+        "semantic_requirements": { "$ref": "#/$defs/SemanticRequirements" },
+        "plan_requirements": { "$ref": "#/$defs/PlanRequirements" },
+        "evidence": { "$ref": "#/$defs/Evidence" },
+        "scheduling_policy": { "$ref": "#/$defs/SchedulingPolicy" }
+      }
+    },
+    "Region": {
+      "type": "object",
+      "required": ["kind", "function", "inputs", "outputs", "trip_count", "index_expression"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["indirect_update"] },
+        "function": { "type": ["string", "null"] },
+        "inputs": {
+          "type": "array",
+          "items": { "type": ["string", "null"] }
+        },
+        "outputs": {
+          "type": "array",
+          "items": { "type": ["string", "null"] }
+        },
+        "trip_count": {
+          "type": "integer",
+          "minimum": -1,
+          "description": "-1 = unknown/dynamic, 0 = provably empty, >0 = constant."
+        },
+        "index_expression": { "$ref": "#/$defs/IndexExpression" }
+      }
+    },
+    "IndexExpression": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["offset", "scaled", "affine", "unknown"] },
+        "iv": { "type": "string" },
+        "form": { "type": "string" },
+        "scale": { "type": "integer" },
+        "offset": { "type": "integer" }
+      }
+    },
+    "Requirements": {
+      "type": "object",
+      "required": ["memory", "dependence", "numerical", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "memory": {
+          "type": "object",
+          "required": ["bounds", "access_mode", "index_output_alias"],
+          "additionalProperties": false,
+          "properties": {
+            "bounds": { "type": "string", "enum": ["required"] },
+            "access_mode": { "type": "string", "enum": ["read_write"] },
+            "index_output_alias": {
+              "type": "string",
+              "enum": ["proved_disjoint", "required"],
+              "description": "proved_disjoint = NoAlias established statically; required = runtime must verify the actual buffers do not overlap."
+            }
+          }
+        },
+        "dependence": {
+          "type": "object",
+          "required": ["conflict_free", "reduction", "semantics", "overflow"],
+          "additionalProperties": false,
+          "properties": {
+            "conflict_free": { "type": "string", "enum": ["preferred", "required"] },
+            "reduction": { "type": "string", "enum": ["addition"] },
+            "semantics": { "type": "string", "enum": ["integer_modular"] },
+            "overflow": {
+              "type": "object",
+              "required": ["no_signed_wrap", "no_unsigned_wrap"],
+              "additionalProperties": false,
+              "properties": {
+                "no_signed_wrap": { "type": "boolean" },
+                "no_unsigned_wrap": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        "numerical": {
+          "type": "object",
+          "required": ["mode"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "type": "string", "enum": ["strict"] }
+          }
+        },
+        "effects": {
+          "type": "object",
+          "required": ["unknown_calls"],
+          "additionalProperties": false,
+          "properties": {
+            "unknown_calls": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "SemanticRequirements": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "preserve_integer_modular_addition",
+          "preserve_observable_memory_behaviour"
+        ]
+      }
+    },
+    "PlanRequirements": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "indices_in_bounds",
+          "distinct_write_indices",
+          "index_output_disjoint"
+        ]
+      }
+    },
+    "Evidence": {
+      "type": "object",
+      "required": ["window_size", "max_inspected_elements", "max_certificate_bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "window_size": { "type": "integer", "minimum": 1 },
+        "max_inspected_elements": { "type": "integer", "minimum": 1 },
+        "max_certificate_bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "SchedulingPolicy": {
+      "type": "object",
+      "required": ["minimum_parallel_iterations", "fallback"],
+      "additionalProperties": false,
+      "properties": {
+        "minimum_parallel_iterations": { "type": "integer", "minimum": 0 },
+        "fallback": { "type": "string", "enum": ["sequential"] }
+      }
+    }
+  }
+}

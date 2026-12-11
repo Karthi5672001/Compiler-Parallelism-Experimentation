@@ -1,0 +1,6 @@
+# Shell scripts and build files must stay LF on every platform; CRLF
+# breaks bash on Linux/WSL2 ("$'\r': command not found").
+*.sh text eol=lf
+*.py text eol=lf
+Makefile text eol=lf
+CMakeLists.txt text eol=lf

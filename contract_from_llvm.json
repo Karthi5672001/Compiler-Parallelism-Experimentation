@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 2,
+  "producer": "llvm",
+  "regions": [
+{
+  "region_id": 1,
+  "requirements_hash": "963909062ddb075d",
+  "region": {
+    "kind": "indirect_update",
+    "function": "indirect_update_demo",
+    "inputs": ["index", "A"],
+    "outputs": ["A"],
+    "trip_count": -1,
+    "index_expression": {
+      "kind": "offset",
+      "iv": "iv",
+      "form": "iv",
+      "offset": 0
+    }
+  },
+  "requirements": {
+    "memory": {
+      "bounds": "required",
+      "access_mode": "read_write",
+      "index_output_alias": "required"
+    },
+    "dependence": {
+      "conflict_free": "preferred",
+      "reduction": "addition",
+      "semantics": "integer_modular",
+      "overflow": {
+        "no_signed_wrap": false,
+        "no_unsigned_wrap": false
+      }
+    },
+    "numerical": {
+      "mode": "strict"
+    },
+    "effects": {
+      "unknown_calls": false
+    }
+  },
+  "semantic_requirements": [
+    "preserve_integer_modular_addition",
+    "preserve_observable_memory_behaviour"
+  ],
+  "plan_requirements": [
+    "indices_in_bounds",
+    "distinct_write_indices",
+    "index_output_disjoint"
+  ],
+  "evidence": {
+    "window_size": 4096,
+    "max_inspected_elements": 4096,
+    "max_certificate_bytes": 4096
+  },
+  "scheduling_policy": {
+    "minimum_parallel_iterations": 1024,
+    "fallback": "sequential"
+  }
+}
+
+  ],
+  "region_id": 1,
+  "requirements_hash": "963909062ddb075d",
+  "region": {
+    "kind": "indirect_update",
+    "function": "indirect_update_demo",
+    "inputs": ["index", "A"],
+    "outputs": ["A"],
+    "trip_count": -1,
+    "index_expression": {
+      "kind": "offset",
+      "iv": "iv",
+      "form": "iv",
+      "offset": 0
+    }
+  },
+  "requirements": {
+    "memory": {
+      "bounds": "required",
+      "access_mode": "read_write",
+      "index_output_alias": "required"
+    },
+    "dependence": {
+      "conflict_free": "preferred",
+      "reduction": "addition",
+      "semantics": "integer_modular",
+      "overflow": {
+        "no_signed_wrap": false,
+        "no_unsigned_wrap": false
+      }
+    },
+    "numerical": {
+      "mode": "strict"
+    },
+    "effects": {
+      "unknown_calls": false
+    }
+  },
+  "semantic_requirements": [
+    "preserve_integer_modular_addition",
+    "preserve_observable_memory_behaviour"
+  ],
+  "plan_requirements": [
+    "indices_in_bounds",
+    "distinct_write_indices",
+    "index_output_disjoint"
+  ],
+  "evidence": {
+    "window_size": 4096,
+    "max_inspected_elements": 4096,
+    "max_certificate_bytes": 4096
+  },
+  "scheduling_policy": {
+    "minimum_parallel_iterations": 1024,
+    "fallback": "sequential"
+  }
+}

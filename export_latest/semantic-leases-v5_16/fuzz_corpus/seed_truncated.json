@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 2,
+  "producer": "llvm",
+  "regions": [
+{
+  "region_id": 1,
+  "requirements_hash": "963909062ddb075d",
+  "region": {
+    "kind": "indirect_update",
+    "function": "indirect_updat

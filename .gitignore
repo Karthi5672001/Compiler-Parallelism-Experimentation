@@ -1,0 +1,23 @@
+# Build artifacts are platform- and LLVM-version-specific (Mach-O/ELF/PE
+# objects, plugin libraries, generated IR). Never commit them: a stale
+# macOS .o or .ll silently poisons a Linux/PC build (make reuses files
+# that look up-to-date). Regenerate with scripts/build_llvm_plugin.sh,
+# `make -C semantic-leases-v5_16 gate`, and the mlir/ CMake build.
+*.o
+*.so
+*.dylib
+*.dll
+*.dSYM/
+*.dSYM.pkgf
+contract_test
+contract_test_san
+contract_test_tsan
+fuzz_parser
+mlir/build/
+semantic-leases-v5_16/metadata/*.ll
+compiler/indirect_update_demo.ll
+llvm/indirect_update_demo.ll
+
+# Frozen stage checkpoints: duplicate snapshots of earlier trees
+# (sources also live in export_latest.zip history), not new work.
+_stage12_checkpoints/

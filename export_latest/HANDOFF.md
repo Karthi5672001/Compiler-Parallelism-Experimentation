@@ -1,0 +1,425 @@
+# Handoff: Semantic Leases compiler fixes — status
+
+Project root: `/Users/karthi/Documents/Compiler test`
+(Do NOT use `/Users/karthi/Documents/Compiler test copy` — stale duplicate.)
+
+PC copy (2026-12-11): the same tree lives at
+`C:\Users\Karthi\Compiler work` on a Windows PC and is verified
+there via Docker Ubuntu 24.04 x86_64 (LLVM 18.1.3) — see the
+PC-cleanup bullet in the verification snapshot and `WINDOWS.md`
+Path B. The macOS results below remain the reference for Metal.
+
+## Overall goal (completed)
+
+Fix the flaws identified in `FIX_PLAN.md` across the LLVM pass
+(`compiler/indirect_update_pass.cpp`), the MLIR pass
+(`mlir/lib/SemanticLeasesPass.cpp`) and the docs, gating each fix with
+tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
+
+## Build & test environment
+
+- macOS reference host: Homebrew LLVM/MLIR 23.1.6 at
+  `/opt/homebrew/opt/llvm`; libomp at `/opt/homebrew/include`,`lib`.
+- PC path: Linux or WSL2 with a C++17 compiler, LLVM `opt`/`clang++`/
+  `llvm-config`, OpenMP (`libomp` or `libgomp`) and
+  `nlohmann/json.hpp`. Debian/Ubuntu:
+  `sudo apt install clang llvm libomp-dev nlohmann-json3-dev cmake`.
+  The build contains no Apple framework or Objective-C++ dependency
+  outside the `APPLE` guards.
+- LLVM plugin (builds into `compiler/` or `llvm/`, with the platform
+  suffix `.dylib`/`.so`):
+  ```bash
+  scripts/build_llvm_plugin.sh
+  ```
+  Override `SEMANTIC_LEASES_LLVM_DIR`, `SEMANTIC_LEASES_PLUGIN`,
+  `LLVM_BIN`, `LLVM_CONFIG`, `CLANGXX`, `OPT` or `CXX` when the
+  toolchain lives elsewhere. All test scripts and the runtime
+  Makefile/CMake discover either layout, so the same commands work in
+  the working tree (`compiler/`) and in the exported archive (`llvm/`).
+- MLIR build (the default target does NOT build the driver):
+  ```bash
+  cmake --build mlir/build --target semantic-leases-opt
+  ```
+- Full suite (LLVM + MLIR + cross-frontend equivalence + fuzz) from
+  the project root:
+  ```bash
+  tests/run_tests.sh
+  ```
+- Runtime contract gate (regenerates metadata, mirrors the contract to
+  the project root, runs the experiment):
+  ```bash
+  make -C semantic-leases-v5_16 gate
+  ```
+  Equivalent manual form:
+  ```bash
+  ./semantic-leases-v5_16/contract_test 1000000 mixed contract_from_llvm.json
+  ```
+- Runtime fuzz / adversarial / formal model / executor (from
+  `semantic-leases-v5_16/`):
+  ```bash
+  ./contract_test --fuzz 500 metadata/contract_from_llvm.json 12345
+  ./contract_test --adversarial-tests metadata/contract_from_llvm.json
+  ./contract_test --formal-model
+  ./contract_test --executor-tests
+  ```
+
+## Completed work
+
+### Tier 1
+- MLIR #1 AffineDialect linkage/registration: fixed, `affine_for.mlir`.
+- MLIR #6 `affine.load` index recognition: fixed,
+  `affine_load_index.mlir`.
+- LLVM overflow flags (#14b): `nsw`/`nuw` reductions refused; JSON
+  records the flags, schema updated, `overflow_nsw.cpp`.
+- MLIR real base names (#5): `AsmState`/`printAsOperand`, JSON `null`
+  if unresolved.
+
+### Stage 1 — LLVM correctness
+- Alias soundness (#14a): `AAResults`/`MemoryLocation` `MustAlias`,
+  underlying-object equality, GEP-stripping fallback (`gep_aliased.cpp`).
+- Loop membership / trip count (#13): `LoopInfo` required,
+  `ScalarEvolution` constant trip count with structural `-O0` fallback,
+  budgets derived (`indirect_add_constant_trip.cpp`,
+  `straight_line_update.cpp`).
+- Index expressions (#15): `index_expression` (`offset`/`scaled`/
+  `affine`/`unknown`) from SCEV plus a structural `-O0` matcher
+  (`indirect_add_affine_index.cpp`, `indirect_add_scaled_index.cpp`).
+- Multi-region emission (#12): deterministic pass-managed IDs, every
+  matching region recorded, one unified `schemaVersion: 2` document
+  (`regions` array plus legacy first-region fields), one embedded
+  `__DATA,__sem_leases` record per region (`multi_region.cpp`).
+- Multi-function emission (#17): the pass runs at module scope and
+  collects every function's regions before writing once, recording the
+  owning `region.function` (`multi_function.cpp`).
+
+### Stage 2 — MLIR correctness
+- All blocks/regions walked; nested loops attributed to the innermost
+  (`nested_if.mlir`, `nested_loop.mlir`).
+- View-aware alias refusal through `ViewLikeOpInterface`
+  (`aliased_bases.mlir`).
+- Cast-normalized read-modify-write (`memref.cast` + index-width
+  casts, #4): `rmw_cast.mlir`.
+- Loop-scoped unknown calls (`unknown_call_scoping.mlir`).
+- `-1` unknown / `0` empty trip-count convention (`trip_count_empty.mlir`).
+- Unified JSON: one document always, `schemaVersion: 2`, `regions`
+  array, first-region fields at top level; `index_expression` and
+  `overflow` parity with LLVM.
+- Module-scope emission (`OperationPass<ModuleOp>`): all functions are
+  walked before writing, so multi-function modules keep every region
+  and record `region.function` (`multi_function.mlir`).
+- Index-expression classification for `scf`/`affine` subscripts
+  (`affine_index_expr.mlir`, `scaled_subscript.mlir`).
+
+### Stage 3 — Equivalence
+- `tests/equivalence/`: paired `.cpp`/`.mlir` cases (direct, scaled,
+  affine, nested, aliased-negative, unknown-call, multi-function)
+  normalized and diffed.
+- Randomized differential fuzz (`fuzz_equivalence.py`) for affine
+  subscripts and constant/dynamic trip counts.
+- Wired into `tests/run_tests.sh`.
+
+### Stage 4 — Runtime integration
+- `make gate` mirrors `metadata/contract_from_llvm.json` to the project
+  root where the documented CLI expects it.
+- Full chain re-verified: build → plugin → JSON → contract gate →
+  fuzz (0/500) → adversarial (all pass) → formal model (0 violations).
+
+### Stage 5 — Verified execution permissions (V5.17)
+- Canonical snake_case v2 contract with `requirements_hash`, `iv`/`form`,
+  `semantic_requirements` and `plan_requirements`; schema + no-dependency
+  validator gate every emitted document (including `"regions": []`).
+- LLVM tri-state alias policy (same storage refused, `NoAlias` →
+  `proved_disjoint`, `MayAlias` → runtime obligation); MLIR emits the
+  conservative runtime obligation.
+- Runtime: region selection (`--region N`, embedded records), digest-first
+  certificate validation, region-level alias evidence, explicit
+  `ExecutionPlan` + `verify_plan` eligibility, contract-bound one-shot
+  leases, hash-aware `RegionCache`.
+- New gates: `contract_test --stage5-tests` (38 checks + formal model),
+  `tests/end_to_end/run_tests.sh` (per-region execution, plan reports,
+  fail-closed paths), wired into `tests/run_tests.sh`.
+### Stage 6 — Backend-independent execution (V6.0)
+- `ExecutionBackend` separates mechanism from policy: capability query
+  (`component()`, `supports(mode)`), `submit()`, `poll()` and `wait()`.
+  `ExecutionRequest` carries only an authorised window or batch; it
+  cannot widen legality or choose a component.
+- Built-in CPU and near-memory adapters preserve the existing OpenMP and
+  staged-reduction paths. `ExecutionBackendSet` lets tests or future
+  accelerators replace an adapter without touching the scheduler.
+- Lease lifecycle is explicit: `Issued -> Submitted -> Completed` (or
+  `Failed`). A submitted lease is in flight, cannot be reused, cannot be
+  retired by expiry, and cannot be overwritten by a new issue. Only
+  `complete()` may retire a window lease; `complete(..., retire=false)`
+  preserves it for the existing deliberate reuse experiment. `fail()`
+  revokes the lease and is never retried automatically.
+- `execute_region_v5()` resolves backends once, checks the plan's
+  component id and mode against each backend before any work, submits
+  each window (or conflict-free batch), waits for completion, and only
+  then retires the leases. A backend failure fails the submitted leases,
+  expires the rest and stops; it never falls back to CPU after a partial
+  asynchronous submission.
+- New gate: `contract_test --executor-tests` covers adapter equivalence,
+  capability mismatch, the full lifecycle transition set, asynchronous
+  completion/failure, lease reuse, and the atomic/near-memory adapters.
+- The Stage 6 asynchronous backend used by these tests is a test double;
+  Stage 7 adds the real Metal adapter described below.
+
+### Stage 7 — Narrow Metal conflict-free backend (V6.1)
+- `make_metal_conflict_free_backend()` compiles a Metal compute shader at
+  runtime and exposes it through the same `ExecutionBackend` interface.
+  It accepts only `ConflictFreeParallel`: one `A[index[i]] += work(i)`
+  update per thread, with the shader reproducing `work()` exactly.
+- The adapter is opt-in. `ExecutionBackendSet` gained a `conflict_free`
+  slot (null falls back to the CPU), and `--metal` runs the normal
+  experiment with certified conflict-free windows on the GPU while
+  atomic windows stay on the CPU. `--metal-tests` is the hardware gate.
+- Submission is truly asynchronous: `submit()` returns `Pending`,
+  `poll()` reports command-buffer status, and `wait()` only copies the
+  result back after `MTLCommandBufferStatusCompleted`. A failed command
+  buffer leaves the output untouched and fails the lease without retry.
+- Verified on the available Apple M4 (10-core GPU, macOS 27.2.1):
+  `--metal-tests` passes 16/16 checks, including an 8,192-element
+  conflict-free region against the sequential oracle; the 200k mixed
+  contract run with `--metal` executed 36 conflict-free windows on Metal,
+  13 atomic windows on the CPU, and reported `Result correct: YES`.
+- Scope remains deliberately narrow: no Metal atomics, no staged
+  near-memory execution, no cost-model participation, and the adapter
+  reports the CPU component class because the scheduler/lease still
+  authorise the CPU-component conflict-free plan. It is a mechanism
+  adapter, not a new eligibility tier.
+
+### Packaging and build portability (post-Stage 5)
+- The LLVM frontend directory is discovered as `compiler/` (working tree)
+  or `llvm/` (export archive); the runtime Makefile, CMake project and
+  all test scripts accept either layout.
+- Plugin names are discovered per platform (`.dylib` on macOS, `.so`
+  elsewhere); `SEMANTIC_LEASES_PLUGIN`, `SEMANTIC_LEASES_LLVM_DIR`,
+  `LLVM_BIN` and `CXX` are honoured as overrides.
+- `scripts/build_llvm_plugin.sh` replaces the one-off handoff command and
+  treats LLVM headers as system headers, so the pass itself builds with
+  zero warnings.
+- LLVM test sources are referenced through the discovered directory, so
+  the exported `llvm/tests` suite runs unchanged.
+- PC export portability:
+  - `semantic-leases-v5_16/Makefile` chooses the Homebrew toolchain on
+    macOS and `llvm-config`/PATH on Linux, defaults `CXX` per platform,
+    and no longer requires `/opt/homebrew` on non-Apple hosts. Metal
+    objects, `-fobjc-arc` and `-framework Metal/Foundation` are emitted
+    only under Darwin.
+  - `CMakeLists.txt` resolves `LLVM_BIN`, `clang++` and `opt` through
+    `llvm-config`, requires OpenMP (the runtime includes `<omp.h>` and
+    calls `omp_*` APIs) and fails with an actionable message when it is
+    missing, and finds `nlohmann/json.hpp` via package config, include
+    path or an actionable error.
+  - `src/metadata.cpp` uses Mach-O `getsectiondata` on Apple, ELF
+    `__start_/__stop_sem_leases` under GNU/Clang ELF, and an empty
+    result on PE/COFF. Native MSVC is not a target; use WSL2.
+  - Windows PC export: `WINDOWS.md` (WSL2 recommended = the VM-verified
+    Linux path; native Windows experimental/unverified with named
+    blockers) plus `scripts/windows/setup_wsl2.ps1`. The atomic pool
+    has an MSVC `_InterlockedAdd64` fallback (untested on MSVC).
+  - All test runners are `#!/usr/bin/env bash` (no zsh requirement),
+    resolve `clang++`/`opt`/`FileCheck` via `scripts/llvm_env.sh`, and
+    the differential fuzz driver accepts separate `--clangxx`/`--opt`
+    paths so toolchains split across prefixes still work.
+  - `--metal-tests` prints `SKIP` and exits 0 when the Metal factory is
+    the stub, so portable CPU gates do not require Apple hardware.
+
+### Docs
+- `compiler/BUGS.md`: #13–#17 written; resolution-status table updated.
+- `mlir/README.md`: current matching/emission/limits.
+- `TECHNICAL_REPORT.md` §5n and limitations updated.
+- `README.md`: MLIR/LLVM summaries updated.
+- `FIX_PLAN.md`: Stages 5–7 documented; `HANDOFF.md`: this snapshot.
+
+## Verification snapshot (2026-12-10)
+
+- LLVM suite: all positive/negative tests pass; zero warnings in own
+  code with `-Wall -Wextra`.
+- MLIR suite: all 14 tests pass.
+- Equivalence: 7 fixed pairs (including multi-function) + 12 randomized fuzz cases pass;
+  obligation arrays and canonical `iv` are compared.
+- Opt levels: O0/O2/O3 all emit a correct contract.
+- Contract gate: all six documents (LLVM/MLIR × direct/empty/multi) VALID.
+- End-to-end: both frontends' multi-region contracts execute per region;
+  plan reports are hash-bound and cover every window; unknown tokens,
+  empty contracts and out-of-range selection fail closed.
+- Stage 5 runtime tests: all 38 checks pass; formal lease model real=0
+  violations (weakened model correctly rejected); exhaustive
+  `verify_plan` model 864 states / 0 violations (alias-blind weakened
+  model correctly rejected).
+- Stage 6 executor tests: all 75 checks pass (CPU/near-memory adapter
+  equivalence, capability mismatch, lifecycle, async completion/failure,
+  reuse, atomic/near-memory adapters, in-flight invocation expiry).
+- Stage 7 Metal tests on the Apple M4 (10-core GPU): all 16 checks pass,
+  including an 8,192-element conflict-free region against the sequential
+  oracle and asynchronous `Pending -> Completed` submission. The 200k
+  mixed run with `--metal` executed 36 conflict-free windows on Metal and
+  13 atomic windows on the CPU; `Result correct: YES`.
+- Stage 9 (V7.0) Metal: `--metal-tests` 37/37 checks on the Apple M4
+  (capabilities incl. integer atomics, executor conflict-free and
+  atomic regions vs the sequential oracle, disjoint windows merged
+  into one submission, deterministic cost-aware CPU/Metal choice,
+  invalid-span fail-closed). `--metal-sweep` calibrates the Metal
+  cost terms (launch floor ~0.19 ms, compact slope ~1.26 ns/iter).
+  200k mixed: `--metal` (cost-aware) keeps all windows on the CPU
+  with `Result correct: YES`; `--metal-force` runs all 49 windows
+  (36 conflict-free + 13 atomic) on Metal, correct. 1M unique under
+  `--metal`: 244 windows / 999,424 iterations on Metal, correct.
+- Stage 9 MLIR embedded metadata: the pass now emits per-region
+  `llvm.mlir.global` SEML records in `__DATA,__sem_leases` on
+  Darwin; `mlir/tests/run_tests.sh` translates one to an object via
+  mlir-translate and verifies the payload hash against the sidecar
+  and through the real runtime reader; `compiler/tests/run_tests.sh`
+  has the matching LLVM-side embedded-object check. Both pass.
+- Stage 10 (Tier-2): staged Metal executor/direct tests pass
+  (`--metal-tests` now 49 checks); MLIR disjoint-view and LLVM
+  restrict-noalias tests pass (both full suites green);
+  `--real-kernels` (zipf/csr/bfs distributions) correct on CPU,
+  forced Metal and naive OpenMP at N=200k; `--pe-cores` reports
+  4P+6E topology and a modelled QoS slowdown of ~1.43x;
+  `scripts/energy_check.sh` SKIPs cleanly without passwordless sudo
+  (numeric energy correlation not yet measured). NEON conflict-free
+  kernel verified by executor/stage5/gate/fuzz paths.
+- Stage 12 (remaining loose ends): MLIR dynamic-offset alias proofs
+  (affine ranges over SSA indices; adjacent-hull equalities prove
+  disjointness -- dynamic_disjoint/dynamic_unknown tests pass, full
+  MLIR + equivalence suites green); CfThreadPool gained an opt-in
+  P/E QoS hint (SEMANTIC_LEASES_PE_QOS=1: BACKGROUND QoS for workers
+  past the perf-core count, scheduler placement still not
+  enforceable); energy measured by the user interactively
+  (powermetrics, sudo): N=200k runs noise-dominated (negative
+  deltas, inconclusive), N=1M runs (three, corrected for
+  mixed-only activity bytes) give 67.7/62.7/89.3 mJ per MB --
+  median 67.7 mJ/MB, range reflecting machine-state variance
+  (deltas +3.46/+3.21/+4.73 W over idle). The script selects the
+  mixed activity row (an earlier 4-pattern average printed
+  ~28-30 mJ/MB).
+- Stage 13 (Tier-4/5, checkpoint `_stage12_checkpoints/pre_tier45/`):
+  reproducible FP Metal (`--metal-fp-repro`: segmented kernel
+  bitwise reproducible and oracle-equal; OpenMP atomic FP 0/3),
+  multi-queue pipelining (`--metal-pipeline`, executor
+  pipeline_depth with disjoint-span guard; direct + cap-split
+  executor tests; buffer-cache aliasing bug found and fixed).
+  `--metal-tests` now 65/65 checks.
+- Stage 14 (polish): shader atomic-pair dedup, shared Metal
+  request resolution, poll() exactly-once copy-back (tested:
+  output final at poll-Completed, wait idempotent), backend stats
+  counters (sweep prints cumulative submissions/iterations/bytes),
+  os_signpost intervals in the executor (Apple; no-op elsewhere),
+  atomic-mode thread pool at scale, FP tree-round parallel
+  reduction (fixed association, oracle-mirrored). `--metal-tests`
+  now 69/69; full gates + ASan pass.
+- PC cleanup (2026-12-11, Windows PC via Docker Ubuntu 24.04 x86_64,
+  LLVM 18.1.3): restored `mlir/` at the root from `export_latest/mlir`
+  (missing in the PC transfer; `tests/run_tests.sh` needs it);
+  removed all Mach-O artifacts (.dylib, executables, *.o, *.dSYM.pkgf)
+  and stale LLVM-23-generated IR (metadata/*.ll, demo .ll) that
+  otherwise poison PC builds; MLIR CMake gained a
+  `target_link_libraries` fallback for distro MLIR without
+  `mlir_target_link_libraries` (Ubuntu libmlir-18-dev) and the pass a
+  pre-23 `GlobalOp` builder fallback. Verified on PC: plugin build
+  (zero warnings), `make gate` (`Result correct: YES`, 49/49/0
+  leases), MLIR suite incl. embedded ELF metadata, full
+  `tests/run_tests.sh`, fuzz 0/500, adversarial/formal-model pass,
+  `--metal-tests` SKIP exit 0. `.gitignore`/`.gitattributes` added;
+  `export_latest.zip` regenerated.
+- NVPTX Phase 1 (2026-12-11, RTX 5090 sm_120 via Docker `--gpus all`,
+  driver 621.40 / CUDA 13.5 UMD, LLVM 18.1.3): conflict-free NVPTX
+  backend (`src/nvptx_backend.cpp`) — driver API via dlopen (no CUDA
+  toolkit build dependency), embedded PTX (`.target sm_90`,
+  driver-JITted to sm_120; CC >= 9.0 required), managed-allocation
+  fallback where `cuMemAlloc` is rejected (Docker/WSL DXG shim),
+  single-stream submit/poll/wait with exactly-once copy-back.
+  `--nvptx-tests` 20/20 on the 5090 (capability, executor oracle at
+  8192, sub-span poll copy-back, stats, fail-closed modes/spans);
+  200k mixed with `--nvptx`: 36 conflict-free windows (147456
+  iterations) on GPU, 13 atomic on CPU, `Result correct: YES`.
+  CPU-only builds SKIP cleanly (dlopen failure, exit 0) with
+  gate/executor/Stage-5 re-verified green. Atomic/staged/
+  cost-model/pipelined NVPTX increments remain future work.
+- NVPTX Stage 16 (2026-12-11, RTX 5090): integer atomics via native
+  `atom.global.add.u64` (no lo/hi pair needed), staged execution
+  (dense + sparse host-sorted staging, near-memory component class),
+  cost-model participation (`nvptx_launch_overhead_ns=59472.4`,
+  `nvptx_ns_per_iter=0.64366`, `nvptx_transfer_ns_per_byte=0.0362065`
+  from `--nvptx-sweep`; `--nvptx` cost-aware, `--nvptx-force`
+  unconditional), and 2-stream pipelining (`--nvptx-pipeline`).
+  Managed-memory caveat found and handled: host-touching managed
+  pages while a kernel is in flight segfaults the Docker/WSL DXG
+  shim (reproduced standalone), and async copies into managed are
+  rejected there — the adapter quiesces streams before managed
+  host accesses and defers poll() copy-back while other streams run.
+  `--nvptx-tests` now 38 checks, all passing on the 5090. Measured:
+  cost-aware 200k mixed stays on the 16-thread CPU (0 GPU windows);
+  cost-aware 1M unique runs 244 windows / 999424 iterations on GPU;
+  forced and pipelined 200k mixed run all 49 windows on GPU. All
+  `Result correct: YES`; CPU-only gate/full suite re-verified green
+  with NVPTX tests SKIPPING.
+- Lifecycle formal model: 144 states / 408 transitions / 0 violations;
+  the weakened model (expiry of an in-flight lease and completion before
+  submission) is correctly rejected with 178 violations.
+- Runtime gate: `Result correct: YES` (200k mixed, 49 windows, 49/49/0
+  leases submitted/completed/failed).
+- PC portability re-check: after the Linux/WSL2 changes, the macOS Make
+  and CMake builds, `make gate`, `make sanitize`/`make tsan` executor
+  runs, and the full `tests/run_tests.sh` (LLVM + MLIR +
+  equivalence/fuzz + end-to-end) were re-run green. The non-Apple path
+  was inspected with `make -n UNAME_S=Linux` (no Metal object, no
+  `-fobjc-arc`, no framework link).
+- Stage 11 (loose ends + Tier-3): persistent CF thread pool and NEON
+  re-verified (executor/stage5/gate; TSan warnings at 4 threads are
+  the known uninstrumented-libomp false positives in the evidence
+  stage, none in the pool); sparse Metal staging direct+executor
+  tests pass (`--metal-tests` now 55 checks); MLIR strided-view
+  proofs pass; `--metal-holdout` refit adopted as the Metal cost
+  defaults (held-out wide-span error 0.5%); `--pe-cores` reports a
+  modelled greedy P/E schedule (~50% modelled gain at the measured
+  1.43x QoS ratio; placement not enforceable on macOS);
+  `scripts/energy_check.sh` needs passwordless sudo in this
+  environment (SKIP path verified). Linux verification is now
+  executed: `scripts/verify_linux_vm.sh` boots Ubuntu 24.04 ARM64
+  (LLVM 18) under QEMU/HVF and passes plugin+make+executor+stage5+
+  gate with Metal SKIP -- it caught and we fixed the PassPlugin.h
+  location and CondBrInst-vs-BranchInst portability breaks.
+  libFuzzer parser campaign: 353k runs, no crashes. Signed
+  contracts: HMAC vector, sign/verify, tamper, unsigned-required
+  and no-key paths all pass (Stage 5 tests + CLI end-to-end).
+- Sanitizers: ASan+UBSan executor, Stage 5 and Metal tests pass; TSan
+  passes the executor/Stage 5/Metal tests with `OMP_NUM_THREADS=1` (the
+  system libomp is not TSan-instrumented, so multi-threaded OpenMP runs
+  report false positives on its reduction/barrier internals).
+- Packaging: plugin builds into `compiler/` and into the exported
+  `llvm/` tree via the same script; the exported LLVM test suite passes
+  with the plugin built outside the archive.
+- Export snapshot: `export_latest.zip` regenerated after Stage 9/V7.0
+  (119 entries, including the root `README.md` and
+  `TECHNICAL_REPORT.md`). The SHA-256 is recorded in
+  `export_latest.zip.sha256` beside the archive. A fresh extraction
+  builds the plugin, the MLIR driver and the runtime, then passes
+  `make gate`, `--executor-tests`, `--metal-tests` (Apple M4), the
+  embedded-metadata run and the full `tests/run_tests.sh` suite.
+- Fuzz: `failures=0` (200 cases on the v2 contract); adversarial: all pass;
+  numerical modes: all pass.
+
+## Remaining/future work (not part of this fix plan)
+
+- Alias analysis: MLIR proves disjoint static, strided, and
+  dynamic-adjacent view ranges (disjoint/strided/dynamic tests);
+  LLVM relies on AA NoAlias (restrict test). General dynamic
+  offsets without an affine relation remain conservative refusals.
+- Real accelerator backends exist: the V7.0 Metal adapter executes
+  conflict-free, integer-atomic and staged windows on the Apple M4
+  with cost-aware CPU/Metal mechanism choice, and the NVPTX adapter
+  executes conflict-free, integer-atomic and staged windows on an
+  RTX 5090 with cost-aware CPU/NVPTX choice and 2-stream pipelining.
+  Remaining NVPTX refinements: a lower sm_ PTX target for pre-Hopper
+  GPUs (currently CC >= 9.0), bare-metal (non-container) cost
+  calibration, and FP-reproducible kernels.
+- Energy correlation is measured at N=1M (median ~68 mJ/MB mixed
+  activity, range 63-89 across three runs, user-run powermetrics
+  under sudo); N=200k samples are noise-dominated. Re-measure on
+  other machines before generalising.
+- Enforced P/E-core placement is not possible via public macOS APIs
+  (QoS hint only); `--pe-cores` remains a modelled estimate.
+- Hardware (gem5) evaluation remains the roadmap's next stage.

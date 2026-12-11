@@ -1,0 +1,30 @@
+# Semantic Leases development container (Linux x86_64, LLVM 18).
+#
+# Build:
+#   docker build -t semantic-leases-dev scripts/docker
+# CPU-only run:
+#   docker run -d --name sl-pc-dev semantic-leases-dev
+# GPU run (NVPTX on the host NVIDIA GPU via Docker Desktop/WSL2
+# passthrough; verified on an RTX 5090):
+#   docker run -d --name sl-gpu-dev --gpus all semantic-leases-dev
+#
+# Then copy the tree in and build:
+#   docker cp . sl-pc-dev:/work   (from the repository root)
+#   docker exec sl-pc-dev bash -c 'cd /work && bash scripts/build_llvm_plugin.sh && make -C semantic-leases-v5_16 gate'
+#
+# No CUDA toolkit is installed: the NVPTX backend JIT-compiles its
+# embedded PTX with the host driver through dlopen'd libcuda.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      clang llvm llvm-dev libomp-dev nlohmann-json3-dev \
+      libmlir-18-dev mlir-18-tools \
+      make cmake ninja-build python3 git file unzip gdb \
+      libclang-rt-18-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+CMD ["sleep", "infinity"]

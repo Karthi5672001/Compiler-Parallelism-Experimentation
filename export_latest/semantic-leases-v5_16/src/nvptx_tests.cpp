@@ -1,0 +1,601 @@
+// NVPTX backend tests (hardware opt-in).
+//
+// These tests require a real NVIDIA GPU visible to the process and
+// are never part of the default CPU gate: when the factory reports
+// unavailable (no libcuda, no suitable device) the suite prints SKIP
+// and exits 0. They verify:
+//   * capability declarations (CPU-class adapter: conflict-free +
+//     integer atomic; staged adapter: near-memory class, staged
+//     only);
+//   * certified conflict-free and integer-atomic regions through
+//     the executor match the sequential oracle exactly (device
+//     atomics are exact for integer-modular addition);
+//   * staged regions (dense and sparse wide-span) through the
+//     executor and directly match the oracle;
+//   * submission is asynchronous (Pending before wait), poll() to
+//     Completed copies the result back exactly once, and the
+//     multi-stream pipelined adapter completes concurrent
+//     submissions;
+//   * the cost-aware mechanism choice picks the GPU only where the
+//     NVPTX estimate says it wins (deterministic synthetic models);
+//   * unsupported modes and invalid spans fail closed, leaving the
+//     output untouched;
+//   * backend stats account submissions/iterations/bytes.
+//
+// The PTX kernels reproduce work() exactly, so the oracle comparison
+// is meaningful and not a loose tolerance check.
+
+#include "semantic_leases.hpp"
+#include "test_contract.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+namespace {
+
+using stage_test::make_entry;
+
+int failures = 0;
+
+void check(bool condition, const std::string& label) {
+    std::cout << (condition ? "PASS: " : "FAIL: ") << label << "\n";
+    if (!condition) ++failures;
+}
+
+constexpr int kWindow = 1024;
+
+struct Fixture {
+    SemanticRequirements req;
+    ObjectGenerations generations{1, 1};
+    std::vector<int> index;
+    Data output;
+    V5RunResult pipeline;
+};
+
+Fixture make_fixture(int n) {
+    Fixture fixture;
+    fixture.req = parse_requirements(make_entry(1, "0011223344556677"));
+    fixture.req.window_size = kWindow;
+    fixture.index.resize(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        // 17 is coprime with any power of two, so this is a permutation.
+        fixture.index[static_cast<std::size_t>(i)] = (i * 17) % n;
+    }
+    fixture.output.assign(static_cast<std::size_t>(n), 0);
+    fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                       fixture.output, fixture.generations,
+                                       CostModel{});
+    return fixture;
+}
+
+// Identity destinations: every window's destination span is disjoint
+// from its neighbours, so the executor can pipeline batches.
+Fixture make_identity_fixture(int n) {
+    Fixture fixture;
+    fixture.req = parse_requirements(make_entry(1, "0011223344556677"));
+    fixture.req.window_size = kWindow;
+    fixture.index.resize(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        fixture.index[static_cast<std::size_t>(i)] = i;
+    }
+    fixture.output.assign(static_cast<std::size_t>(n), 0);
+    fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                       fixture.output, fixture.generations,
+                                       CostModel{});
+    return fixture;
+}
+
+// Every destination is hit twice per window: atomic (not
+// conflict-free) evidence, with the near-memory model disabled so
+// the schedule stays on the CPU component class.
+Fixture make_atomic_fixture(int n) {
+    Fixture fixture;
+    fixture.req = parse_requirements(make_entry(1, "0011223344556677"));
+    fixture.req.window_size = kWindow;
+    fixture.req.use_near_memory_model = false;
+    fixture.index.resize(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        fixture.index[static_cast<std::size_t>(i)] = i % 512;
+    }
+    fixture.output.assign(static_cast<std::size_t>(n), 0);
+    fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                       fixture.output, fixture.generations,
+                                       CostModel{});
+    return fixture;
+}
+
+// Every destination is hit twice per window, with the near-memory
+// policy forced to AlwaysWhenEligible: schedules are staged.
+Fixture make_staged_fixture(int n) {
+    Fixture fixture;
+    fixture.req = parse_requirements(make_entry(1, "0011223344556677"));
+    fixture.req.window_size = kWindow;
+    fixture.req.near_memory_policy =
+        SemanticRequirements::NearMemoryPolicy::AlwaysWhenEligible;
+    fixture.index.resize(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        fixture.index[static_cast<std::size_t>(i)] = i % 512;
+    }
+    fixture.output.assign(static_cast<std::size_t>(n), 0);
+    fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                       fixture.output, fixture.generations,
+                                       CostModel{});
+    return fixture;
+}
+
+Data sequential_oracle(const Fixture& fixture) {
+    Data expected(fixture.index.size(), 0);
+    run_sequential(fixture.index, expected, fixture.req.work_scale);
+    return expected;
+}
+
+// Poll until completion (bounded), mirroring how a caller that does
+// not want to block in wait() drives a backend.
+ExecutionCompletion poll_until_done(ExecutionBackend& backend,
+                                    CompletionToken& token,
+                                    std::string& why) {
+    for (int spin = 0; spin < 10000; ++spin) {
+        ExecutionCompletion state = backend.poll(token, why);
+        if (state != ExecutionCompletion::Pending) return state;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return ExecutionCompletion::Pending;
+}
+
+void execute_fixture(Fixture& fixture, const ExecutionBackendSet& backends,
+                     const CostModel* accelerator_model,
+                     AcceleratorStats* stats) {
+    bool started = false;
+    execute_region_v5(fixture.req, fixture.index, fixture.output,
+                      fixture.pipeline.certs, fixture.pipeline.schedules,
+                      fixture.pipeline.leases, fixture.generations, started,
+                      nullptr, nullptr, /*expire_after_use=*/true, &backends,
+                      accelerator_model, stats);
+}
+
+void test_capability_declaration(ExecutionBackend& nvptx) {
+    check(nvptx.component().id == 0,
+          "NVPTX adapter executes the CPU component class");
+    check(nvptx.supports(ScheduleMode::ConflictFreeParallel),
+          "NVPTX adapter advertises conflict-free execution");
+    check(nvptx.supports(ScheduleMode::AtomicParallel),
+          "NVPTX adapter advertises integer-atomic execution");
+    check(!nvptx.supports(ScheduleMode::NearMemoryStaged),
+          "NVPTX CPU-class adapter refuses staged execution");
+    check(!nvptx.supports(ScheduleMode::Sequential),
+          "NVPTX adapter refuses sequential execution");
+}
+
+void test_staged_capability(ExecutionBackend& staged) {
+    check(staged.component().id == 1,
+          "NVPTX staged adapter executes the near-memory component class");
+    check(staged.supports(ScheduleMode::NearMemoryStaged),
+          "NVPTX staged adapter advertises staged execution");
+    check(!staged.supports(ScheduleMode::ConflictFreeParallel),
+          "NVPTX staged adapter refuses conflict-free execution");
+    check(!staged.supports(ScheduleMode::AtomicParallel),
+          "NVPTX staged adapter refuses atomic execution");
+}
+
+void test_executor_region(ExecutionBackend& nvptx) {
+    Fixture fixture = make_fixture(8192);
+    check(!fixture.pipeline.rejected_region,
+          "NVPTX executor fixture region is not rejected");
+
+    ExecutionBackendSet backends;
+    backends.conflict_free = &nvptx;
+    AcceleratorStats stats;
+    execute_fixture(fixture, backends, nullptr, &stats);
+
+    check(fixture.output == sequential_oracle(fixture),
+          "NVPTX executor region matches the sequential oracle "
+          "(8192 iterations)");
+    check(fixture.pipeline.leases.failed == 0,
+          "NVPTX executor region fails no leases");
+    check(fixture.pipeline.leases.submitted > 0 &&
+              fixture.pipeline.leases.submitted ==
+                  fixture.pipeline.leases.completed,
+          "NVPTX executor region completes every submitted lease");
+    check(stats.iterations ==
+              static_cast<long long>(fixture.index.size()),
+          "NVPTX accelerator accounting covers every iteration");
+}
+
+void test_atomic_executor_region(ExecutionBackend& nvptx) {
+    Fixture fixture = make_atomic_fixture(8192);
+
+    ExecutionBackendSet backends;
+    backends.atomic = &nvptx;
+    AcceleratorStats stats;
+    execute_fixture(fixture, backends, nullptr, &stats);
+
+    check(fixture.output == sequential_oracle(fixture),
+          "NVPTX atomic executor region matches the sequential oracle "
+          "exactly (duplicate destinations)");
+    check(fixture.pipeline.leases.failed == 0,
+          "NVPTX atomic executor region fails no leases");
+    check(stats.iterations ==
+              static_cast<long long>(fixture.index.size()),
+          "NVPTX atomic accounting covers every iteration");
+}
+
+void test_staged_executor_region(ExecutionBackend& staged) {
+    Fixture fixture = make_staged_fixture(8192);
+
+    ExecutionBackendSet backends;
+    backends.staged = &staged;
+    AcceleratorStats stats;
+    execute_fixture(fixture, backends, nullptr, &stats);
+
+    check(fixture.output == sequential_oracle(fixture),
+          "NVPTX staged executor region matches the sequential oracle");
+    check(fixture.pipeline.leases.failed == 0,
+          "NVPTX staged executor region fails no leases");
+}
+
+void test_atomic_direct_submission(ExecutionBackend& nvptx) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {0, 0, 1, 1};
+    Data output(index.size(), 0);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 0;
+    request.end = static_cast<long long>(index.size());
+    request.mode = ScheduleMode::AtomicParallel;
+    request.destination_min = 0;
+    request.destination_span = static_cast<long long>(index.size());
+
+    CompletionToken token;
+    std::string why;
+    Data expected(index.size(), 0);
+    run_sequential(index, expected, req.work_scale);
+    const bool ok = nvptx.submit(request, token, why) &&
+                    nvptx.wait(token, why) && output == expected;
+    check(ok, "NVPTX atomic direct submission matches the oracle "
+              "under duplicate destinations");
+}
+
+void test_staged_direct_submission(ExecutionBackend& staged) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {2, 0, 2, 1};
+    Data output(index.size(), 0);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 0;
+    request.end = static_cast<long long>(index.size());
+    request.mode = ScheduleMode::NearMemoryStaged;
+    request.destination_min = 0;
+    request.destination_span = static_cast<long long>(index.size());
+
+    CompletionToken token;
+    std::string why;
+    Data expected(index.size(), 0);
+    run_sequential(index, expected, req.work_scale);
+    const bool ok = staged.submit(request, token, why) &&
+                    staged.wait(token, why) && output == expected;
+    check(ok, "NVPTX staged (dense) direct submission matches the oracle");
+}
+
+void test_staged_sparse_direct_submission(ExecutionBackend& staged) {
+    // Wide span, few iterations: span (1M) >> dense limit
+    // (max(4096, 4*4)), so the sparse staging path must be taken.
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {0, 500000, 999999, 500000};
+    Data output(1000000, 0);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 0;
+    request.end = static_cast<long long>(index.size());
+    request.mode = ScheduleMode::NearMemoryStaged;
+    request.destination_min = 0;
+    request.destination_span = static_cast<long long>(output.size());
+
+    CompletionToken token;
+    std::string why;
+    Data expected(output.size(), 0);
+    run_sequential(index, expected, req.work_scale);
+    const bool ok = staged.submit(request, token, why) &&
+                    staged.wait(token, why) && output == expected;
+    check(ok, "NVPTX staged (sparse, wide span) direct submission "
+              "matches the oracle");
+}
+
+void test_direct_subspan_and_poll(ExecutionBackend& nvptx) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {0, 1, 5, 6, 7, 2, 3, 4};
+    Data output(index.size(), 100);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 2;
+    request.end = 5;
+    request.mode = ScheduleMode::ConflictFreeParallel;
+    request.destination_min = 4;
+    request.destination_span = 4;
+
+    CompletionToken token;
+    std::string why;
+    const bool submitted = nvptx.submit(request, token, why);
+    check(submitted && token.state == ExecutionCompletion::Pending,
+          "NVPTX submission is asynchronous (Pending at submit)");
+
+    const ExecutionCompletion polled = poll_until_done(nvptx, token, why);
+    Data expected(index.size(), 100);
+    for (long long i = request.begin; i < request.end; ++i) {
+        expected[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
+            work(i, req.work_scale);
+    }
+    check(polled == ExecutionCompletion::Completed && output == expected,
+          "poll() to Completed copies the sub-span result back");
+
+    const bool waited = nvptx.wait(token, why);
+    check(waited && token.state == ExecutionCompletion::Completed &&
+              output == expected,
+          "wait() after poll-copy-back succeeds exactly once");
+}
+
+void test_pipelined_direct_submissions(ExecutionBackend& pipelined) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index_a = {0, 1, 2, 3};
+    const std::vector<int> index_b = {4, 5, 6, 7};
+    Data output_a(index_a.size(), 0), output_b(8, 0);
+
+    auto make_request = [&](const std::vector<int>& index, Data& output,
+                            long long dest_min, long long span) {
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &output;
+        request.begin = 0;
+        request.end = static_cast<long long>(index.size());
+        request.mode = ScheduleMode::ConflictFreeParallel;
+        request.destination_min = dest_min;
+        request.destination_span = span;
+        return request;
+    };
+
+    CompletionToken token_a, token_b;
+    std::string why;
+    const bool a_ok = pipelined.submit(
+        make_request(index_a, output_a, 0, static_cast<long long>(index_a.size())),
+        token_a, why);
+    const bool b_ok = pipelined.submit(
+        make_request(index_b, output_b, 4, 4), token_b, why);
+    check(a_ok && b_ok &&
+              token_a.state == ExecutionCompletion::Pending &&
+              token_b.state == ExecutionCompletion::Pending,
+          "pipelined NVPTX submissions are both in flight before any wait");
+
+    Data expected_a(index_a.size(), 0), expected_b(output_b.size(), 0);
+    run_sequential(index_a, expected_a, req.work_scale);
+    run_sequential(index_b, expected_b, req.work_scale);
+    const bool waited = pipelined.wait(token_a, why) &&
+                        pipelined.wait(token_b, why);
+    check(waited && output_a == expected_a && output_b == expected_b,
+          "pipelined NVPTX submissions match their oracles");
+}
+
+void test_pipelined_executor_region(ExecutionBackend& pipelined) {
+    Fixture fixture = make_identity_fixture(8192);
+
+    ExecutionBackendSet backends;
+    backends.conflict_free = &pipelined;
+    backends.pipeline_depth = 2;
+    backends.accelerator_kind = AcceleratorKind::Nvptx;
+    AcceleratorStats stats;
+    execute_fixture(fixture, backends, nullptr, &stats);
+
+    check(fixture.output == sequential_oracle(fixture),
+          "NVPTX pipelined executor region matches the sequential oracle");
+    check(fixture.pipeline.leases.failed == 0 &&
+              fixture.pipeline.leases.submitted ==
+                  fixture.pipeline.leases.completed,
+          "NVPTX pipelined executor region completes every lease");
+    check(stats.iterations ==
+              static_cast<long long>(fixture.index.size()),
+          "NVPTX pipelined accounting covers every iteration");
+}
+
+void test_cost_aware_choice(ExecutionBackend& nvptx) {
+    // Cheap NVPTX estimate: the accelerator must be chosen.
+    {
+        Fixture fixture = make_fixture(8192);
+        CostModel model;
+        model.nvptx_launch_overhead_ns = 0.0;
+        model.nvptx_ns_per_iter = 0.001;
+        model.nvptx_transfer_ns_per_byte = 0.0;
+        ExecutionBackendSet backends;
+        backends.conflict_free = &nvptx;
+        backends.accelerator_kind = AcceleratorKind::Nvptx;
+        AcceleratorStats stats;
+        execute_fixture(fixture, backends, &model, &stats);
+        check(fixture.output == sequential_oracle(fixture) &&
+                  stats.iterations ==
+                      static_cast<long long>(fixture.index.size()),
+              "cost-aware choice selects NVPTX where its estimate wins");
+    }
+    // Prohibitive NVPTX launch cost: the CPU must be chosen, and the
+    // result stays correct either way.
+    {
+        Fixture fixture = make_fixture(8192);
+        CostModel model;
+        model.nvptx_launch_overhead_ns = 1e12;
+        ExecutionBackendSet backends;
+        backends.conflict_free = &nvptx;
+        backends.accelerator_kind = AcceleratorKind::Nvptx;
+        AcceleratorStats stats;
+        execute_fixture(fixture, backends, &model, &stats);
+        check(fixture.output == sequential_oracle(fixture) &&
+                  stats.iterations == 0,
+              "cost-aware choice keeps work on the CPU where the "
+              "NVPTX estimate loses");
+    }
+}
+
+void test_backend_stats() {
+    // Fresh backend: counters are cumulative per backend instance,
+    // so this test must not observe earlier tests' submissions.
+    std::string factory_why;
+    std::unique_ptr<ExecutionBackend> fresh =
+        make_nvptx_backend(factory_why);
+    if (!fresh) {
+        check(false, "NVPTX backend is available for stats test (" +
+                         factory_why + ")");
+        return;
+    }
+    ExecutionBackend& backend = *fresh;
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {0, 1, 2, 3};
+    Data output(index.size(), 0);
+    for (int round = 0; round < 2; ++round) {
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &output;
+        request.begin = 0;
+        request.end = 4;
+        request.mode = ScheduleMode::ConflictFreeParallel;
+        request.destination_min = 0;
+        request.destination_span = 4;
+        CompletionToken token;
+        std::string why;
+        backend.submit(request, token, why);
+        backend.wait(token, why);
+    }
+    NvptxBackendStats stats;
+    const bool queried = query_nvptx_backend_stats(&backend, stats);
+    // Per submission: 4 iterations, 4*4 index bytes in +
+    // 2*(4*8) span bytes in/out = 80 bytes; two submissions = 160.
+    check(queried && stats.submissions == 2 && stats.iterations == 8 &&
+              stats.bytes_transferred == 160,
+          "NVPTX backend stats count submissions, iterations, and bytes");
+    check(!query_nvptx_backend_stats(nullptr, stats),
+          "NVPTX stats query rejects a non-NVPTX backend");
+}
+
+void test_unsupported_modes_fail_closed(ExecutionBackend& nvptx) {
+    const std::vector<int> index = {0, 0, 1, 1};
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    for (ScheduleMode mode :
+         {ScheduleMode::NearMemoryStaged, ScheduleMode::Sequential}) {
+        Data output(index.size(), 7);
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &output;
+        request.begin = 0;
+        request.end = static_cast<long long>(index.size());
+        request.mode = mode;
+        request.destination_min = 0;
+        request.destination_span = static_cast<long long>(index.size());
+        CompletionToken token;
+        std::string why;
+        const bool submitted = nvptx.submit(request, token, why);
+        check(!submitted && output == Data(index.size(), 7),
+              "NVPTX rejects unsupported mode " +
+                  std::string(mode == ScheduleMode::NearMemoryStaged
+                                  ? "staged"
+                                  : "sequential") +
+                  " and leaves the output untouched");
+    }
+}
+
+void test_invalid_span_fails_closed(ExecutionBackend& nvptx) {
+    const std::vector<int> index = {0, 1};
+    Data output(index.size(), 0);
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 0;
+    request.end = static_cast<long long>(index.size());
+    request.mode = ScheduleMode::ConflictFreeParallel;
+    request.destination_min = 1;
+    request.destination_span = 2;  // 1 + 2 > output size
+
+    CompletionToken token;
+    std::string why;
+    check(!nvptx.submit(request, token, why),
+          "NVPTX rejects a destination span outside the output");
+    check(output == Data(index.size(), 0),
+          "invalid-span submission leaves the output untouched");
+}
+
+}  // namespace
+
+int run_nvptx_tests() {
+    std::cout << "NVPTX backend tests (conflict-free, atomic, staged, "
+                 "cost-aware, pipelined)\n";
+
+    std::string why;
+    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
+    if (!nvptx) {
+        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
+        return 0;
+    }
+
+    const std::string device = nvptx_backend_description();
+    std::cout << "NVPTX device: "
+              << (device.empty() ? "<unknown>" : device) << "\n";
+
+    std::unique_ptr<ExecutionBackend> staged =
+        make_nvptx_staged_backend(why);
+    if (!staged) {
+        check(false, "NVPTX staged backend is available (" + why + ")");
+    }
+    std::unique_ptr<ExecutionBackend> pipelined =
+        make_nvptx_pipelined_backend(why);
+    if (!pipelined) {
+        check(false,
+              "NVPTX pipelined backend is available (" + why + ")");
+    }
+
+    test_capability_declaration(*nvptx);
+    if (staged) test_staged_capability(*staged);
+    test_executor_region(*nvptx);
+    test_atomic_executor_region(*nvptx);
+    if (staged) test_staged_executor_region(*staged);
+    test_atomic_direct_submission(*nvptx);
+    if (staged) {
+        test_staged_direct_submission(*staged);
+        test_staged_sparse_direct_submission(*staged);
+    }
+    test_direct_subspan_and_poll(*nvptx);
+    if (pipelined) {
+        test_pipelined_direct_submissions(*pipelined);
+        test_pipelined_executor_region(*pipelined);
+    }
+    test_cost_aware_choice(*nvptx);
+    test_backend_stats();
+    test_unsupported_modes_fail_closed(*nvptx);
+    test_invalid_span_fails_closed(*nvptx);
+
+    if (failures == 0) {
+        std::cout << "ALL NVPTX BACKEND TESTS PASSED\n";
+        return 0;
+    }
+    std::cout << "NVPTX BACKEND TESTS FAILED (" << failures << ")\n";
+    return 1;
+}
