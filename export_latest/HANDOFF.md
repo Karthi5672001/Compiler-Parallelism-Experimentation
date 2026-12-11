@@ -482,9 +482,10 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   RTX 5090 with cost-aware CPU/NVPTX choice and 2-stream pipelining.
   Remaining NVPTX refinements: hardware-test the CC 8.x (sm_80) PTX
   variant, bare-metal (non-container) cost calibration (holdout
-  refit currently rejected on shim outliers), and exercising the
-  explicit-allocation path natively (WSL2 install pending elevation
-  on the PC; Docker shim forces the managed path).
+  refit currently rejected on held-out outliers), and an
+  explicit-allocation path on a driver that accepts it (621.40
+  rejects both cuMemAlloc and cuMemCreate in every environment
+  probed here; the probe-gated fallback handles this correctly).
 - Energy correlation is measured at N=1M (median ~68 mJ/MB mixed
   activity, range 63-89 across three runs, user-run powermetrics
   under sudo); N=200k samples are noise-dominated. Re-measure on
