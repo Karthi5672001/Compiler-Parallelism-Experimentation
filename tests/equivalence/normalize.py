@@ -43,6 +43,31 @@ def canonical_index_expression(body):
     return expr
 
 
+def canonical_memory(memory, objects):
+    # memory_classes entries name objects in frontend-specific
+    # spelling (LLVM source names vs MLIR %argN). Both frontends emit
+    # classes in argument order, so canonicalize by slot: the pairing
+    # of class to position is compared, the spelling is not. Entries
+    # for non-buffer scalar arguments (not in inputs/outputs) carry
+    # no memory semantics and are dropped: the frontends differ on
+    # whether an unused scalar parameter gets a class at all.
+    if not isinstance(memory, dict):
+        return memory
+    out = dict(memory)
+    classes = out.get("memory_classes")
+    if isinstance(classes, list):
+        kept = [
+            entry
+            for entry in classes
+            if isinstance(entry, dict) and entry.get("object") in objects
+        ]
+        out["memory_classes"] = [
+            {"slot": i, "class": entry.get("class")}
+            for i, entry in enumerate(kept)
+        ]
+    return out
+
+
 def canonical(region):
     body = region.get("region", {})
     requirements = region.get("requirements", {})
@@ -57,7 +82,10 @@ def canonical(region):
             region.get("semantic_requirements") or []
         ),
         "plan_requirements": sorted(region.get("plan_requirements") or []),
-        "memory": requirements.get("memory"),
+        "memory": canonical_memory(
+            requirements.get("memory"),
+            set(body.get("inputs") or []) | set(body.get("outputs") or []),
+        ),
         "dependence": {
             "conflict_free": dependence.get("conflict_free"),
             "reduction": dependence.get("reduction"),
