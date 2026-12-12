@@ -84,12 +84,10 @@ static inline void sl_atomic_add_pair(device atomic_uint* words,
                                       ulong local, ulong delta) {
     const uint lo_delta = uint(delta & 0xffffffff);
     const uint hi_delta = uint(delta >> 32);
-    device uint* lo_word = (device uint*)&words[2 * local];
-    device uint* hi_word = (device uint*)&words[2 * local + 1];
-    const uint old_lo = atomic_fetch_add((device atomic_uint*)lo_word, lo_delta);
+    const uint old_lo = atomic_fetch_add(&words[2 * local], lo_delta);
     const uint carry =
         (lo_delta != 0 && old_lo > 0xffffffffu - lo_delta) ? 1u : 0u;
-    atomic_fetch_add((device atomic_uint*)hi_word, hi_delta + carry);
+    atomic_fetch_add(&words[2 * local + 1], hi_delta + carry);
 }
 
 // XOR variant of the pair decomposition (no carry, so the two
