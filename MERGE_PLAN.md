@@ -126,6 +126,10 @@ in clean `sl-fresh` (plugin + gate + LLVM + MLIR suites).
 Remaining: WSL2-native gate (optional; native Windows runtime +
 NVPTX already verified), final commit (still uncommitted).
 
+Pushed 2026-12-12 to https://github.com/Karthi5672001/Compiler-Parallelism-Experimentation
+(main, force-with-lease; previous remote main's v5-v10 checkpoints
+preserved as `checkpoints/` in this history). CI: check Actions tab.
+
 Update (same evening): NVPTX FP plan integration fixed fail-closed
 (`supports_fp_partial4/tree=false`, `fp_bitwise_deterministic=false`,
 planned requests rejected in `submit_fp` -- previously the wrapper

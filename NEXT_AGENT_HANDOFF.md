@@ -273,3 +273,11 @@ version-macro fallback, `convert-cf-to-llvm` in test pipelines,
 lld/libc++ link, truncated-binaries repair), `--nvptx-tests` 54/54
 in `sl-gpu`, fresh-extract zip verify PASSED in clean `sl-fresh`.
 Remaining: WSL2-native gate (optional), final commit.
+
+GitHub (2026-12-12): pushed to
+https://github.com/Karthi5672001/Compiler-Parallelism-Experimentation
+(origin/main, force-with-lease; previous remote main held only
+v5-v10 checkpoints, preserved into this history as `checkpoints/`).
+CI workflows (`.github/workflows/ci.yml` macOS+Linux and
+`full-tests.yml`) trigger on push; unauthenticated API check was
+403, so confirm run status in the Actions tab.
