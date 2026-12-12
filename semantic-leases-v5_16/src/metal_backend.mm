@@ -50,6 +50,7 @@ namespace {
 
 const char* kShaderSource = R"METAL(
 #include <metal_stdlib>
+#include <metal_atomic>
 using namespace metal;
 
 // Common parameters:
@@ -83,8 +84,8 @@ static inline void sl_atomic_add_pair(device atomic_uint* words,
                                       ulong local, ulong delta) {
     const uint lo_delta = uint(delta & 0xffffffff);
     const uint hi_delta = uint(delta >> 32);
-    uint* lo_word = (uint*)&words[2 * local];
-    uint* hi_word = (uint*)&words[2 * local + 1];
+    device uint* lo_word = (device uint*)&words[2 * local];
+    device uint* hi_word = (device uint*)&words[2 * local + 1];
     const uint old_lo = atomic_fetch_add((device atomic_uint*)lo_word, lo_delta);
     const uint carry =
         (lo_delta != 0 && old_lo > 0xffffffffu - lo_delta) ? 1u : 0u;
