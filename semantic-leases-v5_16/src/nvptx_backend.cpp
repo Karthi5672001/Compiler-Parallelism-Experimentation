@@ -1248,6 +1248,153 @@ DONE:
 }
 )PTX";
 
+// Vec4 conflict-free kernel (ISA 8.8 / sm_100 only: 256-bit
+// ld.global.v4.u64 requires PTX ISA 8.8 and .target sm_100+).
+// Loaded as a separate module when the device reports CC >= 10;
+// host-verified contiguity precondition as for vec2. Verified by
+// JIT + execution on an RTX 5090 (CC 12.0).
+const char* kNvptxVec4KernelSource = R"PTX(
+.version 8.8
+.target sm_100
+.address_size 64
+
+.visible .entry sl_indirect_add_cf_vec4(
+    .param .u64 p_output,
+    .param .u32 p_work_scale,
+    .param .u32 p_groups,
+    .param .u32 p_begin)
+{
+    .reg .u32 %r_tid;
+    .reg .u32 %r_cta;
+    .reg .u32 %r_nt;
+    .reg .u32 %r_gid;
+    .reg .u32 %r_groups;
+    .reg .u32 %r_begin;
+    .reg .u32 %r_scale;
+    .reg .u32 %r_iters;
+    .reg .u32 %r_twenty;
+    .reg .u32 %r_k;
+    .reg .u32 %r_shift;
+    .reg .u64 %r_output;
+    .reg .u64 %r_i;
+    .reg .u64 %r_x;
+    .reg .u64 %r_tmp;
+    .reg .u64 %r_32;
+    .reg .u64 %r_addr;
+    .reg .u64 %r_d0;
+    .reg .u64 %r_d1;
+    .reg .u64 %r_d2;
+    .reg .u64 %r_d3;
+    .reg .u64 %r_o0;
+    .reg .u64 %r_o1;
+    .reg .u64 %r_o2;
+    .reg .u64 %r_o3;
+    .reg .u64 %r_mul;
+    .reg .u64 %r_add;
+    .reg .u64 %r_mask;
+    .reg .pred %r_pred;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_cta, %ctaid.x;
+    mov.u32 %r_nt, %ntid.x;
+    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
+
+    ld.param.u32 %r_groups, [p_groups];
+    setp.ge.u32 %r_pred, %r_gid, %r_groups;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_output, [p_output];
+    ld.param.u32 %r_begin, [p_begin];
+    ld.param.u32 %r_scale, [p_work_scale];
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_add, 1013904223;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+
+    cvt.u64.u32 %r_i, %r_begin;
+    cvt.u64.u32 %r_tmp, %r_gid;
+    mov.u64 %r_32, 4;
+    mul.lo.u64 %r_tmp, %r_tmp, %r_32;
+    add.u64 %r_i, %r_i, %r_tmp;
+
+    add.u64 %r_x, %r_i, 1;
+    mov.u32 %r_k, 0;
+W0_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_iters;
+    @%r_pred bra W0_DONE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_add;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_k, %r_k, 1;
+    bra W0_LOOP;
+W0_DONE:
+    and.b64 %r_d0, %r_x, %r_mask;
+
+    add.u64 %r_i, %r_i, 1;
+    add.u64 %r_x, %r_i, 1;
+    mov.u32 %r_k, 0;
+W1_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_iters;
+    @%r_pred bra W1_DONE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_add;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_k, %r_k, 1;
+    bra W1_LOOP;
+W1_DONE:
+    and.b64 %r_d1, %r_x, %r_mask;
+
+    add.u64 %r_i, %r_i, 1;
+    add.u64 %r_x, %r_i, 1;
+    mov.u32 %r_k, 0;
+W2_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_iters;
+    @%r_pred bra W2_DONE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_add;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_k, %r_k, 1;
+    bra W2_LOOP;
+W2_DONE:
+    and.b64 %r_d2, %r_x, %r_mask;
+
+    add.u64 %r_i, %r_i, 1;
+    add.u64 %r_x, %r_i, 1;
+    mov.u32 %r_k, 0;
+W3_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_iters;
+    @%r_pred bra W3_DONE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_add;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_k, %r_k, 1;
+    bra W3_LOOP;
+W3_DONE:
+    and.b64 %r_d3, %r_x, %r_mask;
+
+    cvt.u64.u32 %r_tmp, %r_gid;
+    mov.u64 %r_32, 32;
+    mul.lo.u64 %r_addr, %r_tmp, %r_32;
+    add.u64 %r_addr, %r_output, %r_addr;
+    ld.global.v4.u64 {%r_o0, %r_o1, %r_o2, %r_o3}, [%r_addr];
+    add.u64 %r_o0, %r_o0, %r_d0;
+    add.u64 %r_o1, %r_o1, %r_d1;
+    add.u64 %r_o2, %r_o2, %r_d2;
+    add.u64 %r_o3, %r_o3, %r_d3;
+    st.global.v4.u64 [%r_addr], {%r_o0, %r_o1, %r_o2, %r_o3};
+
+DONE:
+    griddepcontrol.launch_dependents;
+    ret;
+}
+)PTX";
+
 std::string g_nvptx_description;
 
 struct ResolvedNvptxRequest {
@@ -1382,6 +1529,7 @@ struct GraphKeyHash {
 struct Kernels {
     CUfunction conflict_free = nullptr;
     CUfunction cf_vec2 = nullptr;
+    CUfunction cf_vec4 = nullptr;  // second module; null unless CC >= 10
     CUfunction atomic = nullptr;
     CUfunction stage_add = nullptr;
     CUfunction stage_merge = nullptr;
@@ -1393,12 +1541,13 @@ class NvptxBackend final : public ExecutionBackend {
 public:
     enum class ComponentKind { CpuClass, NearMemoryClass };
 
-    NvptxBackend(DriverApi api, CUmodule module, Kernels kernels,
-                 std::vector<CUstream> streams, CUdevice device,
-                 bool use_managed, ComponentKind kind,
+    NvptxBackend(DriverApi api, CUmodule module, CUmodule vec4_module,
+                 Kernels kernels, std::vector<CUstream> streams,
+                 CUdevice device, bool use_managed, ComponentKind kind,
                  unsigned int block_size, bool graphs_enabled)
         : api_(std::move(api)),
           module_(module),
+          vec4_module_(vec4_module),
           kernels_(kernels),
           streams_(std::move(streams)),
           device_(device),
@@ -1420,6 +1569,9 @@ public:
             for (CUstream stream : streams_) {
                 if (stream) api_.cuStreamDestroy(stream);
             }
+        }
+        if (api_.cuModuleUnload && vec4_module_) {
+            api_.cuModuleUnload(vec4_module_);
         }
         if (api_.cuModuleUnload && module_) api_.cuModuleUnload(module_);
         if (api_.cuMemFree) {
@@ -1600,11 +1752,12 @@ private:
                         &gpu_count,   &gpu_begin,   &gpu_dest_min,
                         &gpu_span};
         // Vectorized path: when the host verifies the slice is
-        // contiguous (index[begin+i] == dest_min+i for all i), a
-        // vec2 kernel handles pairs of iterations and the scalar
-        // kernel covers the tail. Host verification is the
-        // precondition; the vec2 kernel trusts it.
-        bool use_vec2 = false;
+        // contiguous (index[begin+i] == dest_min+i for all i), the
+        // widest available vector kernel (vec4 where its module
+        // loaded, else vec2) handles groups of iterations and the
+        // scalar kernel covers the tail. Host verification is the
+        // precondition; the vector kernels trust it.
+        int vec_width = 0;  // 0 = scalar, 2 = vec2, 4 = vec4
         long long vec_count = 0;
         if (request.mode == ScheduleMode::ConflictFreeParallel &&
             count >= 2) {
@@ -1618,12 +1771,18 @@ private:
                 }
             }
             if (contiguous) {
-                use_vec2 = true;
-                vec_count = (count / 2) * 2;
+                if (kernels_.cf_vec4 && count >= 4) {
+                    vec_width = 4;
+                    vec_count = (count / 4) * 4;
+                } else {
+                    vec_width = 2;
+                    vec_count = (count / 2) * 2;
+                }
             }
         }
         GraphKey graph_key;
-        graph_key.mode = use_vec2 ? 4
+        graph_key.mode = vec_width == 4 ? 5
+                                        : vec_width == 2 ? 4
                                   : (request.mode ==
                                              ScheduleMode::AtomicParallel
                                          ? 1
@@ -1642,8 +1801,8 @@ private:
             api_.cuLaunchKernelEx != nullptr &&
             stream_predecessor_disjoint(stream, dest_min, span);
         graph_key.pdl = use_pdl;
-        std::uint32_t gpu_groups =
-            static_cast<std::uint32_t>(vec_count / 2);
+        std::uint32_t gpu_groups = static_cast<std::uint32_t>(
+            vec_width > 0 ? vec_count / vec_width : 0);
         std::uint32_t gpu_tail_begin =
             static_cast<std::uint32_t>(request.begin + vec_count);
         std::uint32_t gpu_tail_count =
@@ -1664,9 +1823,10 @@ private:
                 return use_pdl ? launch_ex_pdl(k, items, stream, a)
                                : launch(k, items, stream, a);
             };
-            if (use_vec2) {
-                CUresult lr = do_launch(kernels_.cf_vec2, vec_count / 2,
-                                        vec_args);
+            if (vec_width > 0) {
+                CUresult lr = do_launch(vec_width == 4 ? kernels_.cf_vec4
+                                                       : kernels_.cf_vec2,
+                                        vec_count / vec_width, vec_args);
                 if (lr == kCudaSuccess && gpu_tail_count > 0) {
                     lr = do_launch(kernels_.conflict_free, count - vec_count,
                                    tail_args);
@@ -2272,6 +2432,7 @@ private:
 
     DriverApi api_;
     CUmodule module_ = nullptr;
+    CUmodule vec4_module_ = nullptr;
     Kernels kernels_;
     std::vector<CUstream> streams_;
     CUdevice device_ = 0;
@@ -2410,6 +2571,30 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                         entry.name + ": " + api.error_string(r));
         }
     }
+    // Optional vec4 module (ISA 8.8 / sm_100): only attempted on
+    // CC >= 10 devices; failure simply leaves cf_vec4 null (vec2
+    // path remains available wherever contiguity is verified).
+    CUmodule vec4_module = nullptr;
+    if (major >= 10) {
+        char vlog[8192] = {};
+        unsigned int vlog_bytes = sizeof(vlog);
+        int vopts[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
+        void* vvals[] = {vlog, &vlog_bytes};
+        CUresult vr = api.cuModuleLoadDataEx(&vec4_module,
+                                             kNvptxVec4KernelSource, 2,
+                                             vopts, vvals);
+        if (vr == kCudaSuccess) {
+            vr = api.cuModuleGetFunction(&kernels.cf_vec4, vec4_module,
+                                         "sl_indirect_add_cf_vec4");
+            if (vr != kCudaSuccess) kernels.cf_vec4 = nullptr;
+        }
+        if (vr != kCudaSuccess && vec4_module) {
+            api.cuModuleUnload(vec4_module);
+            vec4_module = nullptr;
+            kernels.cf_vec4 = nullptr;
+        }
+    }
+
     std::vector<CUstream> streams;
     for (unsigned int i = 0; i < stream_count; ++i) {
         CUstream stream = nullptr;
@@ -2492,10 +2677,11 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                                ? ", " + std::to_string(sm_count) + " SMs"
                                : std::string()) +
                           (graphs_enabled ? ", graphs" : ", direct launches") +
-                          (api.cuLaunchKernelEx ? ", pdl" : "") + ")";
+                          (api.cuLaunchKernelEx ? ", pdl" : "") +
+                          (kernels.cf_vec4 ? ", vec4" : "") + ")";
     return std::unique_ptr<ExecutionBackend>(new NvptxBackend(
-        std::move(api), module, kernels, std::move(streams), device,
-        use_managed, kind, block_size, graphs_enabled));
+        std::move(api), module, vec4_module, kernels, std::move(streams),
+        device, use_managed, kind, block_size, graphs_enabled));
 }
 
 // The embedded PTX targets sm_90 (compute capability 9.0). For

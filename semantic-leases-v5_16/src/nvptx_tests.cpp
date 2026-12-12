@@ -383,7 +383,7 @@ void test_direct_vec2_contiguous(ExecutionBackend& nvptx) {
     }
     const bool ok = nvptx.submit(request, token, why) &&
                     nvptx.wait(token, why) && output == expected;
-    check(ok, "NVPTX vec2 contiguous direct submission (2+2+tail) "
+    check(ok, "NVPTX vec contiguous direct submission (vec+tail) "
               "matches the oracle");
 }
 
