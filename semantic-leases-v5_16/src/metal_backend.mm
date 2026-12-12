@@ -84,20 +84,29 @@ static inline void sl_atomic_add_pair(device atomic_uint* words,
                                       ulong local, ulong delta) {
     const uint lo_delta = uint(delta & 0xffffffff);
     const uint hi_delta = uint(delta >> 32);
-    const uint old_lo = atomic_fetch_add(&words[2 * local], lo_delta);
+    // Explicit relaxed forms: the implicit-order overloads are not
+    // visible on every Metal SDK (observed on hosted CI runners).
+    // Relaxed suffices: the pair proof needs only per-word atomic
+    // RMW serialisation, and copy-back runs after the completion
+    // barrier.
+    const uint old_lo = metal::atomic_fetch_add_explicit(
+        &words[2 * local], lo_delta, metal::memory_order_relaxed);
     const uint carry =
         (lo_delta != 0 && old_lo > 0xffffffffu - lo_delta) ? 1u : 0u;
-    atomic_fetch_add(&words[2 * local + 1], hi_delta + carry);
+    metal::atomic_fetch_add_explicit(&words[2 * local + 1], hi_delta + carry,
+                                     metal::memory_order_relaxed);
 }
 
 // XOR variant of the pair decomposition (no carry, so the two
 // 32-bit words are independent).
 static inline void sl_atomic_xor_pair(device atomic_uint* words,
                                       ulong local, ulong delta) {
-    atomic_fetch_xor((device atomic_uint*)&words[2 * local],
-                     uint(delta & 0xffffffff));
-    atomic_fetch_xor((device atomic_uint*)&words[2 * local + 1],
-                     uint(delta >> 32));
+    metal::atomic_fetch_xor_explicit(
+        &words[2 * local], uint(delta & 0xffffffff),
+        metal::memory_order_relaxed);
+    metal::atomic_fetch_xor_explicit(
+        &words[2 * local + 1], uint(delta >> 32),
+        metal::memory_order_relaxed);
 }
 
 // One update step (mirrors sl_apply_op in semantic_leases.hpp).
