@@ -1,0 +1,198 @@
+# Full Compiler Implementation Plan
+
+Status: plan drafted 2026-12-12, after the Mac Focus-6/Scaling transfer
+merge and Docker/Native verification. Baseline truth: `SCALING_PLAN.md`
+(phases S0–S8), `DECISION_LIST.md` (rules R1–R6, decisions D1–D10),
+`HANDOFF.md` (verification record), `FEATURE_SUMMARY.md` (what exists).
+
+## 0. Definition of "full compiler" for this project
+
+A drop-in compiler driver (`semantic-leases-clang`) that compiles
+ordinary C/C++ (and MLIR) programs such that:
+
+1. Recognised regions (indirect updates, wavefront, certified FP,
+   coverage/memory-class claims) execute under runtime-verified
+   leases with the same semantics as an unannotated build.
+2. Everything else compiles and runs **exactly** as with plain
+   Clang — the pass is annotation-only; a wrong static claim can
+   only cost performance, never correctness (inspector →
+   certificate → independent validator → plan → lease → executor).
+3. Distribution is a single install (driver + plugin + runtime +
+   docs) usable on macOS, Linux x86_64, Linux ARM64, WSL2, with
+   hosted CI green.
+
+Non-goals: replacing Clang's frontend/codegen, weakening the
+validator for speed, ML-gated legality (ML branch stays shadow-only
+until its gate passes), hardware claims without hardware (gem5 first).
+
+## 1. Architecture (locked)
+
+```
+C/C++ ──clang──► LLVM IR ──► semantic-leases pass ──► contracts (sidecar
+MLIR  ──mlir-opt──► MLIR ──► semantic-leases pass ──► + embedded SEML)
+                              │
+                    LLVM codegen (native / NVPTX PTX / Mach-O / ELF)
+                              │
+        binary + libsemantic_leases runtime (contract load, verify,
+        lease, execute on CPU / near-memory model / Metal / NVPTX)
+```
+
+- LLVM IR is the single intermediary; MLIR is an alternate frontend.
+- The driver (multi-TU v2, `scripts/semantic-leases-clang.sh`) is the
+  product surface; the plugin remains usable standalone for tests.
+- Runtime negotiation: `schemaVersion` mismatch ⇒ legacy sequential
+  execution, never failure (S2, done). Signing: `kid`-scoped keys,
+  unknown kid fails closed (S6, done).
+
+## 2. Phases
+
+Ordering respects dependencies; Mac (M) and PC (P) workstreams run
+in parallel where independent. Every phase ends at its gate —
+no gate, no next phase (DECISION_LIST R4).
+
+### P0 — Baseline freeze (mostly done; close out)
+- [x] ABI/format freeze policy (S2): schemaVersion negotiation +
+      compatibility tests in stage5.
+- [ ] Document the freeze in a `COMPILER_ABI.md` (C ABI v1 additive-only
+      rule, cert version bump rules: append-only fields, validator
+      accepts current + previous major).
+- Gate: compatibility tests green both directions (old contract →
+  new runtime, new contract → previous runtime checkout).
+
+### P1 — Driver productization (S1/S7 remainder)
+Tasks:
+- Driver UX parity: `--help`, depfiles (`-MD`/`-MMD`), response files,
+  `-o` for exe + shared lib, sysroot/target forwarding, `-I`/`-D`
+  separate-form forwarding (done in v2) locked by tests.
+- `demo/multi_tu` promoted to a release smoke test in CI.
+- Release packaging: `scripts/package_release.sh` tarball+checksums+
+  fresh-extract verify (done) → Homebrew formula (macOS) and
+  tarball install docs (Linux/WSL2); codesigning/notarization only
+  if distributing binaries (decision point, not default).
+- Gate: fresh-machine install from artefacts only; 3-TU certified
+  demo builds and runs; single-TU path regression green.
+
+### P2 — Pipeline integration hardening (S0 remainder)
+Tasks:
+- Dedup regions by (function, contract hash) under unrolling —
+  currently `-O2` duplicates regions x2–x9 (documented).
+- Wavefront at `-O2`: decide placement (recognize before unroll vs
+  after simplify) with the parity corpus as the judge; accept
+  standalone-only detection explicitly if parity stays 0/4, and
+  document it in the driver `--help`/docs.
+- Lock `-O2` parity corpus (`compiler/tests/o2/`, `o2_parity.sh`)
+  into both CI jobs; ≥90% of `-O0` positive corpus recognised at
+  `-O2`, per-case diffs documented.
+- Gate: parity script green in CI on LLVM 18 (Linux) and current
+  Homebrew LLVM (macOS); no silent corpus shrinkage.
+
+### P3 — Coverage expansion (S4, corpus-gated per family)
+Order by prevalence × evidence tractability:
+1. FP recognition generality (fadd/fmul RMW — largely done; add
+   mixed int/fp and gather-double shapes).
+2. Stencil generality: distance vectors beyond ±1 cells (general
+   affine offsets), flattened-dynamic width (runtime sqrt inference
+   exists for nested-GEP form).
+3. MLIR linalg/tensor patterns (requires MLIR-side recognizer work).
+4. Container-indirect forms — only where evidence can be exact.
+Per family: corpus first (positive + negative + `-O2` parity),
+then recognizer, then runtime smoke. Exit gate per family: corpus
+green, zero new false-positive emissions, runtime disproof rate
+measured and reported.
+
+### P4 — Overhead reduction (S3 remainder)
+Current measured tax: ~10% validation, ~3–4% end-to-end (M4).
+Tasks:
+- Fuse validator re-derivation where structures allow (bounds +
+  span + distinct + coverage already share scans; distance/FP
+  remainders targeted).
+- Adaptive inspector budgets by window size/measured benefit;
+  sampled evidence as small-window default if the tax gate demands.
+- `--coverage-report` published per corpus workload (exists).
+- Gate: ≤2% end-to-end overhead vs plain `-O2` execution at
+  window 4096 on gate workloads, on both M4 and x86_64; if missed,
+  ship with the measured tax documented (no silent weakening).
+
+### P5 — GPU completion (PC-led; Mac findings as constraints)
+- SEG-CERT plan kernels on NVPTX (Partial4/Neumaier/Tree in PTX;
+  Fp64Accum is natural on CUDA double). Until then the NVPTX FP
+  backend fails certified plans closed (capability overrides +
+  submit guard, landed 2026-12-12) — this phase removes that
+  limitation. Gate: `--fp-certified` bound compliance vs
+  double-double oracle on NVPTX, CPU≡NVPTX bitwise for Tree mode.
+- Determinism measurement per DECISION_LIST D4: claim
+  `fp_bitwise_deterministic` only with memcmp evidence.
+- MLIR host-launch plumbing (optional; executor embedded-PTX path
+  already covers execution): `gpu.module` → cubin needs ptxas —
+  prefer the driver-API JIT path already in the NVPTX backend.
+- TMA bulk-tensor copies: only if a 2-D workload shows the managed
+  path is the bottleneck (encode verified, copy deferred).
+- Gate: `nvptx_tests` green in Docker + WSL2 + native Windows;
+  no determinism claim without memcmp numbers in HANDOFF.
+
+### P6 — Trust & evidence hardening (S6 done; S8 remainder)
+- Threat-model document (forged contract/descriptor ⇒ degrade to
+  sequential only) + key-custody UX (provision `pc2026`-style kids;
+  never commit keys).
+- Mechanised executor semantics (Coq/Lean/CBMC harness on the
+  lease lifecycle) before safety claims beyond testing.
+- Mutation fuzz at 10^6 tier nightly (currently 5k in gate, clean).
+- Gate: proof/checker artifacts in repo + CI runs the checker.
+
+### P7 — Platform completion (S5 remainder)
+- Hosted CI execution proof: both workflows (`ci.yml`,
+  `full-tests.yml`) green on GitHub (macOS + Linux x86_64;
+  ARM64 Linux via VM script in release tier).
+- Native x86_64 numbers recorded per release (this PC: Docker +
+  WSL2 + MSYS2) alongside M4 numbers — never conflated.
+- Gate: hosted CI green; HANDOFF records per-platform results
+  separately (R3).
+
+### P8 — Hardware studies (gem5; gates Plans H/K/O claims)
+- Phase-0 oracle-headroom studies for constraint binaries (H),
+  predictor seeding (K), reuse lifetime (O) in gem5.
+- Only after a Phase-0 headroom pass does any hardware-facing
+  implementation start. Software-only work (advisory classes,
+  policy models) proceeds without gem5.
+
+## 3. Sequencing & milestones
+
+| Milestone | Contents | Depends on | Rough effort |
+|---|---|---|---|
+| M1 "Usable compiler" | P0 docs, P1 packaging, P7 CI green | — | 1–2 weeks |
+| M2 "Pipeline-true" | P2 dedup + wavefront-at-O2 decision, parity in CI | M1 | 2–3 weeks |
+| M3 "GPU-complete" | P5 NVPTX plan kernels + determinism evidence | M1 | 2–4 weeks (PC) |
+| M4 "Coverage+" | P3 families in order, P4 overhead gate | M2 | ongoing, per family |
+| M5 "Evidence-grade" | P6 mechanisation + 10^6 mutation, P8 gem5 Phase-0s | M2 | research-paced |
+
+Parallel tracks: Mac continues S4/S8 research items; PC owns
+P5/P7-x86 evidence. Shared-file rule stays D1 (Mac wins shared
+code, PC additions kept) with merges at each milestone.
+
+## 4. Risks & kill criteria
+
+- **-O2 recognition collapse** (P2): if parity <50% after placement
+  experiments, move recognition earlier and re-recognize after
+  vectorization; if still failing, ship pipeline-mode for the
+  indirect family only and document wavefront as standalone-only.
+- **Validation tax stubborn** (P4): if ≤2% gate missed after fusion,
+  ship documented tax + sampled-evidence default at small windows;
+  do not weaken the validator (R1).
+- **NVPTX plan-kernel effort** (P5): if Partial4/Neumaier PTX kernels
+  balloon, ship Tree-only certified mode (still bound-certified via
+  the tree bound) and keep fail-closed for other modes.
+- **Coverage stays synthetic** (P3): corpus must include patterns
+  from real-code shapes (CSR/graph/embedding kernels), not only
+  invented patterns; disproof rates published per family.
+- **Key custody accidents**: keys only via env/secret stores;
+  pre-push secret scan in CI (grep for key material) as a tripwire.
+
+## 5. What "done" looks like
+
+Per DECISION_LIST D10, extended for the compiler goal: plugin +
+driver build on LLVM 18/20/current; `make gate`, compiler suites,
+MLIR suites (18 + current), equivalence + end-to-end green in one
+top-level run; `nvptx_tests` green on hardware; hosted CI green on
+macOS + Linux; fresh-extract verify from release artefacts only;
+per-platform performance recorded in README/HANDOFF with raw
+numbers. Anything short of that is "parity in progress" — say so.
