@@ -32,7 +32,12 @@
 //              ./contract_from_llvm.json
 
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/Intrinsics.h"
+#include "llvm/Support/JSON.h"
+#include <set>
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -54,6 +59,9 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -572,6 +580,22 @@ struct RegionInfo {
   bool noUnsignedWrap = false;
   // V5.17: "proved_disjoint" or "required" (runtime must check).
   std::string indexOutputAlias = "required";
+  // Stage-15 broadening: reduction op + delta source + masking.
+  std::string reduction = "addition";
+  std::string deltaKind = "work";  // work | constant | array
+  long long deltaConstant = 0;
+  std::string deltaBase;
+  bool masked = false;
+  // Plan D completion: FP relaxed region (fadd RMW).
+  bool fpRelaxed = false;
+  int fpBits = 64;
+  // Plan B Phase 2: wavefront region (direct affine accesses).
+  std::string kind = "indirect_update";
+  bool wavefront = false;
+  long long waveWidth = 0;       // >0: 2-D flattened width; 0: 1-D blocked; -1: dynamic
+  long long waveMinDistance = 0;
+  // Plan J Phase 3: emitted memory classes (object, class).
+  std::vector<std::pair<std::string, std::string>> memoryClasses;
   // V5.17: deterministic identity over the semantic fields.
   std::string requirementsHash;
 };
@@ -590,6 +614,22 @@ std::string regionHash(const RegionInfo &info) {
                std::string(info.noUnsignedWrap ? "1" : "0");
   canonical += "|unknown_calls=" +
                std::string(info.unknownCalls ? "true" : "false");
+  canonical += "|op=" + info.reduction + "|delta=" + info.deltaKind + ":" +
+               std::to_string(info.deltaConstant) +
+               "|masked=" + std::string(info.masked ? "1" : "0") +
+               "|kind=" + info.kind +
+               "|wave=" + std::to_string(info.waveWidth) + ":" +
+               std::to_string(info.waveMinDistance) +
+               "|fp=" + std::string(info.fpRelaxed ? "1" : "0") + ":" +
+               std::to_string(info.fpBits) +
+               "|mem=" + [&]() {
+                 std::string m;
+                 for (auto& kv : info.memoryClasses) {
+                   if (!m.empty()) m += ";";
+                   m += kv.first + ":" + kv.second;
+                 }
+                 return m;
+               }();
   return hex64(fnv1a64(canonical));
 }
 
@@ -603,10 +643,14 @@ std::string requirementsJson(int regionId, const RegionInfo &info) {
   out += "  \"region_id\": " + std::to_string(regionId) + ",\n";
   out += "  \"requirements_hash\": \"" + info.requirementsHash + "\",\n";
   out += "  \"region\": {\n";
-  out += "    \"kind\": \"indirect_update\",\n";
+  out += "    \"kind\": \"" + info.kind + "\",\n";
   out += "    \"function\": \"" + info.functionName + "\",\n";
   out += "    \"inputs\": [\"" + info.indexBase + "\", \"" +
-         info.outputBase + "\"],\n";
+         info.outputBase + "\"";
+  if (info.deltaKind == "array") {
+    out += ", \"" + info.deltaBase + "\"";
+  }
+  out += "],\n";
   out += "    \"outputs\": [\"" + info.outputBase + "\"],\n";
   out += "    \"trip_count\": " + std::to_string(info.tripCount) + ",\n";
   out += "    \"index_expression\": {\n";
@@ -626,22 +670,61 @@ std::string requirementsJson(int regionId, const RegionInfo &info) {
   out += "  \"requirements\": {\n";
   out += "    \"memory\": {\n";
   out += "      \"bounds\": \"required\",\n";
-  out += "      \"access_mode\": \"read_write\",\n";
-  out += "      \"index_output_alias\": \"" + info.indexOutputAlias + "\"\n";
+  out += "      \"access_mode\": \"" +
+         std::string(info.reduction == "overwrite" ? "write_only"
+                                                   : "read_write") +
+         "\",\n";
+  out += "      \"index_output_alias\": \"" + info.indexOutputAlias + "\"";
+  if (!info.memoryClasses.empty()) {
+    out += ",\n      \"memory_classes\": [";
+    for (std::size_t i = 0; i < info.memoryClasses.size(); ++i) {
+      if (i) out += ", ";
+      out += "{\"object\": \"" + info.memoryClasses[i].first +
+             "\", \"class\": \"" + info.memoryClasses[i].second + "\"}";
+    }
+    out += "]";
+  }
+  out += "\n";
   out += "    },\n";
   out += "    \"dependence\": {\n";
   out += "      \"conflict_free\": \"preferred\",\n";
-  out += "      \"reduction\": \"addition\",\n";
-  out += "      \"semantics\": \"integer_modular\",\n";
+  out += "      \"reduction\": \"" + info.reduction + "\",\n";
+  out += "      \"semantics\": \"" +
+         std::string(info.fpRelaxed ? "floating_point_relaxed"
+                                    : "integer_modular") +
+         "\",\n";
   out += "      \"overflow\": {\n";
   out += "        \"no_signed_wrap\": " +
          std::string(info.noSignedWrap ? "true" : "false") + ",\n";
   out += "        \"no_unsigned_wrap\": " +
          std::string(info.noUnsignedWrap ? "true" : "false") + "\n";
-  out += "      }\n";
+  out += "      },\n";
+  out += "      \"delta\": {\"kind\": \"" + info.deltaKind + "\"";
+  if (info.deltaKind == "constant") {
+    out += ", \"constant\": " + std::to_string(info.deltaConstant);
+  }
+  out += "},\n";
+  out += "      \"value_width_bits\": " +
+         std::to_string(info.fpRelaxed ? info.fpBits : 64) + ",\n";
+  out += "      \"saturating\": false,\n";
+  out += "      \"masked\": " + std::string(info.masked ? "true" : "false");
+  if (info.deltaKind == "array") {
+    // Plan E: density compaction request for array-delta regions
+    // (runtime measures; zero-identity is exact for integers and
+    // for FP handled by the signed-zero rule in the executor).
+    out += ",\n      \"density\": {\"requested\": true, \"theta\": 0.15}";
+  }
+  if (info.wavefront) {
+    out += ",\n      \"wavefront\": {\"requested\": true, \"width\": " +
+           std::string(info.waveWidth < 0 ? "\"dynamic\"" : std::to_string(info.waveWidth)) +
+           ", \"min_distance\": " + std::to_string(info.waveMinDistance) +
+           "}";
+  }
+  out += "\n";
   out += "    },\n";
   out += "    \"numerical\": {\n";
-  out += "      \"mode\": \"strict\"\n";
+  out += "      \"mode\": \"" +
+         std::string(info.fpRelaxed ? "relaxed" : "strict") + "\"\n";
   out += "    },\n";
   out += "    \"effects\": {\n";
   out += "      \"unknown_calls\": " +
@@ -649,7 +732,16 @@ std::string requirementsJson(int regionId, const RegionInfo &info) {
   out += "    }\n";
   out += "  },\n";
   out += "  \"semantic_requirements\": [\n";
-  out += "    \"preserve_integer_modular_addition\",\n";
+  out += "    \"" +
+         std::string(info.reduction == "subtraction"
+                         ? "preserve_integer_modular_subtraction"
+                         : info.reduction == "xor" ? "preserve_xor"
+                         : info.reduction == "min" ? "preserve_min"
+                         : info.reduction == "max" ? "preserve_max"
+                         : info.reduction == "overwrite"
+                               ? "preserve_overwrite"
+                               : "preserve_integer_modular_addition") +
+         "\",\n";
   out += "    \"preserve_observable_memory_behaviour\"\n";
   out += "  ],\n";
   out += "  \"plan_requirements\": [\n";
@@ -711,6 +803,276 @@ std::string unifiedJson(const std::vector<RegionInfo> &regions,
 // Unsupported systems simply ignore the section and execute the
 // conventional path.
 //   record = "SEML" | u32 version | u32 length | JSON bytes
+// Stage-15 producer-side signing: when SEMANTIC_LEASES_CONTRACT_KEY
+// is set in the opt environment, emitted documents (sidecar and
+// embedded records) carry an "hmac_sha256" field computed over the
+// canonical (sorted-key, compact) dump -- the same form the runtime
+// verifies (nlohmann dump()). Self-contained SHA-256/HMAC so the
+// plugin needs no extra link dependencies.
+class SlSha256 {
+public:
+  SlSha256() { reset(); }
+  void reset() {
+    state_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+              0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    bitlen_ = 0;
+    buflen_ = 0;
+  }
+  void update(const unsigned char *data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+      buf_[buflen_++] = data[i];
+      if (buflen_ == 64) {
+        transform(buf_.data());
+        bitlen_ += 512;
+        buflen_ = 0;
+      }
+    }
+  }
+  std::array<unsigned char, 32> finish() {
+    size_t i = buflen_;
+    if (buflen_ < 56) {
+      buf_[i++] = 0x80;
+      while (i < 56) buf_[i++] = 0x00;
+    } else {
+      buf_[i++] = 0x80;
+      while (i < 64) buf_[i++] = 0x00;
+      transform(buf_.data());
+      std::memset(buf_.data(), 0, 56);
+    }
+    bitlen_ += static_cast<uint64_t>(buflen_) * 8;
+    buf_[63] = static_cast<unsigned char>(bitlen_);
+    buf_[62] = static_cast<unsigned char>(bitlen_ >> 8);
+    buf_[61] = static_cast<unsigned char>(bitlen_ >> 16);
+    buf_[60] = static_cast<unsigned char>(bitlen_ >> 24);
+    buf_[59] = static_cast<unsigned char>(bitlen_ >> 32);
+    buf_[58] = static_cast<unsigned char>(bitlen_ >> 40);
+    buf_[57] = static_cast<unsigned char>(bitlen_ >> 48);
+    buf_[56] = static_cast<unsigned char>(bitlen_ >> 56);
+    transform(buf_.data());
+    std::array<unsigned char, 32> digest{};
+    for (int j = 0; j < 8; ++j) {
+      digest[4 * j] = static_cast<unsigned char>(state_[j] >> 24);
+      digest[4 * j + 1] = static_cast<unsigned char>(state_[j] >> 16);
+      digest[4 * j + 2] = static_cast<unsigned char>(state_[j] >> 8);
+      digest[4 * j + 3] = static_cast<unsigned char>(state_[j]);
+    }
+    return digest;
+  }
+
+private:
+  static uint32_t rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32 - n));
+  }
+  void transform(const unsigned char *block) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu,
+        0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u,
+        0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u,
+        0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u,
+        0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+        0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u,
+        0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u,
+        0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
+        0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    uint32_t m[64];
+    for (int i = 0, j = 0; i < 16; ++i, j += 4) {
+      m[i] = (static_cast<uint32_t>(block[j]) << 24) |
+             (static_cast<uint32_t>(block[j + 1]) << 16) |
+             (static_cast<uint32_t>(block[j + 2]) << 8) |
+             static_cast<uint32_t>(block[j + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      const uint32_t s0 = rotr(m[i - 15], 7) ^ rotr(m[i - 15], 18) ^
+                          (m[i - 15] >> 3);
+      const uint32_t s1 = rotr(m[i - 2], 17) ^ rotr(m[i - 2], 19) ^
+                          (m[i - 2] >> 10);
+      m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+    uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3],
+             e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const uint32_t ch = (e & f) ^ (~e & g);
+      const uint32_t t1 = h + s1 + ch + k[i] + m[i];
+      const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t t2 = s0 + maj;
+      h = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+    state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+    state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+  }
+  std::array<uint32_t, 8> state_{};
+  std::array<unsigned char, 64> buf_{};
+  size_t buflen_ = 0;
+  uint64_t bitlen_ = 0;
+};
+
+std::string slHmacSha256Hex(const std::string &data, const std::string &key) {
+  std::array<unsigned char, 64> keypad{};
+  if (key.size() > 64) {
+    SlSha256 hasher;
+    hasher.update(reinterpret_cast<const unsigned char *>(key.data()),
+                  key.size());
+    const auto digest = hasher.finish();
+    std::memcpy(keypad.data(), digest.data(), digest.size());
+  } else {
+    std::memcpy(keypad.data(), key.data(), key.size());
+  }
+  std::string inner;
+  inner.reserve(64 + data.size());
+  for (unsigned char byte : keypad) {
+    inner.push_back(static_cast<char>(byte ^ 0x36));
+  }
+  inner += data;
+  SlSha256 inner_hasher;
+  inner_hasher.update(reinterpret_cast<const unsigned char *>(inner.data()),
+                      inner.size());
+  const auto inner_digest = inner_hasher.finish();
+  std::string outer;
+  outer.reserve(64 + inner_digest.size());
+  for (unsigned char byte : keypad) {
+    outer.push_back(static_cast<char>(byte ^ 0x5c));
+  }
+  outer.append(reinterpret_cast<const char *>(inner_digest.data()),
+               inner_digest.size());
+  SlSha256 outer_hasher;
+  outer_hasher.update(reinterpret_cast<const unsigned char *>(outer.data()),
+                      outer.size());
+  const auto digest = outer_hasher.finish();
+  static const char *digits = "0123456789abcdef";
+  std::string out;
+  for (unsigned char byte : digest) {
+    out.push_back(digits[byte >> 4]);
+    out.push_back(digits[byte & 0x0f]);
+  }
+  return out;
+}
+
+void slCanonicalDump(const llvm::json::Value &value, std::string &out) {
+  using Kind = llvm::json::Value::Kind;
+  switch (value.kind()) {
+    case Kind::Null:
+      out += "null";
+      return;
+    case Kind::Boolean:
+      out += value.getAsBoolean().value() ? "true" : "false";
+      return;
+    case Kind::Number: {
+      if (auto integer = value.getAsInteger()) {
+        out += std::to_string(*integer);
+      } else if (auto unsignedValue = value.getAsUINT64()) {
+        out += std::to_string(*unsignedValue);
+      } else if (auto number = value.getAsNumber()) {
+        char buffer[64];
+        std::snprintf(buffer, sizeof(buffer), "%.17g", *number);
+        out += buffer;
+      }
+      return;
+    }
+    case Kind::String: {
+      out += '"';
+      for (char c : value.getAsString().value()) {
+        switch (c) {
+          case '"': out += "\\\""; break;
+          case '\\': out += "\\\\"; break;
+          case '\b': out += "\\b"; break;
+          case '\f': out += "\\f"; break;
+          case '\n': out += "\\n"; break;
+          case '\r': out += "\\r"; break;
+          case '\t': out += "\\t"; break;
+          default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+              char buffer[8];
+              std::snprintf(buffer, sizeof(buffer), "\\u%04x",
+                            static_cast<unsigned char>(c));
+              out += buffer;
+            } else {
+              out += c;
+            }
+        }
+      }
+      out += '"';
+      return;
+    }
+    case Kind::Array: {
+      out += '[';
+      bool first = true;
+      for (const llvm::json::Value &elem : *value.getAsArray()) {
+        if (!first) out += ',';
+        first = false;
+        slCanonicalDump(elem, out);
+      }
+      out += ']';
+      return;
+    }
+    case Kind::Object: {
+      const llvm::json::Object *object = value.getAsObject();
+      std::vector<std::string> keys;
+      for (const auto &entry : *object) {
+        keys.push_back(entry.first.str());
+      }
+      std::sort(keys.begin(), keys.end());
+      out += '{';
+      bool first = true;
+      for (const std::string &key : keys) {
+        if (!first) out += ',';
+        first = false;
+        std::string keyDump;
+        slCanonicalDump(llvm::json::Value(key), keyDump);
+        out += keyDump + ':';
+        slCanonicalDump(*object->get(key), out);
+      }
+      out += '}';
+      return;
+    }
+  }
+}
+
+std::string slMaybeSignJson(const std::string &text) {
+  const char *key = std::getenv("SEMANTIC_LEASES_CONTRACT_KEY");
+  if (!key || key[0] == '\0') {
+    return text;
+  }
+  auto parsed = llvm::json::parse(text);
+  if (!parsed) {
+    llvm::errs() << "indirect-update: warning: could not parse generated "
+                    "JSON for signing; emitting unsigned\n";
+    return text;
+  }
+  const char *kidEnv = std::getenv("SEMANTIC_LEASES_CONTRACT_KID");
+  const std::string kid =
+      (kidEnv && kidEnv[0] != '\0') ? kidEnv : "default";
+  if (auto *obj = parsed->getAsObject()) {
+    (*obj)["kid"] = kid;
+  }
+  std::string canonical;
+  slCanonicalDump(*parsed, canonical);
+  const std::string signature = slHmacSha256Hex(canonical, key);
+  const size_t closePos = text.rfind('}');
+  if (closePos == std::string::npos) {
+    return text;
+  }
+  std::string out = text.substr(0, closePos);
+  size_t tail = out.size();
+  while (tail > 0 && (out[tail - 1] == ' ' || out[tail - 1] == '\n' ||
+                      out[tail - 1] == '\t' || out[tail - 1] == '\r')) {
+    --tail;
+  }
+  if (tail == 0 || out[tail - 1] != '{') {
+    out += ",\n  ";
+  }
+  out += "\"kid\": \"" + kid + "\",\n  ";
+  out += "\"hmac_sha256\": \"" + signature + "\"\n";
+  out += text.substr(closePos);
+  return out;
+}
+
 void embedRecord(llvm::Function &F, int regionId,
                  const std::string &requirements) {
   std::string record = "SEML";
@@ -719,9 +1081,10 @@ void embedRecord(llvm::Function &F, int regionId,
       record.push_back(static_cast<char>((value >> (8 * byte)) & 0xff));
     }
   };
+  const std::string signedRequirements = slMaybeSignJson(requirements);
   appendU32(1);  // metadata version
-  appendU32(static_cast<std::uint32_t>(requirements.size()));
-  record += requirements;
+  appendU32(static_cast<std::uint32_t>(signedRequirements.size()));
+  record += signedRequirements;
 
   llvm::LLVMContext &Ctx = F.getContext();
   llvm::Constant *recordInit =
@@ -741,6 +1104,490 @@ void embedRecord(llvm::Function &F, int regionId,
   recordGlobal->setAlignment(llvm::Align(1));
 }
 
+
+// ---- Plan B Phase 2 recognizer (v1) ----
+// Heuristic candidate detection only: the runtime inspector is
+// the authority (evaluate_wavefront_window re-derives distance
+// evidence exactly), so an over-claim degrades to sequential.
+struct WaveAccess {
+  long long dO = 0, dI = 0, offConst = 0;
+  bool isWrite = false;
+  llvm::Value *base = nullptr;
+};
+
+llvm::Value *waveFindIV(llvm::Loop *L, llvm::ScalarEvolution &SE) {
+  if (auto *iv = L->getInductionVariable(SE)) return iv;
+  llvm::AllocaInst *alloca = loopIVAlloca(L);
+  if (!alloca) return nullptr;
+  for (auto *bb : L->blocks())
+    for (auto &I : *bb)
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I))
+        if (ld->getPointerOperand() == alloca) return ld;
+  return nullptr;
+}
+
+bool waveIsIV(llvm::Value *v, llvm::Value *iv, llvm::AllocaInst *alloca) {
+  if (!v) return false;
+  v = stripCasts(v);
+  if (iv && v == iv) return true;
+  if (alloca) {
+    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(v))
+      return ld->getPointerOperand() == alloca;
+  }
+  return false;
+}
+
+// Decompose v == scale*(a*IVo + b*IVi + c) structurally.
+bool waveDecompose(llvm::Value *v, llvm::Value *ivo, llvm::Value *ivi,
+                   long long scale, long long &a, long long &b, long long &c,
+                   int depth = 0, llvm::AllocaInst *allo = nullptr,
+                   llvm::AllocaInst *alli = nullptr) {
+  if (!v || depth > 12) return false;
+  v = stripCasts(v);
+  if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    c += scale * ci->getSExtValue();
+    return true;
+  }
+  if (waveIsIV(v, ivo, allo)) { a += scale; return true; }
+  if (waveIsIV(v, ivi, alli)) { b += scale; return true; }
+  auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(v);
+  if (!bin) return false;
+  if (bin->getOpcode() == llvm::Instruction::Add) {
+    return waveDecompose(bin->getOperand(0), ivo, ivi, scale, a, b, c, depth + 1, allo, alli) &&
+           waveDecompose(bin->getOperand(1), ivo, ivi, scale, a, b, c, depth + 1, allo, alli);
+  }
+  if (bin->getOpcode() == llvm::Instruction::Sub) {
+    return waveDecompose(bin->getOperand(0), ivo, ivi, scale, a, b, c, depth + 1, allo, alli) &&
+           waveDecompose(bin->getOperand(1), ivo, ivi, -scale, a, b, c, depth + 1, allo, alli);
+  }
+  if (bin->getOpcode() == llvm::Instruction::Mul) {
+    llvm::Value *x = bin->getOperand(0), *y = bin->getOperand(1);
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(stripCasts(y)))
+      return waveDecompose(x, ivo, ivi, scale * k->getSExtValue(), a, b, c, depth + 1, allo, alli);
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(stripCasts(x)))
+      return waveDecompose(y, ivo, ivi, scale * k->getSExtValue(), a, b, c, depth + 1, allo, alli);
+    return false;
+  }
+  return false;
+}
+
+bool waveHasCall(llvm::Loop *L) {
+  for (auto *bb : L->blocks())
+    for (auto &I : *bb)
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&I)) {
+        llvm::Function *callee = call->getCalledFunction();
+        if (!callee || !callee->isIntrinsic()) return true;
+      }
+  return false;
+}
+
+// Collect affine accesses to one base in a loop (1-D view: IVo=iv,
+// IVi=nullptr; offsets returned in dO=coeff, dI=const).
+bool waveCollect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
+                   llvm::Function &F, std::vector<WaveAccess> &out,
+                   llvm::Value *&base, std::string &baseStr) {
+  llvm::Value *iv = waveFindIV(L, SE);
+  if (!iv || waveHasCall(L)) { return false; }
+  base = nullptr;
+  for (auto *bb : L->blocks()) {
+    for (auto &I : *bb) {
+      llvm::Value *ptr = nullptr;
+      bool isWrite = false;
+      llvm::Type *elemTy = nullptr;
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        ptr = ld->getPointerOperand(); elemTy = ld->getType();
+      } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        ptr = st->getPointerOperand(); elemTy = st->getValueOperand()->getType();
+      } else continue;
+      llvm::Value *sptr0 = stripCasts(ptr);
+      if (llvm::isa<llvm::AllocaInst>(sptr0)) continue;  // scalar local
+      if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) { return false; }
+      llvm::Value *sptr = stripCasts(ptr);
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(sptr);
+      if (!gep || gep->getNumOperands() != 2) return false;
+      long long a = 0, b = 0, c = 0;
+      if (!waveDecompose(gep->getOperand(1), iv, nullptr, 1, a, b, c, 0,
+                         loopIVAlloca(L)) ||
+          a != 1) return false;
+      llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
+      if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
+      else if (b0 != base) { return false; }
+      out.push_back(WaveAccess{0, 0, c, isWrite, b0});
+      (void)isWrite;
+      out.back().isWrite = llvm::isa<llvm::StoreInst>(&I);
+    }
+  }
+  return !out.empty();
+}
+
+
+void computeMemoryClasses(llvm::Function &F, RegionInfo &info);
+
+// 1-D blocked recurrence on one integer base: read/write offsets
+// differ by a constant; carried dependences jump >= min positive
+// delta. Emits wavefront {width:0, min_distance:minDelta}.
+bool waveDetect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
+                  llvm::Function &F, RegionInfo &info) {
+  std::vector<WaveAccess> acc;
+  llvm::Value *base = nullptr;
+  std::string baseStr;
+  if (!waveCollect1D(L, SE, F, acc, base, baseStr)) return false;
+  bool hasR = false, hasW = false;
+  long long best = -1;
+  for (auto &wa : acc) {
+    hasR |= !wa.isWrite; hasW |= wa.isWrite;
+  }
+  if (!hasR || !hasW) return false;
+  for (auto &src : acc) for (auto &snk : acc) {
+    // Flow: write -> read. Anti: read -> write.
+    if (src.isWrite == snk.isWrite) continue;
+    const long long delta = src.offConst - snk.offConst;
+    if (delta > 0) best = best < 0 ? delta : std::min(best, delta);
+  }
+  if (best < 1) return false;
+  info.kind = "wavefront_direct";
+  info.wavefront = true;
+  info.waveWidth = 0;
+  info.waveMinDistance = best;
+  info.indexBase = baseStr;
+  info.outputBase = baseStr;
+  info.function = &F;
+  info.functionName = F.getName().str();
+  return true;
+}
+
+// 2-D stencil nest with constant inner width W (flattened or
+// nested GEPs). Offsets normalised to (+-1,+-1) cells; every
+// forward dependence must have level sum >= 1 under (1,1).
+bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
+                  llvm::ScalarEvolution &SE, llvm::Function &F,
+                  RegionInfo &info) {
+  if (waveHasCall(Outer)) { return false; }
+  llvm::Value *ivo = waveFindIV(Outer, SE);
+  llvm::Value *ivi = waveFindIV(Inner, SE);
+  if (!ivo || !ivi) { return false; }
+  std::vector<WaveAccess> acc;
+  llvm::Value *base = nullptr;
+  std::string baseStr;
+  long long width = -1;
+  for (auto *bb : Inner->blocks()) {
+    for (auto &I : *bb) {
+      llvm::Value *ptr = nullptr;
+      llvm::Type *elemTy = nullptr;
+      bool isWrite = false;
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        ptr = ld->getPointerOperand(); elemTy = ld->getType();
+      } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        ptr = st->getPointerOperand(); elemTy = st->getValueOperand()->getType();
+        isWrite = true;
+      } else continue;
+      {
+        llvm::Value *sptr0 = stripCasts(ptr);
+        if (llvm::isa<llvm::AllocaInst>(sptr0)) continue;  // scalar local
+      }
+      if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) return false;
+      llvm::Value *sptr = stripCasts(ptr);
+      if (llvm::isa<llvm::AllocaInst>(sptr)) continue;  // scalar local
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(sptr);
+      if (!gep) { return false; }
+      long long A = 0, B = 0, C = 0, stride = 1;
+      llvm::Type *ty = gep->getSourceElementType();
+      for (unsigned oi = 1; oi < gep->getNumOperands(); ++oi) {
+        long long ia = 0, ib = 0, ic = 0;
+        if (!waveDecompose(gep->getOperand(oi), ivo, ivi, 1, ia, ib, ic, 0,
+                           loopIVAlloca(Outer), loopIVAlloca(Inner))) {
+          return false;
+        }
+        A += ia * stride; B += ib * stride; C += ic * stride;
+        if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+          stride *= static_cast<long long>(arr->getNumElements());
+          ty = arr->getElementType();
+        } else if (auto *vec = llvm::dyn_cast<llvm::VectorType>(ty)) {
+          stride *= static_cast<long long>(vec->getElementCount().getKnownMinValue());
+          ty = vec->getElementType();
+        }
+      }
+      if (B != 1) { return false; }              // column coefficient must be 1
+      if (width < 0) width = A;
+      if (A != width || width <= 1) { return false; }
+      // Cell decomposition of C: choose row quotient q (floor or
+      // ceil) minimising |column residual|; stencil offsets need
+      // |residual| <= 1 (e.g. C=63,W=64 -> (+1,-1); C=-1 -> (0,-1)).
+      long long q = C / width;
+      if (C % width != 0 && ((C < 0) != (width < 0))) --q;  // floor
+      long long r0 = C - q * width;
+      long long dO, dI;
+      // Choose the quotient minimising |column residual|; wider
+      // stencils (S4) accept residuals up to +-4 cells.
+      if (r0 == 0) { dO = q; dI = 0; }
+      else if (std::llabs(r0) <= std::llabs(r0 - width)) { dO = q; dI = r0; }
+      else { dO = q + 1; dI = r0 - width; }
+      if (dO < -4 || dO > 4 || dI < -4 || dI > 4) return false;
+      llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
+      if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
+      else if (b0 != base) return false;
+      acc.push_back(WaveAccess{dO, dI, 0, isWrite, b0});
+      // dI is the (constant) column offset: B==1 means the access
+      // tracks the inner IV; its cell column offset is C%width==0
+      // after the row fold above, so stencil neighbours must be
+      // expressed via (i+-1)/(j+-1) subexpressions, whose constants
+      // land in C: handle by recomputing dI from C directly below.
+    }
+  }
+  bool hasR = false, hasW = false;
+  for (auto &wa : acc) { hasR |= !wa.isWrite; hasW |= wa.isWrite; }
+  if (!hasR || !hasW || width <= 1) { return false; }
+  // Every forward dependence (lex-positive delta) needs level>=1.
+  bool carried = false;
+  for (auto &src : acc) for (auto &snk : acc) {
+    if (src.isWrite == snk.isWrite) continue;
+    const long long dO = src.dO - snk.dO;
+    const long long dI = src.dI - snk.dI;
+    const bool lexPos = dO > 0 || (dO == 0 && dI > 0);
+    if (!lexPos) continue;
+    carried = true;
+    if (dO + dI < 1) { return false; }
+  }
+  if (!carried) { return false; }
+  info.kind = "wavefront_direct";
+  info.wavefront = true;
+  info.waveWidth = width;
+  info.waveMinDistance = 1;
+  info.indexBase = baseStr;
+  info.outputBase = baseStr;
+  info.function = &F;
+  info.functionName = F.getName().str();
+  return true;
+}
+
+
+
+// Match (IVo + k0) * mult  or bare (IVo + k0) [mult=nullptr].
+bool waveMatchRowTerm(llvm::Value *v, llvm::Value *ivo,
+                      llvm::AllocaInst *allo, long long &k0,
+                      llvm::Value *&mult) {
+  v = stripCasts(v);
+  long long a = 0, b = 0, c = 0;
+  if (waveDecompose(v, ivo, nullptr, 1, a, b, c, 0, allo, nullptr) &&
+      a == 1 && b == 0) {
+    k0 = c; mult = nullptr; return true;
+  }
+  if (auto *mul = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    if (mul->getOpcode() != llvm::Instruction::Mul) return false;
+    for (int s = 0; s < 2; ++s) {
+      llvm::Value *term = mul->getOperand(s);
+      llvm::Value *other = mul->getOperand(1 - s);
+      long long ta = 0, tb = 0, tc = 0;
+      if (!waveDecompose(term, ivo, nullptr, 1, ta, tb, tc, 0, allo, nullptr) ||
+          ta != 1 || tb != 0) continue;
+      // Multiplier must not itself mention the IVs.
+      long long oa = 0, ob = 0, oc = 0;
+      llvm::Value *ostripped = stripCasts(other);
+      const bool otherIsLoad =
+          llvm::isa<llvm::LoadInst>(ostripped);
+      if (!otherIsLoad &&
+          (!waveDecompose(other, ivo, nullptr, 1, oa, ob, oc, 0, allo,
+                          nullptr) || oa != 0 || ob != 0))
+        continue;
+      k0 = tc;
+      mult = ostripped;
+      return true;
+    }
+  }
+  return false;
+}
+
+
+llvm::Value *waveMultKey(llvm::Value *v) {
+  v = stripCasts(v);
+  if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(v))
+    return ld->getPointerOperand();
+  return v;
+}
+
+// Flattened dynamic index: (i+k0)*X + (j+k1) with symbolic X.
+bool waveFlatDecomp(llvm::Value *v, llvm::Value *ivo, llvm::Value *ivi,
+                    llvm::AllocaInst *allo, llvm::AllocaInst *alli,
+                    long long sign, long long &k0, long long &k1,
+                    llvm::Value *&rowMult, int depth = 0) {
+  if (!v || depth > 12) return false;
+  v = stripCasts(v);
+  long long lk0 = 0;
+  llvm::Value *lm = nullptr;
+  if (waveMatchRowTerm(v, ivo, allo, lk0, lm)) {
+    k0 += sign * lk0;
+    llvm::Value *key = waveMultKey(lm ? lm : v);
+    if (lm) {
+      if (rowMult && rowMult != key) return false;
+      rowMult = key;
+    }
+    return true;
+  }
+  if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+    if (bin->getOpcode() == llvm::Instruction::Add)
+      return waveFlatDecomp(bin->getOperand(0), ivo, ivi, allo, alli, sign, k0, k1, rowMult, depth + 1) &&
+             waveFlatDecomp(bin->getOperand(1), ivo, ivi, allo, alli, sign, k0, k1, rowMult, depth + 1);
+    if (bin->getOpcode() == llvm::Instruction::Sub)
+      return waveFlatDecomp(bin->getOperand(0), ivo, ivi, allo, alli, sign, k0, k1, rowMult, depth + 1) &&
+             waveFlatDecomp(bin->getOperand(1), ivo, ivi, allo, alli, -sign, k0, k1, rowMult, depth + 1);
+    return false;
+  }
+  long long a = 0, b = 0, c = 0;
+  if (!waveDecompose(v, ivo, ivi, sign, a, b, c, 0, allo, alli)) return false;
+  if (a != 0 || (b != 0 && b != sign)) return false;
+  k1 += c;
+  return true;
+}
+
+// Dynamic-width 2-D nest via nested GEPs a[i+k0][j+k1]: cell
+// offsets come straight from the two indices (no width needed).
+bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
+                         llvm::ScalarEvolution &SE, llvm::Function &F,
+                         RegionInfo &info) {
+  llvm::Value *rowMultBase = nullptr;
+  if (waveHasCall(Outer)) return false;
+  llvm::Value *ivo = waveFindIV(Outer, SE);
+  llvm::Value *ivi = waveFindIV(Inner, SE);
+  if (!ivo || !ivi) return false;
+  std::vector<WaveAccess> acc;
+  llvm::Value *base = nullptr;
+  std::string baseStr;
+  for (auto *bb : Inner->blocks()) {
+    for (auto &I : *bb) {
+      llvm::Value *ptr = nullptr;
+      llvm::Type *elemTy = nullptr;
+      bool isWrite = false;
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        ptr = ld->getPointerOperand(); elemTy = ld->getType();
+      } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        ptr = st->getPointerOperand(); elemTy = st->getValueOperand()->getType();
+        isWrite = true;
+      } else continue;
+      llvm::Value *sptr = stripCasts(ptr);
+      if (llvm::isa<llvm::AllocaInst>(sptr)) continue;
+      if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) return false;
+      // Chained single-index GEPs: gep(gep(base, i+/-k0), j+/-k1).
+      std::vector<llvm::Value *> chain;
+      llvm::Value *cur = sptr;
+      while (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(stripCasts(cur))) {
+        if (g->getNumOperands() != 2) return false;
+        chain.push_back(g->getOperand(1));
+        cur = g->getPointerOperand();
+      }
+      long long flatK0 = 0, flatK1 = 0;
+      llvm::Value *flatMult = nullptr;
+      const bool flatForm = chain.size() == 1 &&
+          waveFlatDecomp(chain[0], ivo, ivi, loopIVAlloca(Outer),
+                         loopIVAlloca(Inner), 1, flatK0, flatK1, flatMult);
+      if (chain.size() != 2 && !flatForm) return false;
+      if (flatForm) {
+        if (flatK0 < -4 || flatK0 > 4 || flatK1 < -4 || flatK1 > 4)
+          return false;
+        if (rowMultBase && flatMult && rowMultBase != flatMult)
+          return false;
+        if (!rowMultBase) rowMultBase = flatMult;
+        llvm::Value *b0v = resolveUnderlying(cur, F);
+        if (!base) { base = b0v; baseStr = baseName(b0v, "A", F); }
+        else if (b0v != base) return false;
+        acc.push_back(WaveAccess{flatK0, flatK1, 0, isWrite, b0v});
+        continue;
+      }
+      std::reverse(chain.begin(), chain.end());
+      long long c0 = 0;
+      llvm::Value *rowMult = nullptr;
+      if (!waveMatchRowTerm(chain[0], ivo, loopIVAlloca(Outer), c0,
+                            rowMult)) return false;
+      if (rowMultBase && rowMultBase != rowMult) return false;
+      if (!rowMultBase) rowMultBase = rowMult;
+      long long a1 = 0, b1 = 0, c1 = 0;
+      if (!waveDecompose(chain[1], ivo, ivi, 1, a1, b1, c1, 0,
+                         loopIVAlloca(Outer), loopIVAlloca(Inner)) ||
+          a1 != 0 || b1 != 1) return false;
+      if (c0 < -4 || c0 > 4 || c1 < -4 || c1 > 4) return false;
+      llvm::Value *b0v = resolveUnderlying(cur, F);
+      if (!base) { base = b0v; baseStr = baseName(b0v, "A", F); }
+      else if (b0v != base) return false;
+      acc.push_back(WaveAccess{c0, c1, 0, isWrite, b0v});
+    }
+  }
+  bool hasR = false, hasW = false;
+  for (auto &wa : acc) { hasR |= !wa.isWrite; hasW |= wa.isWrite; }
+  if (!hasR || !hasW) return false;
+  bool carried = false;
+  for (auto &src : acc) for (auto &snk : acc) {
+    if (src.isWrite == snk.isWrite) continue;
+    const long long dO = src.dO - snk.dO;
+    const long long dI = src.dI - snk.dI;
+    const bool lexPos = dO > 0 || (dO == 0 && dI > 0);
+    if (!lexPos) continue;
+    carried = true;
+    if (dO + dI < 1) return false;
+  }
+  if (!carried) return false;
+  info.kind = "wavefront_direct";
+  info.wavefront = true;
+  info.waveWidth = -1;  // dynamic
+  info.waveMinDistance = 1;
+  info.indexBase = baseStr;
+  info.outputBase = baseStr;
+  info.function = &F;
+  info.functionName = F.getName().str();
+  return true;
+}
+
+void collectWavefrontRegions(llvm::Function &F, llvm::LoopInfo &LI,
+                             llvm::ScalarEvolution &SE,
+                             std::vector<RegionInfo> &regions) {
+  for (llvm::Loop *L : LI) {
+    RegionInfo info;
+    bool ok = false;
+    if (L->getSubLoops().size() == 1 && L->getSubLoops()[0]->getSubLoops().empty()) {
+      ok = waveDetect2D(L, L->getSubLoops()[0], SE, F, info);
+      if (!ok) ok = waveDetect2DDynamic(L, L->getSubLoops()[0], SE, F, info);
+    }
+    if (!ok) ok = waveDetect1D(L, SE, F, info);
+    if (!ok) continue;
+    // One wavefront region per (function, base).
+    bool dup = false;
+    for (auto &r : regions)
+      if (r.wavefront && r.function == &F &&
+          r.outputBase == info.outputBase) dup = true;
+    if (dup) continue;
+    info.unknownCalls = false;
+    info.reduction = "addition";
+    info.deltaKind = "work";
+    computeMemoryClasses(F, info);
+    info.requirementsHash = regionHash(info);
+    regions.push_back(info);
+  }
+}
+
+
+// Plan J Phase 3: emit advisory/exact memory classes from the
+// function's arguments and store targets. Exactness is decided
+// by the runtime inspector (Phase 2); the pass only classifies.
+void computeMemoryClasses(llvm::Function &F, RegionInfo &info) {
+  std::set<llvm::Value *> written;
+  for (auto &BB : F)
+    for (auto &I : BB)
+      if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I))
+        written.insert(resolveUnderlying(st->getPointerOperand(), F));
+  for (auto &arg : F.args()) {
+    if (!arg.hasName()) continue;
+    const std::string name = arg.getName().str();
+    llvm::Value *under = resolveUnderlying(&arg, F);
+    if (name == info.indexBase) {
+      info.memoryClasses.emplace_back(name, "index_stream");
+    } else if (name == info.outputBase) {
+      info.memoryClasses.emplace_back(name, "streaming");
+    } else if (!written.count(under)) {
+      info.memoryClasses.emplace_back(name, "read_only_shared");
+    } else {
+      info.memoryClasses.emplace_back(name, "persistent");
+    }
+  }
+}
+
 void collectFunctionRegions(llvm::Function &F,
                             llvm::FunctionAnalysisManager &FAM,
                             std::vector<RegionInfo> &regions) {
@@ -752,6 +1599,8 @@ void collectFunctionRegions(llvm::Function &F,
   llvm::LoopInfo &LI = FAM.getResult<llvm::LoopAnalysis>(F);
   llvm::ScalarEvolution &SE =
       FAM.getResult<llvm::ScalarEvolutionAnalysis>(F);
+  llvm::DominatorTree &DT =
+      FAM.getResult<llvm::DominatorTreeAnalysis>(F);
 
   // Scan for non-intrinsic calls (effects.unknown_calls).
   bool unknownCalls = false;
@@ -774,13 +1623,135 @@ void collectFunctionRegions(llvm::Function &F,
         continue;
       }
 
-      // Stored value must be an integer addition whose one
-      // operand loads from the same address being stored to:
-      //   tmp = load A[idx]; r = tmp + delta; store r, A[idx]
-      auto *add = llvm::dyn_cast<llvm::BinaryOperator>(
-          store->getValueOperand());
-      if (!add || add->getOpcode() != llvm::Instruction::Add ||
-          !add->getType()->isIntegerTy(64)) {
+      // Stage-15 broadening: the stored value is either a binop
+      // (add/sub/xor) or min/max (intrinsic or select) combining a
+      // reload of the stored address with a delta, or a gather load
+      // (overwrite). Emit the contract for the detected shape.
+      llvm::Value *storePtr = store->getPointerOperand();
+      llvm::Value *storeVal = stripCasts(store->getValueOperand());
+      std::string reduction;
+      bool fpRelaxed = false;
+      int fpBits = 64;
+      llvm::Value *deltaOperand = nullptr;
+      bool isOverwrite = false;
+      bool noSignedWrap = false;
+      bool noUnsignedWrap = false;
+
+      auto findReload =
+          [&](llvm::ArrayRef<llvm::Value *> operands) -> llvm::Value * {
+        for (llvm::Value *operand : operands) {
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(
+                  stripCasts(operand))) {
+            if (load->getPointerOperand() == storePtr) {
+              return operand;
+            }
+          }
+        }
+        return nullptr;
+      };
+
+      if (auto *binop = llvm::dyn_cast<llvm::BinaryOperator>(storeVal)) {
+        const auto opcode = binop->getOpcode();
+        if (opcode == llvm::Instruction::FAdd &&
+            (binop->getType()->isFloatTy() ||
+             binop->getType()->isDoubleTy())) {
+          // Plan D completion: FP RMW -> relaxed FP contract.
+          llvm::Value *ops[2] = {binop->getOperand(0), binop->getOperand(1)};
+          llvm::Value *reload = findReload(ops);
+          if (!reload) {
+            continue;
+          }
+          reduction = "addition";
+          deltaOperand = reload == ops[0] ? ops[1] : ops[0];
+          fpRelaxed = true;
+          fpBits = static_cast<int>(binop->getType()->getScalarSizeInBits());
+        } else if (!binop->getType()->isIntegerTy(64) ||
+            (opcode != llvm::Instruction::Add &&
+             opcode != llvm::Instruction::Sub &&
+             opcode != llvm::Instruction::Xor)) {
+          continue;
+        } else {
+        reduction = opcode == llvm::Instruction::Add    ? "addition"
+                    : opcode == llvm::Instruction::Sub  ? "subtraction"
+                                                        : "xor";
+        llvm::Value *ops[2] = {binop->getOperand(0), binop->getOperand(1)};
+        llvm::Value *reload = findReload(ops);
+        if (!reload) {
+          continue;
+        }
+        deltaOperand = reload == ops[0] ? ops[1] : ops[0];
+        if (opcode == llvm::Instruction::Add ||
+            opcode == llvm::Instruction::Sub) {
+          noSignedWrap = binop->hasNoSignedWrap();
+          noUnsignedWrap = binop->hasNoUnsignedWrap();
+        }
+        }
+      } else if (auto *call = llvm::dyn_cast<llvm::CallInst>(storeVal)) {
+        llvm::Function *callee = call->getCalledFunction();
+        if (!callee || !callee->isIntrinsic() ||
+            !storeVal->getType()->isIntegerTy(64)) {
+          continue;
+        }
+        const llvm::StringRef name = callee->getName();
+        const bool isMax = name.starts_with("llvm.smax.") ||
+                           name.starts_with("llvm.umax.");
+        const bool isMin = name.starts_with("llvm.smin.") ||
+                           name.starts_with("llvm.umin.");
+        if (!isMax && !isMin) {
+          continue;
+        }
+        reduction = isMax ? "max" : "min";
+        llvm::Value *ops[2] = {call->getArgOperand(0),
+                               call->getArgOperand(1)};
+        llvm::Value *reload = findReload(ops);
+        if (!reload) {
+          continue;
+        }
+        deltaOperand = reload == ops[0] ? ops[1] : ops[0];
+      } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(storeVal)) {
+        auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(
+            stripCasts(sel->getCondition()));
+        if (!icmp || !storeVal->getType()->isIntegerTy(64)) {
+          continue;
+        }
+        llvm::Value *ops[2] = {sel->getTrueValue(), sel->getFalseValue()};
+        llvm::Value *reload = findReload(ops);
+        if (!reload) {
+          continue;
+        }
+        deltaOperand = reload == ops[0] ? ops[1] : ops[0];
+        llvm::Value *c0 = stripCasts(icmp->getOperand(0));
+        llvm::Value *c1 = stripCasts(icmp->getOperand(1));
+        llvm::Value *reloadStripped = stripCasts(reload);
+        if ((c0 == reloadStripped) == (c1 == reloadStripped)) {
+          continue;  // comparison is not reload-vs-delta
+        }
+        const bool reloadIsLhs = c0 == reloadStripped;
+        const bool trueIsReload = ops[0] == reload;
+        const auto pred = icmp->getPredicate();
+        const bool gtLike = pred == llvm::ICmpInst::ICMP_SGT ||
+                            pred == llvm::ICmpInst::ICMP_UGT ||
+                            pred == llvm::ICmpInst::ICMP_SGE ||
+                            pred == llvm::ICmpInst::ICMP_UGE;
+        const bool ltLike = pred == llvm::ICmpInst::ICMP_SLT ||
+                            pred == llvm::ICmpInst::ICMP_ULT ||
+                            pred == llvm::ICmpInst::ICMP_SLE ||
+                            pred == llvm::ICmpInst::ICMP_ULE;
+        if (!gtLike && !ltLike) {
+          continue;
+        }
+        const bool isMax = gtLike ? (trueIsReload == reloadIsLhs)
+                                  : (trueIsReload != reloadIsLhs);
+        reduction = isMax ? "max" : "min";
+      } else if (auto *gather =
+                     llvm::dyn_cast<llvm::LoadInst>(storeVal)) {
+        if (!gather->getType()->isIntegerTy(64)) {
+          continue;
+        }
+        reduction = "overwrite";
+        isOverwrite = true;
+        deltaOperand = gather;
+      } else {
         continue;
       }
 
@@ -798,20 +1769,6 @@ void collectFunctionRegions(llvm::Function &F,
           smallTripCount != 0
               ? static_cast<long long>(smallTripCount)
               : structuralTripCount(loop, loopIVAlloca(loop), F);
-
-      llvm::Value *storePtr = store->getPointerOperand();
-      bool loadsFromStorePtr = false;
-      for (unsigned op = 0; op < add->getNumOperands(); ++op) {
-        if (auto *load = llvm::dyn_cast<llvm::LoadInst>(
-                add->getOperand(op))) {
-          if (load->getPointerOperand() == storePtr) {
-            loadsFromStorePtr = true;
-          }
-        }
-      }
-      if (!loadsFromStorePtr) {
-        continue;
-      }
 
       // Store address must be a GEP indexed by a loaded value.
       auto *outGep = llvm::dyn_cast<llvm::GetElementPtrInst>(storePtr);
@@ -848,13 +1805,67 @@ void collectFunctionRegions(llvm::Function &F,
 
       // V5.13 (BUGS #14b): `nsw`/`nuw` make overflow poison, so the
       // IR does not guarantee two's-complement wrapping. Emitting
-      // "integer_modular" for such an add would overstate its
+      // "integer_modular" for such an add/sub would overstate its
       // semantics; refuse the region and let the runtime fall back.
-      // (A future stage may model the stronger flag explicitly.)
-      if (add->hasNoSignedWrap() || add->hasNoUnsignedWrap()) {
-        llvm::errs() << "indirect-update: skipping region: reduction add "
+      if ((reduction == "addition" || reduction == "subtraction") &&
+          (noSignedWrap || noUnsignedWrap)) {
+        llvm::errs() << "indirect-update: skipping region: reduction "
                         "carries nsw/nuw (wrapping unproven)\n";
         continue;
+      }
+
+      // Delta classification: constant, gather load (array), or the
+      // per-iteration work() shape (legacy "work") for any other
+      // IV-derived computation.
+      std::string deltaKind = "work";
+      long long deltaConstant = 0;
+      std::string deltaBase;
+      if (isOverwrite) {
+        auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+            stripCasts(llvm::dyn_cast<llvm::LoadInst>(deltaOperand)
+                           ->getPointerOperand()));
+        if (!gep) {
+          continue;
+        }
+        deltaKind = "array";
+        deltaBase = baseName(gep->getOperand(0), "B", F);
+      } else if (auto *constant =
+                     llvm::dyn_cast<llvm::ConstantInt>(
+                         stripCasts(deltaOperand))) {
+        deltaKind = "constant";
+        deltaConstant = constant->getSExtValue();
+      } else if (auto *deltaLoad = llvm::dyn_cast<llvm::LoadInst>(
+                     stripCasts(deltaOperand))) {
+        auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+            stripCasts(deltaLoad->getPointerOperand()));
+        if (!gep) {
+          continue;
+        }
+        deltaKind = "array";
+        deltaBase = baseName(gep->getOperand(0), "B", F);
+      }
+
+      // Masked detection: the store's block is dominated by a
+      // conditional branch inside the loop whose other successor
+      // does not dominate the store (a predicated region).
+      bool masked = false;
+      if (auto *node = DT.getNode(store->getParent())) {
+        for (auto *dom = node->getIDom();
+             dom && dom->getBlock() != loop->getHeader();
+             dom = dom->getIDom()) {
+          auto *br = llvm::dyn_cast<llvm::BranchInst>(
+              dom->getBlock()->getTerminator());
+          if (br && br->isConditional()) {
+            for (llvm::BasicBlock *succ : br->successors()) {
+              if (!DT.dominates(succ, store->getParent())) {
+                masked = true;
+              }
+            }
+          }
+          if (masked) {
+            break;
+          }
+        }
       }
 
       RegionInfo info;
@@ -868,16 +1879,25 @@ void collectFunctionRegions(llvm::Function &F,
           indexGep->getOperand(indexGep->getNumOperands() - 1), loop, SE);
       info.indexExpr.iv = "iv";
       info.indexExpr.form = indexExpressionForm(info.indexExpr);
-      info.noSignedWrap = add->hasNoSignedWrap();
-      info.noUnsignedWrap = add->hasNoUnsignedWrap();
       info.indexOutputAlias = relation == AliasRelation::Disjoint
                                   ? "proved_disjoint"
                                   : "required";
+      info.reduction = reduction;
+      info.deltaKind = deltaKind;
+      info.deltaConstant = deltaConstant;
+      info.deltaBase = deltaBase;
+      info.masked = masked;
+      info.fpRelaxed = fpRelaxed;
+      info.fpBits = fpBits;
+      info.noSignedWrap = noSignedWrap;
+      info.noUnsignedWrap = noUnsignedWrap;
+      computeMemoryClasses(F, info);
       info.requirementsHash = regionHash(info);
 
       regions.push_back(info);
     }
   }
+  collectWavefrontRegions(F, LI, SE, regions);
 }
 
 // Module-level driver: collect regions from every function before
@@ -901,7 +1921,7 @@ struct IndirectUpdateModulePass
       const char *envPath = std::getenv("INDIRECT_UPDATE_REQUIREMENTS_OUT");
       const std::string path =
           envPath ? envPath : "contract_from_llvm.json";
-      writeJsonFile(path, unifiedJson(regions, nextRegionId));
+      writeJsonFile(path, slMaybeSignJson(unifiedJson(regions, nextRegionId)));
       llvm::errs() << "indirect-update: regions=0 wrote=" << path << "\n";
       return llvm::PreservedAnalyses::all();
     }
@@ -914,7 +1934,7 @@ struct IndirectUpdateModulePass
     // across modules in a pipeline, so keep the counter per instance.
     const int firstRegionId = nextRegionId;
     nextRegionId += static_cast<int>(regions.size());
-    writeJsonFile(path, unifiedJson(regions, firstRegionId));
+    writeJsonFile(path, slMaybeSignJson(unifiedJson(regions, firstRegionId)));
 
     for (size_t i = 0; i < regions.size(); ++i) {
       const RegionInfo &info = regions[i];
@@ -928,7 +1948,7 @@ struct IndirectUpdateModulePass
                    << " function=" << info.functionName
                    << " index=" << info.indexBase
                    << " output=" << info.outputBase
-                   << " reduction=addition(integer_modular)"
+                   << " reduction=" << info.reduction << "(integer_modular)"
                    << " trip_count=" << info.tripCount
                    << " unknown_calls="
                    << (info.unknownCalls ? "true" : "false")
@@ -956,6 +1976,26 @@ bool registerPass(const llvm::StringRef &name,
 
 void registerPlugin(llvm::PassBuilder &PB) {
   PB.registerPipelineParsingCallback(registerPass);
+  // Scaling S0: also run at the scalar-optimizer-last extension
+  // point so default<O2>/<O3> pipelines that load this plugin get
+  // contract emission in-pipeline (after mem2reg/sccp/gvn, before
+  // loop-vectorize). The pass only adds a signed metadata global
+  // and writes JSON; it never transforms code, so downstream
+  // passes are unaffected. Standalone -passes=indirect-update
+  // remains available and is what the test suites use.
+#if LLVM_VERSION_MAJOR >= 19
+  PB.registerOptimizerLastEPCallback(
+      [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel,
+         llvm::ThinOrFullLTOPhase) {
+        MPM.addPass(IndirectUpdateModulePass());
+      });
+#else
+  // LLVM <=18: EP callback has no ThinOrFullLTOPhase parameter.
+  PB.registerOptimizerLastEPCallback(
+      [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel) {
+        MPM.addPass(IndirectUpdateModulePass());
+      });
+#endif
 }
 
 } // namespace

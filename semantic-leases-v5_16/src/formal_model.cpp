@@ -538,6 +538,58 @@ ModelReport explore_lifecycle(bool allow_unsafe_transitions) {
 
 }  // namespace
 
+// Stage-15 deadline/cancel model: one lease, abstract clock.
+// Phases: 0 Issued, 1 Submitted, 2 Completed, 3 Failed, 4 Expired.
+// Clock: 0 before deadline, 1 at/past deadline. Real transitions
+// guard submit to Before, expiry to Issued+Past, and cancellation
+// to Issued only (in-flight leases can only complete or fail via
+// the device). The weakened variant admits submit-after-deadline,
+// cancel/expire while submitted -- each admission is a violation.
+ModelReport explore_deadline_cancel(bool allow_unsafe_transitions) {
+    ModelReport report;
+    auto encode = [](int phase, int clock) {
+        return static_cast<std::uint64_t>(phase * 2 + clock);
+    };
+    std::set<std::uint64_t> visited;
+    std::vector<std::pair<int, int>> frontier{{0, 0}};
+    visited.insert(encode(0, 0));
+    while (!frontier.empty()) {
+        std::vector<std::pair<int, int>> next;
+        for (const auto& [phase, clock] : frontier) {
+            ++report.states;
+            auto emit = [&](int nphase, int nclock, bool violation) {
+                ++report.transitions;
+                if (violation) ++report.violations;
+                const std::uint64_t code = encode(nphase, nclock);
+                if (!visited.count(code)) {
+                    visited.insert(code);
+                    next.emplace_back(nphase, nclock);
+                }
+            };
+            if (clock == 0) emit(phase, 1, false);  // tick
+            if (phase == 0) {                        // Issued
+                if (clock == 0) {
+                    emit(1, clock, false);           // submit
+                } else if (allow_unsafe_transitions) {
+                    emit(1, clock, true);            // submit past deadline
+                }
+                emit(3, clock, false);               // cancel
+                if (clock == 1) emit(4, clock, false);  // expire
+            } else if (phase == 1) {                 // Submitted
+                emit(2, clock, false);               // complete
+                emit(3, clock, false);               // device failure
+                if (allow_unsafe_transitions) {
+                    emit(3, clock, true);            // cancel in-flight
+                    emit(4, clock, true);            // expire in-flight
+                }
+            }
+            // Completed/Failed/Expired are absorbing (tick only).
+        }
+        frontier = std::move(next);
+    }
+    return report;
+}
+
 int run_formal_model() {
     std::cout << "formal_lease_model: exhaustive state exploration\n";
 
@@ -569,6 +621,19 @@ int run_formal_model() {
 
     const ModelReport weak_lifecycle =
         explore_lifecycle(/*allow_unsafe_transitions=*/true);
+
+    const ModelReport deadline =
+        explore_deadline_cancel(/*allow_unsafe_transitions=*/false);
+    std::cout << "deadline_cancel_model,states=" << deadline.states
+              << ",transitions=" << deadline.transitions
+              << ",violations=" << deadline.violations << "\n";
+
+    const ModelReport weak_deadline =
+        explore_deadline_cancel(/*allow_unsafe_transitions=*/true);
+    std::cout << "weakened_deadline_cancel_model,states="
+              << weak_deadline.states
+              << ",transitions=" << weak_deadline.transitions
+              << ",violations=" << weak_deadline.violations << "\n";
     std::cout << "weakened_lifecycle_model,states=" << weak_lifecycle.states
               << ",transitions=" << weak_lifecycle.transitions
               << ",violations=" << weak_lifecycle.violations << "\n";
@@ -580,6 +645,8 @@ int run_formal_model() {
     const bool lifecycle_ok = lifecycle.violations == 0;
     const bool lifecycle_checker_sensitive =
         weak_lifecycle.violations > 0;
+    const bool deadline_ok = deadline.violations == 0;
+    const bool deadline_checker_sensitive = weak_deadline.violations > 0;
 
     std::cout << (real_ok ? "PASS: real model satisfies INV1-INV6\n"
                           : "FAIL: real model violates invariants\n");
@@ -605,9 +672,20 @@ int run_formal_model() {
                 : "FAIL: checker did not detect the weakened lifecycle "
                   "model\n");
 
+    std::cout << (deadline_ok
+                      ? "PASS: real deadline/cancel model satisfies "
+                        "submit-before-deadline + no-in-flight-cancel\n"
+                      : "FAIL: deadline/cancel model violates invariants\n");
+    std::cout << (deadline_checker_sensitive
+                      ? "PASS: weakened deadline/cancel model is "
+                        "correctly rejected\n"
+                      : "FAIL: deadline checker did not detect the "
+                        "weakened model\n");
+
     return (real_ok && checker_sensitive && plans_ok &&
             plan_checker_sensitive && lifecycle_ok &&
-            lifecycle_checker_sensitive)
+            lifecycle_checker_sensitive && deadline_ok &&
+            deadline_checker_sensitive)
                ? 0
                : 1;
 }

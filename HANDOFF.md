@@ -18,6 +18,21 @@ Mac stages keep their numbers. The roadmap docs `FEATURE_LIST.md`,
 `SEG_CERT_PROPOSAL.md`, `DISTANCE_PROPOSAL.md` and
 `SEMANTIC_HINTS_SURVEY.md` live at the PC tree root.
 
+Transfer update (2026-12-12): a fresh Mac equivalence bundle
+(`Transfer from macOS 121226/pc_transfer/`, see its `AGENT_MESSAGE.md`
+and this tree's `MERGE_PLAN.md`) was merged host-side: the `PLAN_*`/
+`THEORY_*` proposal docs now live at the root, `scripts/energy_check.sh`
+and `scripts/verify_linux_vm.sh` took the newer Mac versions, and all
+other shared files were verified as PC supersets (NVPTX additions).
+Full re-verification is pending container recreation (see
+`NEXT_AGENT_HANDOFF.md`).
+Second transfer (2026-12-12 evening, `COmpiler export latest/`):
+Mac Focus-6 (SEG-CERT `fp_segment.cpp`, DISTANCE wavefront,
+write coverage, memory classes, density) + Scaling S0-S7 merged
+three-way per `DECISION_LIST.md` D1 -- Mac sources win shared
+files, PC NVPTX additions preserved (see `MERGE_PLAN.md`).
+Re-verification pending container recreation.
+
 ## Overall goal (completed)
 
 Fix the flaws identified in `FIX_PLAN.md` across the LLVM pass
@@ -416,8 +431,11 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   initialized (`.gitignore` covers artifacts/checkpoints), dev
   Dockerfile (image built and validated end-to-end) + CI workflow
   added (execution on a remote still pending a git remote).
-  Delta-buffer frontends on this PC tree (implemented on the Mac
-  branch, its Stage 16 -- transplant pending Mac sources), gem5,
+  Delta-buffer frontends (Mac Stage 16) have since been transplanted
+  and adapted to the NVPTX backend (delta-aware PTX kernels and the
+  `make_nvptx_fp_backend` executor slot; `--nvptx-tests` 54 checks
+  incl. delta/FP-slot cases, verified in `sl-gpu` before the PC disk
+  incident -- see the 2026-12-12 transfer bullet below); gem5,
   and cross-process leases are designed/documented
   (`scripts/gem5/README.md`, FIX_PLAN Stage 20) but not implemented
   here.
@@ -477,6 +495,46 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   ID 6; with the correct protocol PDL passes in Docker, native WSL
   and native Windows alike and is now implemented in the backend
   (description reports `, pdl`).
+- Mac transfer + NVPTX delta/FP adaptation (2026-12-12): the Mac
+  Stage 16 delta semantics (kinds work/constant/array, ops
+  add/sub/xor/min/max/overwrite, width/saturating/mask/row-width)
+  were adapted to the NVPTX backend -- delta-aware CF/atomic/
+  staged/sparse-merge PTX kernels mirroring Metal's restrictions
+  and `sl_apply_op` oracle, plus a synchronous
+  `make_nvptx_fp_backend` slot mirroring `MetalFpBackend`.
+  `--nvptx-tests` reached 54 checks, ALL PASSED on the RTX 5090
+  in Docker (incl. delta-array CF, constant-sub atomic, xor-array
+  atomic, masked CF, staged-delta, atomic-min rejection, FP
+  executor slot vs CPU tree oracle). The fresh Mac bundle
+  (`Transfer from macOS 121226/pc_transfer/`) was then merged
+  host-side per `MERGE_PLAN.md`: PC files verified as supersets
+  for all shared sources; `energy_check.sh`/`verify_linux_vm.sh`
+  took the newer Mac versions; PLAN/THEORY docs copied to root;
+  stale Mach-O artifacts cleaned. Honest pending items: full
+  re-verification after the merge (the PC disk filled to 0 bytes
+  and corrupted the `sl-pc` container; Docker recreation pending),
+  MLIR 20 build of the pass (GlobalOp `externally_initialized`
+  branch added, not yet compile-verified), and a fresh-extraction
+  check of the regenerated `export_latest.zip`.
+- Docker re-verification of the merged tree (2026-12-12 evening,
+  `sl-pc` CPU + `sl-gpu` + clean `sl-fresh` extract): runtime
+  build + `make gate` green (198 PASS lines), executor/stage5/
+  adversarial green, LLVM plugin builds and its suite passes
+  (incl. new wavefront/FP corpora); MLIR pass suite green on
+  **both LLVM 18 and LLVM 20.1.8** (27 RUN-line tests + embedded
+  metadata + both GPU-lowering proofs; MLIR 20 needed an
+  `MLIR_VERSION_MAJOR` fallback to `LLVM_VERSION_MAJOR` -- its
+  mlir-config.h omits the macro -- plus `convert-cf-to-llvm` in
+  the lowering test pipelines and ld.lld/libc++ for the tarball's
+  bitcode static libs); `--nvptx-tests` 54 checks ALL PASSED on
+  the RTX 5090 in Docker with the merged header/executor;
+  `--wavefront 4096` correct (5.75x vs sequential in Docker,
+  1.30x native Windows). Fresh extraction of the regenerated
+  `export_latest.zip` (214 entries) builds plugin + runtime +
+  MLIR driver and passes gate + LLVM + MLIR suites in a clean
+  container. The LLVM 20 tree in `sl-pc` had 42 truncated `bin/`
+  binaries from the earlier disk-full incident; the needed tools
+  were selectively re-extracted from the intact tarball.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
@@ -553,6 +611,144 @@ A third proposal, `DISTANCE_PROPOSAL.md`, is a different
 pass family: runtime-verified dependence-distance contracts
 for loop-carried loops (wavefront/DOACROSS scheduling),
 with phased implementation plan and pre-registered criteria.
+
+A fourth proposal, `GUARD_PROPOSAL.md`, changes the carrier
+rather than the pattern: compiler knowledge preserved in-band
+as self-checking guard branches + cloned specialised loop
+bodies (vs out-of-band sidecar records), deployable on
+shipping ARM64/x86-64 with no new hardware.
+
+`INTEGRATION_PLANS.md` measures benefit headroom per mechanism
+(CPU + Metal, M4) before planning: separate plan + test suite
+per mechanism (GUARD, DISTANCE, prefetch pipeline, SEG-CERT),
+with §7 device-benefit matrix (ARM CPU / x86 CPU / Apple GPU /
+discrete GPU / near-memory).
+
+Standalone detailed plans (concept, phases, test suites,
+interference analysis): `PLAN_A_GUARD.md`, `PLAN_B_DISTANCE.md`,
+`PLAN_C_PREFETCH.md`, `PLAN_D_SEG_CERT.md`; cross-plan
+interference matrix in `INTEGRATION_PLANS.md` §8.
+
+A fifth plan, `PLAN_E_DENSITY.md`, was added later:
+sparsity-adaptive compaction (measured 4.8x @1% density CPU,
+crossover ~15-20%); see `INTEGRATION_PLANS.md` §11.
+
+PC transfer: `pc_transfer/` is the assembled equivalence bundle
+(with `pc_transfer/AGENT_MESSAGE.md` addressed to the PC agent:
+which files do not exist in the bundle and why)
+(built 2026-12-12, fresh-copy build+gate verified) with
+`pc_transfer/MANIFEST.md` listing contents and the PC-only files
+(NVPTX backend/tests, NEXT_AGENT_HANDOFF, gpu spike, Dockerfile)
+that must be preserved from the Windows tree.
+
+A sixth plan, `PLAN_F_DEFER.md`, emerged from the PhD-proposal
+theme analysis: deferred lowering of hot regions from signed
+embedded IR at first execution (fact-signature-keyed JIT
+specialisation with AOT fallback).
+
+An eighth, radical proposal, `PLAN_H_CONSTRAINT_BINARY.md`,
+rethinks the translation model itself: ship dependence
+constraints + transformation alternatives + numeric contracts
+as the primary artifact, with conventional machine code demoted
+to one fallback linearization. Includes assumptions audit,
+random-schedule equivalence testing, and gem5 oracle headroom
+as Phase-0 kill gate.
+
+A ninth plan, `PLAN_I_ML.md`, applies ML inside the brief:
+learned prediction of runtime facts/mode rankings with the
+lease inspector as verifier ("ML proposes, verification
+disposes"), novelty-audited against MLGO/LOOPer/LLM-Compiler/
+Verified-Learning/Seer/Pythia. Branch plan (Phases 0-2,
+flag-gated, shadow-mode kill gate before any live path):
+`PLAN_I_BRANCH.md` (working copy in `ml-work/`). Executed
+2026-12-12 on branch `semantic-leases-ml/`: dataset (1600 rows)
++ trainer + shadow mode built; kill gate FAILS on fact recall
+(LOPO 0.75 < 0.95, stride fold 0) while dispatch regret beats
+priors 4x (0.15 vs 0.62) — branch stopped at shadow stage per
+plan, mainline untouched, records in `ml-work/RESULTS.md`.
+
+Theory of ML-in-verification (taxonomy vs premise selection/
+Graph-Q-SAT/ICE/conformal deferral, formal safety invariant,
+fact classes by certificate structure, sampling-geometry
+diagnosis of the stride fold, 2-week starting experiment):
+`THEORY_ML_VERIFICATION.md`.
+
+A tenth plan, `PLAN_J_MEMORY_SEMANTICS.md`, implements the
+memory-semantics channel on the test compiler: per-object
+semantic classes (read-only-shared, thread-private,
+producer-consumer, streaming/persistent/index) emitted by both
+frontends, runtime-verified with existing evidence machinery
+(index-range disjointness, generations, lease sequence),
+consumed by a policy model now and a gem5 coherence model
+later. Prior-art position: DeNovo/MPK/MPAM exist; the verified
+per-object class channel from a general compiler is the delta.
+
+The brief-conforming distillation of that idea is
+`PROPOSAL_SPECULATION_FREE.md`: verified independence
+descriptors licensing speculation-free memory ordering in
+OoO cores (hint-buffer MDP bypass + predictor gating),
+mapped question-by-question to the brief, with PG-MDP as
+the asserted predecessor to beat.
+
+A seventh, deliberately broad proposal, `PLAN_G_LIVING_BINARY.md`:
+whole-program semantic manifest (signed ELF section) +
+embedded hot IR + deferred fact-driven lowering with AOT
+fallback + persistent signed specialisation cache across runs
+("living binary"). Novelty audit vs BinRec/ShareJIT/fat-LTO/
+BOLT/DWARF found the composition unoccupied (ingredients all
+published).
+
+Theory foundations + novelty doubt-check for B and D:
+`THEORY_B_D.md` (level-schedule legality/blocked-wavefront
+theorems, FP bitwise conditions, inspector soundness; FP
+error-model derivations, adaptive-selection optimality,
+reproducibility conditions; honest audits: B's core concept
+is published for sparse codes SC'16/PLDI'19 - novelty is the
+verified distance-bound contracts + generality; D has no
+direct scoop found, FPAN'25 caveat on Neumaier bounds).
+
+Implementation readiness per plan (anchors, substrate, first spike, blockers, order): `IMPLEMENTATION_OUTLOOK.md`.
+
+Active focus narrowed to D, B, E, N, J, C: `FOCUS_SIX.md`
+(shared certv3/fused-inspector substrate first, then D∥B, N, E, J,
+C gated on its Phase-0 measurement). Executed first pass 2026-12-12: certv3+coverage substrate and
+Plan D Phase 1 (`src/fp_segment.cpp`, 400-config bound harness,
+0 violations) landed; `make gate` green. Status in
+`FOCUS_SIX.md`. Second pass same day: D Phase 2 (CPU planned
+FP execution, legacy bitwise) and B Phase 1-lite (`--wavefront`
+in-tree, 2.13x @4096^2 bitwise) landed; `make gate` green. Third pass: D Phase 3 (executor preflight certification,
+fail-closed tested) and B full Phase 1 (permission, evidence,
+leased level execution) landed; gate green. Fourth pass: D Phases 4-5 (Metal kernels; reassociation
+finding -> deterministic contracts fail closed on Metal;
+`--fp-certified` 0 violations, promotion gate missed only at
+1e-5) and N consumption (`--write-coverage`) landed; gate green. Fifth pass: B Phase 2 frontend recognizer (GS/1-D corpus, Sixth pass: C stopped at its gate (1.06x @256MB), N sparse
+corpus, D 20k-config campaign (0 violations), J Phase 2
+verification, E Phase 0 @64M (4.5x @1%), B per-diagonal
+baseline (tiled 31x faster). Seventh pass: J Phase 3 emission, B dynamic-width (nested-GEP;
+sqrt inference), E `--density` mode (elementwise 3.3x@1%). Scaling S0-S7 executed 2026-12-12 (pipeline EP registration with
+LLVM-version-conditional callback - VM caught the LLVM18 break;
+multi-TU driver; ABI version gate; coverage report; kid key
+rotation; release packaging + VM re-verified). Status in
+`SCALING_PLAN.md`.
+
+Completion pass: D campaign tier + tightened bounds + contract
+e2e, B boundary/flattened-dynamic, E executor compaction, N
+sectors, J MLIR emission (null-def crash fixed); TSan delta
+101 vs 89 baseline (disjointness-invisible), Linux VM PASSED
+on final export. Analysis: `PERFORMANCE_ANALYSIS.md` (substrate +10% validation tax measured).
+Scaling path to a full compiler (S0 pipeline integration -> S8
+evidence, with exit gates): `SCALING_PLAN.md`.
+(substrate +10% validation, feature wins as measured).
+(1,-1) correctly refused; runtime smoke proves distance).
+
+Detailed per-feature implemented summary (what/how/verified/measured/limitations per feature): `FEATURE_SUMMARY.md`. Split version: `docs/features/01..13_*.md` (one document per
+feature) plus `FILE_GUIDE.md` (every implemented file: form,
+functionality, rationale).
+
+Rigorous test-suite design for all plans A-O (oracle hierarchy,
+per-plan invariants/oracles/cases, metamorphic + adversarial +
+fault suites, statistical gates, CI tiers):
+`TEST_SUITE_PLAN.md`.
 
 - Alias analysis: MLIR proves disjoint static, strided, and
   dynamic-adjacent view ranges (disjoint/strided/dynamic tests);

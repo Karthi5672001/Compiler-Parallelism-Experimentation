@@ -227,8 +227,24 @@ void test_cache_binding() {
 
     V5RunResult second = run_v5_pipeline_cached(
         req, index, output, generations, cache, model);
-    (void)second;
     check(cache.hits == 1, "same contract hash hits the region cache");
+    check(second.permissions.size() == first.permissions.size() &&
+              second.near_memory_eligible_windows ==
+                  first.near_memory_eligible_windows,
+          "cache hit restores permissions and eligibility counts");
+
+    // A cache hit must be executable: leases are re-issued fresh.
+    {
+        Data cached_output(4, 0);
+        bool started = false;
+        execute_region_v5(req, index, cached_output, second.certs,
+                          second.schedules, second.leases, generations,
+                          started, nullptr, nullptr, true, nullptr);
+        Data expected(4, 0);
+        run_sequential(index, expected, req.work_scale);
+        check(started && cached_output == expected,
+              "cached pipeline result executes correctly (leases reissued)");
+    }
 
     SemanticRequirements other = req;
     other.requirements_hash = "8899aabbccddeeff";
@@ -302,6 +318,24 @@ void test_signed_contracts() {
     } else {
         unsetenv("SEMANTIC_LEASES_REQUIRE_SIGNATURE");
     }
+    // Scaling S6 rotation: kid-scoped keys; unknown kid fails.
+    {
+        setenv("SEMANTIC_LEASES_CONTRACT_KID", "2026a", 1);
+        const json rot_doc = sign_contract_document(doc, "rot-key");
+        check(rot_doc.value("kid", "") == "2026a",
+              "signing stamps kid from env");
+        setenv("SEMANTIC_LEASES_CONTRACT_KEY_2026a", "rot-key", 1);
+        bool rot_ok = true;
+        try { verify_contract_signature(rot_doc); } catch (...) { rot_ok = false; }
+        check(rot_ok, "rotated kid signature verifies");
+        unsetenv("SEMANTIC_LEASES_CONTRACT_KEY_2026a");
+        bool unknown_kid = false;
+        try { verify_contract_signature(rot_doc); }
+        catch (const std::exception&) { unknown_kid = true; }
+        check(unknown_kid, "unknown kid fails closed");
+        unsetenv("SEMANTIC_LEASES_CONTRACT_KID");
+    }
+
     if (!had_key) {
         bool no_key_rejected = false;
         try {
@@ -315,7 +349,135 @@ void test_signed_contracts() {
 #endif
 }
 
+void test_sampled_evidence() {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "0011223344556677"));
+    req.window_size = 8192;
+    req.max_inspected_elements = 8192;
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    std::vector<int> identity(8192);
+    for (int i = 0; i < 8192; ++i) identity[static_cast<std::size_t>(i)] = i;
+
+    req.sampled_evidence_limit = 0;
+    Certificate full = evaluate_window(req, identity, 8192, 0, 0, 8192,
+                                       generations);
+    check(full.distinct_status == EvidenceStatus::Proved,
+          "full evidence proves distinctness");
+
+    req.sampled_evidence_limit = 64;
+    Certificate sampled = evaluate_window(req, identity, 8192, 0, 0, 8192,
+                                          generations);
+    check(sampled.distinct_status == EvidenceStatus::Unknown &&
+              sampled.bounds_status == EvidenceStatus::Proved,
+          "sampled clean window is Unknown (never proved from a sample)");
+
+    std::vector<int> dup_at_end = identity;
+    dup_at_end[8191] = dup_at_end[0];
+    Certificate sampled_dup =
+        evaluate_window(req, dup_at_end, 8192, 0, 0, 8192, generations);
+    check(sampled_dup.distinct_status == EvidenceStatus::Disproved,
+          "duplicate inside the sample disproves distinctness");
+
+    // Static affine proof takes precedence over sampling: with a
+    // scale-2 destination stream the sampled limit is bypassed and
+    // distinctness is proved (bounds still fully checked).
+    req.static_conflict_free = true;
+    req.index_expr_scale = 2;
+    std::vector<int> affine(8192);
+    for (int i = 0; i < 8192; ++i) affine[static_cast<std::size_t>(i)] = 2 * i;
+    Certificate stat = evaluate_window(req, affine, 16384, 0, 0, 8192,
+                                       generations);
+    check(stat.distinct_status == EvidenceStatus::Proved &&
+              stat.distinct_destinations == 8192,
+          "static affine proof establishes distinctness without sampling");
+}
+
 }  // namespace
+
+// Plan J Phase 1: memory_classes parsing (advisory gate before
+// any verification semantics land in Phase 2).
+void test_memory_classes_parsing() {
+    json doc = make_entry(1, "8899aabbccddeeff");
+    doc["requirements"]["memory"]["memory_classes"] = json::array({
+        {{"object", "idx"}, {"class", "index_stream"}},
+        {{"object", "A"}, {"class", "streaming"}},
+    });
+    const SemanticRequirements req = parse_requirements(doc);
+    check(req.memory_classes.size() == 2 &&
+              req.memory_classes[0].klass == "index_stream" &&
+              req.memory_classes[1].object == "A",
+          "memory_classes parse into req fields");
+
+    auto rejects = [&](json d, const char* label) {
+        bool threw = false;
+        try { (void)parse_requirements(d); } catch (...) { threw = true; }
+        check(threw, label);
+    };
+    {
+        json bad = make_entry(1, "8899aabbccddeeff");
+        bad["requirements"]["memory"]["memory_classes"] = json::array({
+            {{"object", "idx"}, {"class", "bogus_class"}},
+        });
+        rejects(bad, "unknown memory class rejected");
+    }
+    {
+        json bad = make_entry(1, "8899aabbccddeeff");
+        bad["requirements"]["memory"]["memory_classes"] = json::array({
+            {{"object", "A"}, {"class", "read_only_shared"}},
+        });
+        rejects(bad, "read_only_shared on output rejected");
+    }
+    {
+        json bad = make_entry(1, "8899aabbccddeeff");
+        bad["requirements"]["memory"]["memory_classes"] = json::array({
+            {{"object", "idx"}, {"class", "streaming"}},
+            {{"object", "idx"}, {"class", "persistent"}},
+        });
+        rejects(bad, "duplicate memory-class object rejected");
+    }
+    {
+        json bad = make_entry(1, "8899aabbccddeeff");
+        bad["requirements"]["memory"]["memory_classes"] = json::array({
+            {{"object", "A"},
+             {"class", "producer_consumer"},
+             {"producer_window", 2},
+             {"consumer_window", 1}},
+        });
+        rejects(bad, "producer_consumer window order rejected");
+    }
+    {
+        // Absent = legacy empty.
+        const SemanticRequirements legacy =
+            parse_requirements(make_entry(1, "8899aabbccddeeff"));
+        check(legacy.memory_classes.empty(),
+              "absent memory_classes parses as legacy empty");
+    }
+}
+
+// Scaling S2: schemaVersion negotiation (future rejected, legacy ok).
+void test_schema_version_negotiation() {
+    json future = make_entry(1, "8899aabbccddeeff");
+    future["schemaVersion"] = 99;
+    bool threw = false;
+    try { (void)parse_requirements(future); } catch (...) { threw = true; }
+    // parse_requirements is version-agnostic; the gate lives in
+    // load_requirements (file path). Exercise via temp file.
+    const std::string path = "schema_future_test.json";
+    { std::ofstream out(path); out << future.dump(); }
+    threw = false;
+    try { (void)load_requirements(path); } catch (...) { threw = true; }
+    std::remove(path.c_str());
+    check(threw, "future schemaVersion rejected at load");
+    json legacy = make_entry(1, "8899aabbccddeeff");
+    legacy.erase("schemaVersion");
+    const std::string lpath = "schema_legacy_test.json";
+    { std::ofstream out(lpath); out << legacy.dump(); }
+    bool ok = true;
+    try { (void)load_requirements(lpath); } catch (...) { ok = false; }
+    std::remove(lpath.c_str());
+    check(ok, "legacy contract without schemaVersion loads");
+}
 
 int run_stage5_tests() {
     std::cout << "Stage 5 runtime tests (V5.17)\n";
@@ -325,6 +487,9 @@ int run_stage5_tests() {
     test_lease_binding();
     test_cache_binding();
     test_signed_contracts();
+    test_sampled_evidence();
+    test_memory_classes_parsing();
+    test_schema_version_negotiation();
     check(run_formal_model() == 0, "formal lease model");
 
     if (failures == 0) {

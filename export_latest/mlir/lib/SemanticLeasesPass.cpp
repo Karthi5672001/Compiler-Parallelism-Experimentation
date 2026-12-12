@@ -17,6 +17,8 @@
 // Each recognised loop is tagged with a `semantic.region_id`
 // attribute and gets its own requirement record.
 
+#include "mlir/Config/mlir-config.h"
+#include <set>
 #include "SemanticLeases/SemanticLeasesPass.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -25,7 +27,6 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Config/mlir-config.h"
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -33,15 +34,19 @@
 #include "mlir/Pass/Pass.h"
 
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/JSON.h"
+#include <array>
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 
 #include <algorithm>
+#include <map>
+#include <cstring>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <optional>
-#include <set>
 #include <string>
 
 using namespace mlir;
@@ -385,6 +390,18 @@ struct DetectedRegion {
   // so MLIR conservatively emits a runtime obligation unless the
   // shared-base test refuses the region.
   std::string indexOutputAlias = "required";
+  // Stage-15 broadening: reduction op + delta source + masking.
+  std::string reduction = "addition";
+  std::string deltaKind = "work";  // work | constant | array
+  long long deltaConstant = 0;
+  Value deltaBaseValue;
+  std::string deltaBase;
+  bool masked = false;
+  std::string kind = "indirect_update";
+  bool wavefront = false;
+  long long waveWidth = 0;
+  long long waveMinDistance = 0;
+  std::vector<std::pair<std::string, std::string>> memoryClasses;
   std::string requirementsHash;
 };
 
@@ -420,6 +437,20 @@ std::string regionHash(const DetectedRegion &info) {
   canonical += "|wrap=00";
   canonical += "|unknown_calls=" +
                std::string(info.unknownCalls ? "true" : "false");
+  canonical += "|op=" + info.reduction + "|delta=" + info.deltaKind + ":" +
+               std::to_string(info.deltaConstant) +
+               "|masked=" + std::string(info.masked ? "1" : "0") +
+               "|kind=" + info.kind +
+               "|wave=" + std::to_string(info.waveWidth) + ":" +
+               std::to_string(info.waveMinDistance) +
+               "|mem=" + [&]() {
+                 std::string m;
+                 for (auto& kv : info.memoryClasses) {
+                   if (!m.empty()) m += ";";
+                   m += kv.first + ":" + kv.second;
+                 }
+                 return m;
+               }();
   return hex64(fnv1a64(canonical));
 }
 
@@ -582,13 +613,10 @@ bool rangesDisjoint(const StaticMemrefRange &a, const StaticMemrefRange &b) {
 // Dynamic-offset ranges (loose end): affine expressions over SSA
 // index values for subview offsets/sizes, composed through the
 // same view chain as the static analysis. Disjointness is proven
-// when the gap expression is identically zero (adjacent ranges), a
-// non-negative constant, or a non-negative combination of atoms
-// known non-negative in valid executions (a value used directly as
-// a subview size, or a memref.dim result) with a non-negative
-// constant -- sound for every assignment, no further sign
-// assumptions. Strides must still be static constants; everything
-// else bails.
+// only when the gap expression is identically zero (adjacent
+// ranges) or a non-negative constant -- both sound for every
+// assignment to the symbolic values, no sign assumptions needed.
+// Strides must still be static constants; everything else bails.
 struct AffineExpr {
   struct ValueLess {
     bool operator()(Value a, Value b) const { return a.getImpl() < b.getImpl(); }
@@ -850,30 +878,57 @@ bool matchLoop(Operation *loop, Value inductionVar,
       return WalkResult::advance();
     }
 
-    auto add = store.getValue().getDefiningOp<arith::AddIOp>();
-    if (!add || !add.getType().isInteger(64)) {
+    // Stage-15 broadening: binop/min/max RMW or gather overwrite.
+    Operation *valDef = store.getValue().getDefiningOp();
+    if (!valDef || !store.getValue().getType().isInteger(64)) {
       return WalkResult::advance();
     }
-
-    bool reloadsTarget = false;
-    for (Value operand : add.getOperands()) {
+    std::string reduction;
+    Value deltaOperand;
+    bool isOverwrite = false;
+    auto operandIsReload = [&](Value operand) {
       Operation *def = operand.getDefiningOp();
       if (!def) {
-        continue;
+        return false;
       }
       if (auto load = dyn_cast<memref::LoadOp>(def)) {
-        if (sameAddress(load.getMemref(), load.getIndices(),
-                        store.getMemref(), store.getIndices())) {
-          reloadsTarget = true;
-        }
-      } else if (auto load = dyn_cast<affine::AffineLoadOp>(def)) {
-        if (sameAddress(load.getMemref(), load.getIndices(),
-                        store.getMemref(), store.getIndices())) {
-          reloadsTarget = true;
+        return sameAddress(load.getMemref(), load.getIndices(),
+                           store.getMemref(), store.getIndices());
+      }
+      if (auto load = dyn_cast<affine::AffineLoadOp>(def)) {
+        return sameAddress(load.getMemref(), load.getIndices(),
+                           store.getMemref(), store.getIndices());
+      }
+      return false;
+    };
+    if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::MinSIOp,
+            arith::MinUIOp, arith::MaxSIOp, arith::MaxUIOp>(valDef)) {
+      reduction = isa<arith::AddIOp>(valDef)
+                      ? "addition"
+                      : isa<arith::SubIOp>(valDef)
+                            ? "subtraction"
+                            : isa<arith::XOrIOp>(valDef)
+                                  ? "xor"
+                                  : isa<arith::MinSIOp, arith::MinUIOp>(valDef)
+                                        ? "min"
+                                        : "max";
+      bool foundReload = false;
+      for (Value operand : valDef->getOperands()) {
+        if (operandIsReload(operand)) {
+          deltaOperand = operand == valDef->getOperand(0)
+                             ? valDef->getOperand(1)
+                             : valDef->getOperand(0);
+          foundReload = true;
         }
       }
-    }
-    if (!reloadsTarget) {
+      if (!foundReload) {
+        return WalkResult::advance();
+      }
+    } else if (isa<memref::LoadOp, affine::AffineLoadOp>(valDef)) {
+      reduction = "overwrite";
+      isOverwrite = true;
+      deltaOperand = store.getValue();
+    } else {
       return WalkResult::advance();
     }
 
@@ -916,6 +971,41 @@ bool matchLoop(Operation *loop, Value inductionVar,
       info.indexExpr.iv = "iv";
       info.indexExpr.form = indexExpressionForm(info.indexExpr);
       info.indexOutputAlias = alias;
+      info.reduction = reduction;
+      if (isOverwrite) {
+        info.deltaKind = "array";
+        if (auto load = dyn_cast<memref::LoadOp>(valDef)) {
+          info.deltaBaseValue = load.getMemref();
+        } else if (auto load = dyn_cast<affine::AffineLoadOp>(valDef)) {
+          info.deltaBaseValue = load.getMemref();
+        }
+      } else if (auto constant =
+                     deltaOperand.getDefiningOp<arith::ConstantOp>()) {
+        if (auto intAttr =
+                llvm::dyn_cast<IntegerAttr>(constant.getValueAttr())) {
+          info.deltaKind = "constant";
+          info.deltaConstant = intAttr.getInt();
+        }
+      } else if (auto load =
+                     deltaOperand.getDefiningOp<memref::LoadOp>()) {
+        info.deltaKind = "array";
+        info.deltaBaseValue = load.getMemref();
+      } else if (auto load =
+                     deltaOperand.getDefiningOp<affine::AffineLoadOp>()) {
+        info.deltaKind = "array";
+        info.deltaBaseValue = load.getMemref();
+      }
+      {
+        bool masked = false;
+        for (Operation *ancestor = store; ancestor && ancestor != loop;
+             ancestor = ancestor->getParentOp()) {
+          if (isa<scf::IfOp>(ancestor)) {
+            masked = true;
+            break;
+          }
+        }
+        info.masked = masked;
+      }
       info.unknownCalls = unknownCalls;
       info.tripCount = tripCount.value_or(-1);
       found = true;
@@ -936,10 +1026,14 @@ std::string requirementsJson(int regionId, const DetectedRegion &info) {
   out += "  \"region_id\": " + std::to_string(regionId) + ",\n";
   out += "  \"requirements_hash\": \"" + info.requirementsHash + "\",\n";
   out += "  \"region\": {\n";
-  out += "    \"kind\": \"indirect_update\",\n";
+  out += "    \"kind\": \"" + info.kind + "\",\n";
   out += "    \"function\": " + jsonStringOrNull(info.functionName) + ",\n";
-  out += "    \"inputs\": [" + jsonStringOrNull(info.indexBase) + ", " +
-         jsonStringOrNull(info.outputBase) + "],\n";
+  out += "    \"inputs\": [" + jsonStringOrNull(info.indexBase) + ", ";
+  out += jsonStringOrNull(info.outputBase);
+  if (info.deltaKind == "array") {
+    out += ", " + jsonStringOrNull(info.deltaBase);
+  }
+  out += "],\n";
   out += "    \"outputs\": [" + jsonStringOrNull(info.outputBase) + "],\n";
   out += "    \"trip_count\": " + std::to_string(info.tripCount) + ",\n";
   out += "    \"index_expression\": {\n";
@@ -959,17 +1053,45 @@ std::string requirementsJson(int regionId, const DetectedRegion &info) {
   out += "  \"requirements\": {\n";
   out += "    \"memory\": {\n";
   out += "      \"bounds\": \"required\",\n";
-  out += "      \"access_mode\": \"read_write\",\n";
-  out += "      \"index_output_alias\": \"" + info.indexOutputAlias + "\"\n";
+  out += "      \"access_mode\": \"" +
+         std::string(info.reduction == "overwrite" ? "write_only"
+                                                   : "read_write") +
+         "\",\n";
+  out += "      \"index_output_alias\": \"" + info.indexOutputAlias + "\"";
+  if (!info.memoryClasses.empty()) {
+    out += ",\n      \"memory_classes\": [";
+    for (std::size_t i = 0; i < info.memoryClasses.size(); ++i) {
+      if (i) out += ", ";
+      out += "{\"object\": \"" + info.memoryClasses[i].first +
+             "\", \"class\": \"" + info.memoryClasses[i].second + "\"}";
+    }
+    out += "]";
+  }
+  out += "\n";
   out += "    },\n";
   out += "    \"dependence\": {\n";
   out += "      \"conflict_free\": \"preferred\",\n";
-  out += "      \"reduction\": \"addition\",\n";
+  out += "      \"reduction\": \"" + info.reduction + "\",\n";
   out += "      \"semantics\": \"integer_modular\",\n";
   out += "      \"overflow\": {\n";
   out += "        \"no_signed_wrap\": false,\n";
   out += "        \"no_unsigned_wrap\": false\n";
-  out += "      }\n";
+  out += "      },\n";
+  out += "      \"delta\": {\"kind\": \"" + info.deltaKind + "\"";
+  if (info.deltaKind == "constant") {
+    out += ", \"constant\": " + std::to_string(info.deltaConstant);
+  }
+  out += "},\n";
+  out += "      \"value_width_bits\": 64,\n";
+  out += "      \"saturating\": false,\n";
+  out += "      \"masked\": " + std::string(info.masked ? "true" : "false");
+  if (info.wavefront) {
+    out += ",\n      \"wavefront\": {\"requested\": true, \"width\": " +
+           std::to_string(info.waveWidth) +
+           ", \"min_distance\": " + std::to_string(info.waveMinDistance) +
+           "}";
+  }
+  out += "\n";
   out += "    },\n";
   out += "    \"numerical\": {\n";
   out += "      \"mode\": \"strict\"\n";
@@ -980,7 +1102,16 @@ std::string requirementsJson(int regionId, const DetectedRegion &info) {
   out += "    }\n";
   out += "  },\n";
   out += "  \"semantic_requirements\": [\n";
-  out += "    \"preserve_integer_modular_addition\",\n";
+  out += "    \"" +
+         std::string(info.reduction == "subtraction"
+                         ? "preserve_integer_modular_subtraction"
+                         : info.reduction == "xor" ? "preserve_xor"
+                         : info.reduction == "min" ? "preserve_min"
+                         : info.reduction == "max" ? "preserve_max"
+                         : info.reduction == "overwrite"
+                               ? "preserve_overwrite"
+                               : "preserve_integer_modular_addition") +
+         "\",\n";
   out += "    \"preserve_observable_memory_behaviour\"\n";
   out += "  ],\n";
   out += "  \"plan_requirements\": [\n";
@@ -1043,6 +1174,269 @@ std::string unifiedJson(const std::vector<DetectedRegion> &regions) {
 // exactly where semantic-leases-v5_16/src/metadata.cpp reads them.
 // Records are appended in region order; the runtime selects them
 // positionally, so order is part of the contract.
+// Stage-15 producer-side signing: when SEMANTIC_LEASES_CONTRACT_KEY
+// is set in the opt environment, emitted documents (sidecar and
+// embedded records) carry an "hmac_sha256" field computed over the
+// canonical (sorted-key, compact) dump -- the same form the runtime
+// verifies (nlohmann dump()). Self-contained SHA-256/HMAC so the
+// plugin needs no extra link dependencies.
+class SlSha256 {
+public:
+  SlSha256() { reset(); }
+  void reset() {
+    state_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+              0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    bitlen_ = 0;
+    buflen_ = 0;
+  }
+  void update(const unsigned char *data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+      buf_[buflen_++] = data[i];
+      if (buflen_ == 64) {
+        transform(buf_.data());
+        bitlen_ += 512;
+        buflen_ = 0;
+      }
+    }
+  }
+  std::array<unsigned char, 32> finish() {
+    size_t i = buflen_;
+    if (buflen_ < 56) {
+      buf_[i++] = 0x80;
+      while (i < 56) buf_[i++] = 0x00;
+    } else {
+      buf_[i++] = 0x80;
+      while (i < 64) buf_[i++] = 0x00;
+      transform(buf_.data());
+      std::memset(buf_.data(), 0, 56);
+    }
+    bitlen_ += static_cast<uint64_t>(buflen_) * 8;
+    buf_[63] = static_cast<unsigned char>(bitlen_);
+    buf_[62] = static_cast<unsigned char>(bitlen_ >> 8);
+    buf_[61] = static_cast<unsigned char>(bitlen_ >> 16);
+    buf_[60] = static_cast<unsigned char>(bitlen_ >> 24);
+    buf_[59] = static_cast<unsigned char>(bitlen_ >> 32);
+    buf_[58] = static_cast<unsigned char>(bitlen_ >> 40);
+    buf_[57] = static_cast<unsigned char>(bitlen_ >> 48);
+    buf_[56] = static_cast<unsigned char>(bitlen_ >> 56);
+    transform(buf_.data());
+    std::array<unsigned char, 32> digest{};
+    for (int j = 0; j < 8; ++j) {
+      digest[4 * j] = static_cast<unsigned char>(state_[j] >> 24);
+      digest[4 * j + 1] = static_cast<unsigned char>(state_[j] >> 16);
+      digest[4 * j + 2] = static_cast<unsigned char>(state_[j] >> 8);
+      digest[4 * j + 3] = static_cast<unsigned char>(state_[j]);
+    }
+    return digest;
+  }
+
+private:
+  static uint32_t rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32 - n));
+  }
+  void transform(const unsigned char *block) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu,
+        0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u,
+        0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u,
+        0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u,
+        0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+        0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u,
+        0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u,
+        0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
+        0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    uint32_t m[64];
+    for (int i = 0, j = 0; i < 16; ++i, j += 4) {
+      m[i] = (static_cast<uint32_t>(block[j]) << 24) |
+             (static_cast<uint32_t>(block[j + 1]) << 16) |
+             (static_cast<uint32_t>(block[j + 2]) << 8) |
+             static_cast<uint32_t>(block[j + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      const uint32_t s0 = rotr(m[i - 15], 7) ^ rotr(m[i - 15], 18) ^
+                          (m[i - 15] >> 3);
+      const uint32_t s1 = rotr(m[i - 2], 17) ^ rotr(m[i - 2], 19) ^
+                          (m[i - 2] >> 10);
+      m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+    uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3],
+             e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const uint32_t ch = (e & f) ^ (~e & g);
+      const uint32_t t1 = h + s1 + ch + k[i] + m[i];
+      const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t t2 = s0 + maj;
+      h = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+    state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+    state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+  }
+  std::array<uint32_t, 8> state_{};
+  std::array<unsigned char, 64> buf_{};
+  size_t buflen_ = 0;
+  uint64_t bitlen_ = 0;
+};
+
+std::string slHmacSha256Hex(const std::string &data, const std::string &key) {
+  std::array<unsigned char, 64> keypad{};
+  if (key.size() > 64) {
+    SlSha256 hasher;
+    hasher.update(reinterpret_cast<const unsigned char *>(key.data()),
+                  key.size());
+    const auto digest = hasher.finish();
+    std::memcpy(keypad.data(), digest.data(), digest.size());
+  } else {
+    std::memcpy(keypad.data(), key.data(), key.size());
+  }
+  std::string inner;
+  inner.reserve(64 + data.size());
+  for (unsigned char byte : keypad) {
+    inner.push_back(static_cast<char>(byte ^ 0x36));
+  }
+  inner += data;
+  SlSha256 inner_hasher;
+  inner_hasher.update(reinterpret_cast<const unsigned char *>(inner.data()),
+                      inner.size());
+  const auto inner_digest = inner_hasher.finish();
+  std::string outer;
+  outer.reserve(64 + inner_digest.size());
+  for (unsigned char byte : keypad) {
+    outer.push_back(static_cast<char>(byte ^ 0x5c));
+  }
+  outer.append(reinterpret_cast<const char *>(inner_digest.data()),
+               inner_digest.size());
+  SlSha256 outer_hasher;
+  outer_hasher.update(reinterpret_cast<const unsigned char *>(outer.data()),
+                      outer.size());
+  const auto digest = outer_hasher.finish();
+  static const char *digits = "0123456789abcdef";
+  std::string out;
+  for (unsigned char byte : digest) {
+    out.push_back(digits[byte >> 4]);
+    out.push_back(digits[byte & 0x0f]);
+  }
+  return out;
+}
+
+void slCanonicalDump(const llvm::json::Value &value, std::string &out) {
+  using Kind = llvm::json::Value::Kind;
+  switch (value.kind()) {
+    case Kind::Null:
+      out += "null";
+      return;
+    case Kind::Boolean:
+      out += value.getAsBoolean().value() ? "true" : "false";
+      return;
+    case Kind::Number: {
+      if (auto integer = value.getAsInteger()) {
+        out += std::to_string(*integer);
+      } else if (auto unsignedValue = value.getAsUINT64()) {
+        out += std::to_string(*unsignedValue);
+      } else if (auto number = value.getAsNumber()) {
+        char buffer[64];
+        std::snprintf(buffer, sizeof(buffer), "%.17g", *number);
+        out += buffer;
+      }
+      return;
+    }
+    case Kind::String: {
+      out += '"';
+      for (char c : value.getAsString().value()) {
+        switch (c) {
+          case '"': out += "\\\""; break;
+          case '\\': out += "\\\\"; break;
+          case '\b': out += "\\b"; break;
+          case '\f': out += "\\f"; break;
+          case '\n': out += "\\n"; break;
+          case '\r': out += "\\r"; break;
+          case '\t': out += "\\t"; break;
+          default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+              char buffer[8];
+              std::snprintf(buffer, sizeof(buffer), "\\u%04x",
+                            static_cast<unsigned char>(c));
+              out += buffer;
+            } else {
+              out += c;
+            }
+        }
+      }
+      out += '"';
+      return;
+    }
+    case Kind::Array: {
+      out += '[';
+      bool first = true;
+      for (const llvm::json::Value &elem : *value.getAsArray()) {
+        if (!first) out += ',';
+        first = false;
+        slCanonicalDump(elem, out);
+      }
+      out += ']';
+      return;
+    }
+    case Kind::Object: {
+      const llvm::json::Object *object = value.getAsObject();
+      std::vector<std::string> keys;
+      for (const auto &entry : *object) {
+        keys.push_back(entry.first.str());
+      }
+      std::sort(keys.begin(), keys.end());
+      out += '{';
+      bool first = true;
+      for (const std::string &key : keys) {
+        if (!first) out += ',';
+        first = false;
+        std::string keyDump;
+        slCanonicalDump(llvm::json::Value(key), keyDump);
+        out += keyDump + ':';
+        slCanonicalDump(*object->get(key), out);
+      }
+      out += '}';
+      return;
+    }
+  }
+}
+
+std::string slMaybeSignJson(const std::string &text) {
+  const char *key = std::getenv("SEMANTIC_LEASES_CONTRACT_KEY");
+  if (!key || key[0] == '\0') {
+    return text;
+  }
+  auto parsed = llvm::json::parse(text);
+  if (!parsed) {
+    llvm::errs() << "indirect-update: warning: could not parse generated "
+                    "JSON for signing; emitting unsigned\n";
+    return text;
+  }
+  std::string canonical;
+  slCanonicalDump(*parsed, canonical);
+  const std::string signature = slHmacSha256Hex(canonical, key);
+  const size_t closePos = text.rfind('}');
+  if (closePos == std::string::npos) {
+    return text;
+  }
+  std::string out = text.substr(0, closePos);
+  size_t tail = out.size();
+  while (tail > 0 && (out[tail - 1] == ' ' || out[tail - 1] == '\n' ||
+                      out[tail - 1] == '\t' || out[tail - 1] == '\r')) {
+    --tail;
+  }
+  if (tail == 0 || out[tail - 1] != '{') {
+    out += ",\n  ";
+  }
+  out += "\"hmac_sha256\": \"" + signature + "\"\n";
+  out += text.substr(closePos);
+  return out;
+}
+
 void embedRecord(ModuleOp module, int regionId,
                  const std::string &requirements) {
   MLIRContext *context = module.getContext();
@@ -1056,9 +1450,10 @@ void embedRecord(ModuleOp module, int regionId,
       record.push_back(static_cast<char>((value >> (8 * byte)) & 0xff));
     }
   };
+  const std::string signedRequirements = slMaybeSignJson(requirements);
   appendU32(1);  // metadata version
-  appendU32(static_cast<std::uint32_t>(requirements.size()));
-  record += requirements;
+  appendU32(static_cast<std::uint32_t>(signedRequirements.size()));
+  record += signedRequirements;
 
   // Section follows the module target triple when present, else the
   // host triple (matching the LLVM pass's Mach-O/ELF choice).
@@ -1080,6 +1475,11 @@ void embedRecord(ModuleOp module, int regionId,
       LLVM::LLVMArrayType::get(elementType, record.size());
   const std::string globalName =
       "__semantic_leases_region_" + std::to_string(regionId);
+// Some MLIR packages (e.g. LLVM 20.1.8) do not define
+// MLIR_VERSION_MAJOR in mlir-config.h; MLIR majors track LLVM majors.
+#if !defined(MLIR_VERSION_MAJOR) && defined(LLVM_VERSION_MAJOR)
+#define MLIR_VERSION_MAJOR LLVM_VERSION_MAJOR
+#endif
 #if MLIR_VERSION_MAJOR >= 23
   LLVM::GlobalOp::create(
       builder, module.getLoc(), arrayType,
@@ -1093,11 +1493,25 @@ void embedRecord(ModuleOp module, int regionId,
       /*comdat=*/nullptr, /*dbg_exprs=*/nullptr,
       LLVM::Visibility::Default,
       /*target_specific_attrs=*/nullptr);
+#elif MLIR_VERSION_MAJOR >= 20
+  // MLIR 20-22: externally_initialized exists, but there is no
+  // unified Op::create / target_specific_attrs yet; use the
+  // generated build() overload through OpBuilder::create.
+  builder.create<LLVM::GlobalOp>(
+      module.getLoc(), arrayType,
+      /*constant=*/true, globalName,
+      LLVM::Linkage::External,
+      /*dso_local=*/false, /*thread_local=*/false,
+      /*externally_initialized=*/false, builder.getStringAttr(record),
+      builder.getI64IntegerAttr(1),
+      /*addr_space=*/0u,
+      /*unnamed_addr=*/nullptr, builder.getStringAttr(section),
+      /*comdat=*/nullptr, /*dbg_expr=*/nullptr,
+      LLVM::Visibility::Default);
 #else
   // Older MLIR (e.g. distro MLIR 18 on Ubuntu 24.04): no unified
-  // Op::create with the newer GlobalOp signature (externally_initialized
-  // and target_specific_attrs do not exist yet); use the generated
-  // build() overload through OpBuilder::create instead.
+  // Op::create and no externally_initialized attribute yet; use the
+  // generated build() overload through OpBuilder::create instead.
   builder.create<LLVM::GlobalOp>(
       module.getLoc(), arrayType,
       /*constant=*/true, globalName,
@@ -1110,6 +1524,176 @@ void embedRecord(ModuleOp module, int regionId,
       /*comdat=*/nullptr, /*dbg_expr=*/nullptr,
       LLVM::Visibility::Default);
 #endif
+}
+
+
+// ---- Plan B Phase 2 (MLIR): wavefront nest detection ----
+// Heuristic emission; runtime verification is authoritative.
+bool mlirConstInt(Value v, long long &out) {
+  auto *def = v.getDefiningOp();
+  if (!def) return false;
+  if (auto c = dyn_cast<arith::ConstantOp>(def)) {
+    if (auto i = dyn_cast<IntegerAttr>(c.getValue())) {
+      out = i.getInt();
+      return true;
+    }
+  }
+  return false;
+}
+
+Value mlirStripIndex(Value v) {
+  while (auto *def = v.getDefiningOp()) {
+    if (auto cast = dyn_cast<arith::IndexCastOp>(def)) {
+      v = def->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return v;
+}
+
+// v == iv + k  (k in [-inf,inf], checked by caller)
+bool mlirDecompIndex(Value v, Value iv, long long &k) {
+  v = mlirStripIndex(v);
+  if (v == iv) { k = 0; return true; }
+  auto *def = v.getDefiningOp();
+  if (!def) return false;
+  long long c = 0;
+  if (auto add = dyn_cast<arith::AddIOp>(def)) {
+    Value a = mlirStripIndex(add.getLhs());
+    Value b = mlirStripIndex(add.getRhs());
+    if (a == iv && mlirConstInt(b, c)) { k = c; return true; }
+    if (b == iv && mlirConstInt(a, c)) { k = c; return true; }
+    return false;
+  }
+  if (auto sub = dyn_cast<arith::SubIOp>(def)) {
+    Value a = mlirStripIndex(sub.getLhs());
+    Value b = mlirStripIndex(sub.getRhs());
+    if (a == iv && mlirConstInt(b, c)) { k = -c; return true; }
+    return false;
+  }
+  return false;
+}
+
+Value mlirMemrefRoot(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    auto sub = dyn_cast<memref::SubViewOp>(def);
+    if (!sub) break;
+    v = sub.getSource();
+  }
+  return v;
+}
+
+std::optional<long long> mlirLoopTrip(Operation *op) {
+  if (auto aff = dyn_cast<affine::AffineForOp>(op))
+    return affineTripCount(aff);
+  if (auto scf = dyn_cast<scf::ForOp>(op)) {
+    long long lb = 0, ub = 0, step = 1;
+    if (!mlirConstInt(scf.getLowerBound(), lb) ||
+        !mlirConstInt(scf.getUpperBound(), ub) ||
+        !mlirConstInt(scf.getStep(), step) || step <= 0)
+      return std::nullopt;
+    return (ub - lb + step - 1) / step;
+  }
+  return std::nullopt;
+}
+
+Value mlirInductionVar(Operation *op) {
+  if (auto aff = dyn_cast<affine::AffineForOp>(op))
+    return aff.getInductionVar();
+  if (auto scf = dyn_cast<scf::ForOp>(op)) return scf.getInductionVar();
+  return Value();
+}
+
+void detectWavefrontMLIR(func::FuncOp function,
+                         std::vector<DetectedRegion> &regions) {
+  function.walk([&](Operation *op) {
+    if (!isa<scf::ForOp, affine::AffineForOp>(op)) return WalkResult::advance();
+    // Exactly one nested loop level below this loop.
+    std::vector<Operation *> inners;
+    op->walk([&](Operation *o) -> WalkResult {
+      if (o != op && isa<scf::ForOp, affine::AffineForOp>(o)) {
+        inners.push_back(o);
+        return WalkResult::skip();
+      }
+      return WalkResult::advance();
+    });
+    if (inners.size() != 1) return WalkResult::advance();
+    Operation *inner = inners[0];
+    bool deeper = false;
+    inner->walk([&](Operation *o) {
+      if (o != inner && isa<scf::ForOp, affine::AffineForOp>(o)) deeper = true;
+    });
+    if (deeper) return WalkResult::advance();
+    auto tripI = mlirLoopTrip(inner);
+    if (!tripI || *tripI <= 1) return WalkResult::advance();
+    Value ivo = mlirInductionVar(op);
+    Value ivi = mlirInductionVar(inner);
+    if (!ivo || !ivi) return WalkResult::advance();
+    bool hasCall = false;
+    op->walk([&](Operation *o) {
+      if (isa<func::CallOp, func::CallIndirectOp>(o)) hasCall = true;
+    });
+    if (hasCall) return WalkResult::advance();
+
+    struct Acc { long long dO, dI; bool w; };
+    std::vector<Acc> acc;
+    Value base;
+    bool bail = false;
+    inner->walk([&](Operation *o) {
+      if (bail) return;
+      Value mem;
+      bool isW = false;
+      Type et;
+      SmallVector<Value> indices;
+      if (auto ld = dyn_cast<memref::LoadOp>(o)) {
+        mem = ld.getMemref(); et = ld.getType(); indices = ld.getIndices();
+      } else if (auto st = dyn_cast<memref::StoreOp>(o)) {
+        mem = st.getMemref(); et = st.getValue().getType();
+        isW = true; indices = st.getIndices();
+      } else return;
+      if (!et.isInteger(32) && !et.isInteger(64)) { bail = true; return; }
+      if (indices.size() != 2) { bail = true; return; }
+      long long k0 = 0, k1 = 0;
+      if (!mlirDecompIndex(indices[0], ivo, k0) ||
+          !mlirDecompIndex(indices[1], ivi, k1)) { bail = true; return; }
+      if (k0 < -1 || k0 > 1 || k1 < -1 || k1 > 1) { bail = true; return; }
+      Value root = mlirMemrefRoot(mem);
+      if (!base) base = root;
+      else if (root != base) { bail = true; return; }
+      acc.push_back(Acc{k0, k1, isW});
+    });
+    if (bail || acc.empty()) return WalkResult::advance();
+    bool hasR = false, hasW = false;
+    for (auto &a : acc) { hasR |= !a.w; hasW |= a.w; }
+    if (!hasR || !hasW) return WalkResult::advance();
+    bool carried = false;
+    for (auto &src : acc) for (auto &snk : acc) {
+      if (src.w == snk.w) continue;
+      const long long dO = src.dO - snk.dO;
+      const long long dI = src.dI - snk.dI;
+      const bool lexPos = dO > 0 || (dO == 0 && dI > 0);
+      if (!lexPos) continue;
+      carried = true;
+      if (dO + dI < 1) return WalkResult::advance();
+    }
+    if (!carried) return WalkResult::advance();
+    for (auto &r : regions)
+      if (r.wavefront && r.outputBaseValue == base) return WalkResult::advance();
+    DetectedRegion info;
+    info.loop = op;
+    info.indexBaseValue = base;
+    info.outputBaseValue = base;
+    info.kind = "wavefront_direct";
+    info.wavefront = true;
+    info.waveWidth = *tripI;
+    info.waveMinDistance = 1;
+    if (auto tripO = mlirLoopTrip(op))
+      info.tripCount = *tripO * *tripI;
+    info.functionName = function.getSymName().str();
+    regions.push_back(info);
+    return WalkResult::advance();
+  });
 }
 
 struct SemanticLeasesPass
@@ -1148,11 +1732,45 @@ struct SemanticLeasesPass
         consider(loop, loop.getInductionVar(), affineTripCount(loop));
       });
 
+      detectWavefrontMLIR(function, functionRegions);
+
       // Resolve real buffer names from the SSA values matched above.
       AsmState asmState(function);
       for (DetectedRegion &info : functionRegions) {
         info.indexBase = valueName(info.indexBaseValue, asmState);
+        if (info.deltaBaseValue) {
+          info.deltaBase = valueName(info.deltaBaseValue, asmState);
+        }
         info.outputBase = valueName(info.outputBaseValue, asmState);
+        {
+          // Plan J Phase 3 (MLIR): classify function arguments by
+          // store targets (memref.store roots).
+          std::set<void*> written;
+          function.walk([&](memref::StoreOp store) {
+            Value mem = store.getMemref();
+            while (Operation* def = mem.getDefiningOp()) {
+              auto sub = dyn_cast<memref::SubViewOp>(def);
+              if (!sub) break;
+              mem = sub.getSource();
+            }
+            written.insert(mem.getAsOpaquePointer());
+          });
+          for (Value arg : function.getArguments()) {
+            const std::string name = valueName(arg, asmState);
+            if (name.empty() || name == "%null" || arg == info.indexBaseValue) {
+              if (arg == info.indexBaseValue)
+                info.memoryClasses.emplace_back(name, "index_stream");
+              continue;
+            }
+            if (arg == info.outputBaseValue) {
+              info.memoryClasses.emplace_back(name, "streaming");
+            } else if (!written.count(arg.getAsOpaquePointer())) {
+              info.memoryClasses.emplace_back(name, "read_only_shared");
+            } else {
+              info.memoryClasses.emplace_back(name, "persistent");
+            }
+          }
+        }
         // Identity is derived only after the function and buffer names
         // are resolved, so two textually identical regions in different
         // functions do not share a hash by accident.
@@ -1189,7 +1807,7 @@ struct SemanticLeasesPass
     const char *env = std::getenv("SEMANTIC_LEASES_MLIR_OUT");
     const std::string path = env ? env : "contract_from_mlir.json";
 
-    const std::string document = unifiedJson(regions);
+    const std::string document = slMaybeSignJson(unifiedJson(regions));
     if (path == "-") {
       llvm::outs() << "semantic-leases: regions=" << count << "\n";
       llvm::outs() << document;

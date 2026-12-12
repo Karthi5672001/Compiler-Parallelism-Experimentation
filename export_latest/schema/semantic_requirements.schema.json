@@ -4,7 +4,10 @@
   "title": "SemanticLeasesRequirements",
   "description": "Canonical contract emitted by both the LLVM and MLIR Semantic Leases frontends. One document per compilation; `regions` lists every recognized region (possibly empty). The first region's fields are duplicated at top level as a V5.16 compatibility view. Keys are snake_case.",
   "type": "object",
-  "required": ["schemaVersion", "regions"],
+  "required": [
+    "schemaVersion",
+    "regions"
+  ],
   "additionalProperties": false,
   "properties": {
     "schemaVersion": {
@@ -13,20 +16,43 @@
     },
     "producer": {
       "type": "string",
-      "enum": ["llvm", "mlir"]
+      "enum": [
+        "llvm",
+        "mlir"
+      ]
     },
     "regions": {
       "type": "array",
-      "items": { "$ref": "#/$defs/RegionEntry" }
+      "items": {
+        "$ref": "#/$defs/RegionEntry"
+      }
     },
-    "region_id": { "type": "integer", "minimum": 1 },
-    "requirements_hash": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
-    "region": { "$ref": "#/$defs/Region" },
-    "requirements": { "$ref": "#/$defs/Requirements" },
-    "semantic_requirements": { "$ref": "#/$defs/SemanticRequirements" },
-    "plan_requirements": { "$ref": "#/$defs/PlanRequirements" },
-    "evidence": { "$ref": "#/$defs/Evidence" },
-    "scheduling_policy": { "$ref": "#/$defs/SchedulingPolicy" }
+    "region_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "requirements_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "region": {
+      "$ref": "#/$defs/Region"
+    },
+    "requirements": {
+      "$ref": "#/$defs/Requirements"
+    },
+    "semantic_requirements": {
+      "$ref": "#/$defs/SemanticRequirements"
+    },
+    "plan_requirements": {
+      "$ref": "#/$defs/PlanRequirements"
+    },
+    "evidence": {
+      "$ref": "#/$defs/Evidence"
+    },
+    "scheduling_policy": {
+      "$ref": "#/$defs/SchedulingPolicy"
+    }
   },
   "$defs": {
     "RegionEntry": {
@@ -41,103 +67,337 @@
       ],
       "additionalProperties": false,
       "properties": {
-        "region_id": { "type": "integer", "minimum": 1 },
-        "requirements_hash": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
-        "region": { "$ref": "#/$defs/Region" },
-        "requirements": { "$ref": "#/$defs/Requirements" },
-        "semantic_requirements": { "$ref": "#/$defs/SemanticRequirements" },
-        "plan_requirements": { "$ref": "#/$defs/PlanRequirements" },
-        "evidence": { "$ref": "#/$defs/Evidence" },
-        "scheduling_policy": { "$ref": "#/$defs/SchedulingPolicy" }
+        "region_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "requirements_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        },
+        "region": {
+          "$ref": "#/$defs/Region"
+        },
+        "requirements": {
+          "$ref": "#/$defs/Requirements"
+        },
+        "semantic_requirements": {
+          "$ref": "#/$defs/SemanticRequirements"
+        },
+        "plan_requirements": {
+          "$ref": "#/$defs/PlanRequirements"
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "scheduling_policy": {
+          "$ref": "#/$defs/SchedulingPolicy"
+        }
       }
     },
     "Region": {
       "type": "object",
-      "required": ["kind", "function", "inputs", "outputs", "trip_count", "index_expression"],
+      "required": [
+        "kind",
+        "function",
+        "inputs",
+        "outputs",
+        "trip_count",
+        "index_expression"
+      ],
       "additionalProperties": false,
       "properties": {
-        "kind": { "type": "string", "enum": ["indirect_update"] },
-        "function": { "type": ["string", "null"] },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "indirect_update",
+            "wavefront_direct"
+          ]
+        },
+        "function": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "inputs": {
           "type": "array",
-          "items": { "type": ["string", "null"] }
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         },
         "outputs": {
           "type": "array",
-          "items": { "type": ["string", "null"] }
+          "items": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         },
         "trip_count": {
           "type": "integer",
           "minimum": -1,
           "description": "-1 = unknown/dynamic, 0 = provably empty, >0 = constant."
         },
-        "index_expression": { "$ref": "#/$defs/IndexExpression" }
+        "index_expression": {
+          "$ref": "#/$defs/IndexExpression"
+        }
       }
     },
     "IndexExpression": {
       "type": "object",
-      "required": ["kind"],
+      "required": [
+        "kind"
+      ],
       "additionalProperties": false,
       "properties": {
-        "kind": { "type": "string", "enum": ["offset", "scaled", "affine", "unknown"] },
-        "iv": { "type": "string" },
-        "form": { "type": "string" },
-        "scale": { "type": "integer" },
-        "offset": { "type": "integer" }
+        "kind": {
+          "type": "string",
+          "enum": [
+            "offset",
+            "scaled",
+            "affine",
+            "unknown"
+          ]
+        },
+        "iv": {
+          "type": "string"
+        },
+        "form": {
+          "type": "string"
+        },
+        "scale": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        }
       }
     },
     "Requirements": {
       "type": "object",
-      "required": ["memory", "dependence", "numerical", "effects"],
+      "required": [
+        "memory",
+        "dependence",
+        "numerical",
+        "effects"
+      ],
       "additionalProperties": false,
       "properties": {
         "memory": {
           "type": "object",
-          "required": ["bounds", "access_mode", "index_output_alias"],
+          "required": [
+            "bounds",
+            "access_mode",
+            "index_output_alias"
+          ],
           "additionalProperties": false,
           "properties": {
-            "bounds": { "type": "string", "enum": ["required"] },
-            "access_mode": { "type": "string", "enum": ["read_write"] },
+            "bounds": {
+              "type": "string",
+              "enum": [
+                "required"
+              ]
+            },
+            "access_mode": {
+              "type": "string",
+              "enum": [
+                "read_write",
+                "write_only"
+              ]
+            },
             "index_output_alias": {
               "type": "string",
-              "enum": ["proved_disjoint", "required"],
+              "enum": [
+                "proved_disjoint",
+                "required"
+              ],
               "description": "proved_disjoint = NoAlias established statically; required = runtime must verify the actual buffers do not overlap."
+            },
+            "memory_classes": {
+              "type": "array",
+              "description": "Plan J: per-object semantic classes. Correctness-bearing classes (read_only_shared, thread_private, producer_consumer) are runtime-verified before use; streaming/persistent/index_stream are advisory policy only. Absent = legacy.",
+              "items": {
+                "type": "object",
+                "required": [
+                  "object",
+                  "class"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "object": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "class": {
+                    "type": "string",
+                    "enum": [
+                      "read_only_shared",
+                      "thread_private",
+                      "producer_consumer",
+                      "streaming",
+                      "persistent",
+                      "index_stream"
+                    ]
+                  },
+                  "producer_window": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "consumer_window": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
             }
           }
         },
         "dependence": {
           "type": "object",
-          "required": ["conflict_free", "reduction", "semantics", "overflow"],
+          "required": [
+            "conflict_free",
+            "reduction",
+            "semantics",
+            "overflow"
+          ],
           "additionalProperties": false,
           "properties": {
-            "conflict_free": { "type": "string", "enum": ["preferred", "required"] },
-            "reduction": { "type": "string", "enum": ["addition"] },
-            "semantics": { "type": "string", "enum": ["integer_modular"] },
+            "conflict_free": {
+              "type": "string",
+              "enum": [
+                "preferred",
+                "required"
+              ]
+            },
+            "reduction": {
+              "type": "string",
+              "enum": [
+                "addition",
+                "subtraction",
+                "xor",
+                "min",
+                "max",
+                "overwrite"
+              ]
+            },
+            "semantics": {
+              "type": "string",
+              "enum": [
+                "integer_modular",
+                "floating_point_strict",
+                "floating_point_relaxed"
+              ]
+            },
             "overflow": {
               "type": "object",
-              "required": ["no_signed_wrap", "no_unsigned_wrap"],
+              "required": [
+                "no_signed_wrap",
+                "no_unsigned_wrap"
+              ],
               "additionalProperties": false,
               "properties": {
-                "no_signed_wrap": { "type": "boolean" },
-                "no_unsigned_wrap": { "type": "boolean" }
+                "no_signed_wrap": {
+                  "type": "boolean"
+                },
+                "no_unsigned_wrap": {
+                  "type": "boolean"
+                }
               }
+            },
+            "delta": {
+              "type": "object",
+              "required": [
+                "kind"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "work",
+                    "constant",
+                    "array"
+                  ]
+                },
+                "constant": {
+                  "type": "integer"
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "kind": {
+                        "const": "constant"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "constant"
+                    ]
+                  }
+                }
+              ],
+              "description": "Delta source: work(i) recomputed, a constant, or a per-iteration array."
+            },
+            "value_width_bits": {
+              "type": "integer",
+              "enum": [
+                8,
+                16,
+                32,
+                64
+              ]
+            },
+            "saturating": {
+              "type": "boolean"
+            },
+            "masked": {
+              "type": "boolean"
+            },
+            "static_conflict_free": {
+              "type": "boolean"
+            },
+            "row_width": {
+              "type": "integer",
+              "minimum": 1
             }
           }
         },
         "numerical": {
           "type": "object",
-          "required": ["mode"],
+          "required": [
+            "mode"
+          ],
           "additionalProperties": false,
           "properties": {
-            "mode": { "type": "string", "enum": ["strict"] }
+            "mode": {
+              "type": "string",
+              "enum": [
+                "strict"
+              ]
+            }
           }
         },
         "effects": {
           "type": "object",
-          "required": ["unknown_calls"],
+          "required": [
+            "unknown_calls"
+          ],
           "additionalProperties": false,
           "properties": {
-            "unknown_calls": { "type": "boolean" }
+            "unknown_calls": {
+              "type": "boolean"
+            }
           }
         }
       }
@@ -148,7 +408,12 @@
         "type": "string",
         "enum": [
           "preserve_integer_modular_addition",
-          "preserve_observable_memory_behaviour"
+          "preserve_observable_memory_behaviour",
+          "preserve_integer_modular_subtraction",
+          "preserve_xor",
+          "preserve_min",
+          "preserve_max",
+          "preserve_overwrite"
         ]
       }
     },
@@ -165,21 +430,45 @@
     },
     "Evidence": {
       "type": "object",
-      "required": ["window_size", "max_inspected_elements", "max_certificate_bytes"],
+      "required": [
+        "window_size",
+        "max_inspected_elements",
+        "max_certificate_bytes"
+      ],
       "additionalProperties": false,
       "properties": {
-        "window_size": { "type": "integer", "minimum": 1 },
-        "max_inspected_elements": { "type": "integer", "minimum": 1 },
-        "max_certificate_bytes": { "type": "integer", "minimum": 1 }
+        "window_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_inspected_elements": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_certificate_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "SchedulingPolicy": {
       "type": "object",
-      "required": ["minimum_parallel_iterations", "fallback"],
+      "required": [
+        "minimum_parallel_iterations",
+        "fallback"
+      ],
       "additionalProperties": false,
       "properties": {
-        "minimum_parallel_iterations": { "type": "integer", "minimum": 0 },
-        "fallback": { "type": "string", "enum": ["sequential"] }
+        "minimum_parallel_iterations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fallback": {
+          "type": "string",
+          "enum": [
+            "sequential"
+          ]
+        }
       }
     }
   }

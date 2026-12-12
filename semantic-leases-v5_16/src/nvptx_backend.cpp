@@ -323,7 +323,15 @@ const char* kNvptxKernelSource = R"PTX(
     .param .u32 p_count,
     .param .u32 p_begin,
     .param .u64 p_dest_min,
-    .param .u64 p_span)
+    .param .u64 p_span,
+    .param .u64 p_deltas,
+    .param .u64 p_predicate,
+    .param .u32 p_delta_kind,
+    .param .u64 p_delta_const,
+    .param .u32 p_op,
+    .param .u32 p_saturating,
+    .param .u32 p_row_width,
+    .param .u64 p_mask)
 {
     .reg .u32 %r_tid;
     .reg .u32 %r_cta;
@@ -336,28 +344,46 @@ const char* kNvptxKernelSource = R"PTX(
     .reg .u32 %r_twenty;
     .reg .u32 %r_k;
     .reg .u32 %r_shift;
+    .reg .u32 %r_row;
+    .reg .u32 %r_iter;
+    .reg .u32 %r_lane;
+    .reg .b8 %r_pv8;
+    .reg .u32 %r_pv;
     .reg .s32 %r_idx_s;
     .reg .u64 %r_index_base;
     .reg .u64 %r_output_base;
+    .reg .u64 %r_deltas;
+    .reg .u64 %r_predicate;
     .reg .u64 %r_dest_min;
     .reg .u64 %r_span;
     .reg .u64 %r_gid64;
+    .reg .u64 %r_total;
+    .reg .u64 %r_row64;
+    .reg .u64 %r_iter64;
+    .reg .u64 %r_lane64;
     .reg .u64 %r_four;
     .reg .u64 %r_off;
     .reg .u64 %r_idx64;
+    .reg .u64 %r_dest;
     .reg .u64 %r_local;
     .reg .u64 %r_i;
     .reg .u64 %r_x;
     .reg .u64 %r_tmp;
     .reg .u64 %r_delta;
+    .reg .u64 %r_cur;
+    .reg .u64 %r_res;
     .reg .u64 %r_eight;
-    .reg .u64 %r_addr_off;
     .reg .u64 %r_addr;
-    .reg .u64 %r_old;
     .reg .u64 %r_mul;
     .reg .u64 %r_add;
-    .reg .u64 %r_mask;
+    .reg .u64 %r_mask1023;
+    .reg .u64 %r_wmask;
+    .reg .u32 %r_kind;
+    .reg .u64 %r_dconst;
+    .reg .u32 %r_op;
+    .reg .u32 %r_sat;
     .reg .pred %r_pred;
+    .reg .pred %r_pred2;
 
     mov.u32 %r_tid, %tid.x;
     mov.u32 %r_cta, %ctaid.x;
@@ -365,7 +391,24 @@ const char* kNvptxKernelSource = R"PTX(
     mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
 
     ld.param.u32 %r_count, [p_count];
-    setp.ge.u32 %r_pred, %r_gid, %r_count;
+    ld.param.u32 %r_row, [p_row_width];
+    cvt.u64.u32 %r_gid64, %r_gid;
+    cvt.u64.u32 %r_total, %r_count;
+    cvt.u64.u32 %r_row64, %r_row;
+    mul.lo.u64 %r_total, %r_total, %r_row64;
+    setp.ge.u64 %r_pred, %r_gid64, %r_total;
+    @%r_pred bra DONE;
+
+    div.u32 %r_iter, %r_gid, %r_row;
+    rem.u32 %r_lane, %r_gid, %r_row;
+
+    ld.param.u64 %r_predicate, [p_predicate];
+    cvt.u64.u32 %r_iter64, %r_iter;
+    mov.u64 %r_tmp, 1;
+    add.u64 %r_addr, %r_predicate, %r_iter64;
+    ld.global.b8 %r_pv8, [%r_addr];
+    cvt.u32.u8 %r_pv, %r_pv8;
+    setp.eq.u32 %r_pred, %r_pv, 0;
     @%r_pred bra DONE;
 
     ld.param.u64 %r_index_base, [p_index];
@@ -374,24 +417,45 @@ const char* kNvptxKernelSource = R"PTX(
     ld.param.u32 %r_scale, [p_work_scale];
     ld.param.u64 %r_dest_min, [p_dest_min];
     ld.param.u64 %r_span, [p_span];
+    ld.param.u64 %r_deltas, [p_deltas];
+    ld.param.u32 %r_kind, [p_delta_kind];
+    ld.param.u64 %r_dconst, [p_delta_const];
+    ld.param.u32 %r_op, [p_op];
+    ld.param.u32 %r_sat, [p_saturating];
+    ld.param.u64 %r_wmask, [p_mask];
 
-    cvt.u64.u32 %r_gid64, %r_gid;
     mov.u64 %r_four, 4;
-    mul.lo.u64 %r_off, %r_gid64, %r_four;
+    mul.lo.u64 %r_off, %r_iter64, %r_four;
     add.u64 %r_off, %r_off, %r_index_base;
     ld.global.s32 %r_idx_s, [%r_off];
     cvt.u64.s32 %r_idx64, %r_idx_s;
-    sub.u64 %r_local, %r_idx64, %r_dest_min;
+    mul.lo.u64 %r_dest, %r_idx64, %r_row64;
+    cvt.u64.u32 %r_lane64, %r_lane;
+    add.u64 %r_dest, %r_dest, %r_lane64;
+    sub.u64 %r_local, %r_dest, %r_dest_min;
     setp.ge.u64 %r_pred, %r_local, %r_span;
     @%r_pred bra DONE;
 
+    setp.eq.u32 %r_pred, %r_kind, 0;
+    @%r_pred bra DELTA_WORK;
+    setp.eq.u32 %r_pred, %r_kind, 1;
+    @%r_pred bra DELTA_CONST;
+    mov.u64 %r_eight, 8;
+    mul.lo.u64 %r_addr, %r_gid64, %r_eight;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.u64 %r_delta, [%r_addr];
+    bra DELTA_DONE;
+DELTA_CONST:
+    mov.u64 %r_delta, %r_dconst;
+    bra DELTA_DONE;
+DELTA_WORK:
     cvt.u64.u32 %r_i, %r_begin;
-    add.u64 %r_i, %r_i, %r_gid64;
+    add.u64 %r_i, %r_i, %r_iter64;
     add.u64 %r_x, %r_i, 1;
     mov.u64 %r_mul, 1664525;
     mov.u64 %r_add, 1013904223;
     mov.u32 %r_shift, 13;
-    mov.u64 %r_mask, 1023;
+    mov.u64 %r_mask1023, 1023;
     mov.u32 %r_twenty, 20;
     mul.lo.u32 %r_iters, %r_scale, %r_twenty;
     mov.u32 %r_k, 0;
@@ -405,23 +469,60 @@ WORK_LOOP:
     add.u32 %r_k, %r_k, 1;
     bra WORK_LOOP;
 WORK_DONE:
-    and.b64 %r_delta, %r_x, %r_mask;
+    and.b64 %r_delta, %r_x, %r_mask1023;
+DELTA_DONE:
 
     mov.u64 %r_eight, 8;
-    mul.lo.u64 %r_addr_off, %r_local, %r_eight;
-    add.u64 %r_addr, %r_output_base, %r_addr_off;
-    ld.global.u64 %r_old, [%r_addr];
-    add.u64 %r_old, %r_old, %r_delta;
-    st.global.u64 [%r_addr], %r_old;
+    mul.lo.u64 %r_off, %r_local, %r_eight;
+    add.u64 %r_addr, %r_output_base, %r_off;
+    ld.global.u64 %r_cur, [%r_addr];
+    mov.u64 %r_res, %r_cur;
+    setp.eq.u32 %r_pred, %r_op, 0;
+    @%r_pred bra APPLY_ADD;
+    setp.eq.u32 %r_pred, %r_op, 1;
+    @%r_pred bra APPLY_SUB;
+    setp.eq.u32 %r_pred, %r_op, 2;
+    @%r_pred bra APPLY_XOR;
+    setp.eq.u32 %r_pred, %r_op, 3;
+    @%r_pred bra APPLY_MIN;
+    setp.eq.u32 %r_pred, %r_op, 4;
+    @%r_pred bra APPLY_MAX;
+    mov.u64 %r_res, %r_delta;
+    bra APPLY_DONE;
+APPLY_ADD:
+    add.u64 %r_res, %r_cur, %r_delta;
+    sub.u64 %r_tmp, %r_wmask, %r_cur;
+    setp.lt.u64 %r_pred, %r_tmp, %r_delta;
+    @!%r_pred bra APPLY_DONE;
+    setp.eq.u32 %r_pred, %r_sat, 0;
+    @%r_pred bra APPLY_DONE;
+    mov.u64 %r_res, %r_wmask;
+    bra APPLY_DONE;
+APPLY_SUB:
+    sub.u64 %r_res, %r_cur, %r_delta;
+    setp.eq.u32 %r_pred, %r_sat, 0;
+    @%r_pred bra APPLY_DONE;
+    setp.le.u64 %r_pred, %r_cur, %r_delta;
+    @!%r_pred bra APPLY_DONE;
+    mov.u64 %r_res, 0;
+    bra APPLY_DONE;
+APPLY_XOR:
+    xor.b64 %r_res, %r_cur, %r_delta;
+    bra APPLY_DONE;
+APPLY_MIN:
+    min.u64 %r_res, %r_cur, %r_delta;
+    bra APPLY_DONE;
+APPLY_MAX:
+    max.u64 %r_res, %r_cur, %r_delta;
+APPLY_DONE:
+    and.b64 %r_res, %r_res, %r_wmask;
+    st.global.u64 [%r_addr], %r_res;
 
 DONE:
     griddepcontrol.launch_dependents;
     ret;
 }
 
-// Integer-atomic variant: identical addressing and work(), but the
-// update is a single device atomic add. Exact modulo 2^64 for
-// integer-modular addition regardless of interleaving.
 .visible .entry sl_indirect_add_atomic(
     .param .u64 p_output,
     .param .u64 p_index,
@@ -429,7 +530,15 @@ DONE:
     .param .u32 p_count,
     .param .u32 p_begin,
     .param .u64 p_dest_min,
-    .param .u64 p_span)
+    .param .u64 p_span,
+    .param .u64 p_deltas,
+    .param .u64 p_predicate,
+    .param .u32 p_delta_kind,
+    .param .u64 p_delta_const,
+    .param .u32 p_op,
+    .param .u32 p_saturating,
+    .param .u32 p_row_width,
+    .param .u64 p_mask)
 {
     .reg .u32 %r_tid;
     .reg .u32 %r_cta;
@@ -442,27 +551,41 @@ DONE:
     .reg .u32 %r_twenty;
     .reg .u32 %r_k;
     .reg .u32 %r_shift;
+    .reg .u32 %r_row;
+    .reg .u32 %r_iter;
+    .reg .u32 %r_lane;
+    .reg .b8 %r_pv8;
+    .reg .u32 %r_pv;
     .reg .s32 %r_idx_s;
     .reg .u64 %r_index_base;
     .reg .u64 %r_output_base;
+    .reg .u64 %r_deltas;
+    .reg .u64 %r_predicate;
     .reg .u64 %r_dest_min;
     .reg .u64 %r_span;
     .reg .u64 %r_gid64;
+    .reg .u64 %r_total;
+    .reg .u64 %r_row64;
+    .reg .u64 %r_iter64;
+    .reg .u64 %r_lane64;
     .reg .u64 %r_four;
     .reg .u64 %r_off;
     .reg .u64 %r_idx64;
+    .reg .u64 %r_dest;
     .reg .u64 %r_local;
     .reg .u64 %r_i;
     .reg .u64 %r_x;
     .reg .u64 %r_tmp;
     .reg .u64 %r_delta;
     .reg .u64 %r_eight;
-    .reg .u64 %r_addr_off;
     .reg .u64 %r_addr;
     .reg .u64 %r_old;
     .reg .u64 %r_mul;
     .reg .u64 %r_add;
-    .reg .u64 %r_mask;
+    .reg .u64 %r_mask1023;
+    .reg .u32 %r_kind;
+    .reg .u64 %r_dconst;
+    .reg .u32 %r_op;
     .reg .pred %r_pred;
 
     mov.u32 %r_tid, %tid.x;
@@ -471,7 +594,23 @@ DONE:
     mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
 
     ld.param.u32 %r_count, [p_count];
-    setp.ge.u32 %r_pred, %r_gid, %r_count;
+    ld.param.u32 %r_row, [p_row_width];
+    cvt.u64.u32 %r_gid64, %r_gid;
+    cvt.u64.u32 %r_total, %r_count;
+    cvt.u64.u32 %r_row64, %r_row;
+    mul.lo.u64 %r_total, %r_total, %r_row64;
+    setp.ge.u64 %r_pred, %r_gid64, %r_total;
+    @%r_pred bra DONE;
+
+    div.u32 %r_iter, %r_gid, %r_row;
+    rem.u32 %r_lane, %r_gid, %r_row;
+
+    ld.param.u64 %r_predicate, [p_predicate];
+    cvt.u64.u32 %r_iter64, %r_iter;
+    add.u64 %r_addr, %r_predicate, %r_iter64;
+    ld.global.b8 %r_pv8, [%r_addr];
+    cvt.u32.u8 %r_pv, %r_pv8;
+    setp.eq.u32 %r_pred, %r_pv, 0;
     @%r_pred bra DONE;
 
     ld.param.u64 %r_index_base, [p_index];
@@ -480,24 +619,43 @@ DONE:
     ld.param.u32 %r_scale, [p_work_scale];
     ld.param.u64 %r_dest_min, [p_dest_min];
     ld.param.u64 %r_span, [p_span];
+    ld.param.u64 %r_deltas, [p_deltas];
+    ld.param.u32 %r_kind, [p_delta_kind];
+    ld.param.u64 %r_dconst, [p_delta_const];
+    ld.param.u32 %r_op, [p_op];
 
-    cvt.u64.u32 %r_gid64, %r_gid;
     mov.u64 %r_four, 4;
-    mul.lo.u64 %r_off, %r_gid64, %r_four;
+    mul.lo.u64 %r_off, %r_iter64, %r_four;
     add.u64 %r_off, %r_off, %r_index_base;
     ld.global.s32 %r_idx_s, [%r_off];
     cvt.u64.s32 %r_idx64, %r_idx_s;
-    sub.u64 %r_local, %r_idx64, %r_dest_min;
+    mul.lo.u64 %r_dest, %r_idx64, %r_row64;
+    cvt.u64.u32 %r_lane64, %r_lane;
+    add.u64 %r_dest, %r_dest, %r_lane64;
+    sub.u64 %r_local, %r_dest, %r_dest_min;
     setp.ge.u64 %r_pred, %r_local, %r_span;
     @%r_pred bra DONE;
 
+    setp.eq.u32 %r_pred, %r_kind, 0;
+    @%r_pred bra DELTA_WORK;
+    setp.eq.u32 %r_pred, %r_kind, 1;
+    @%r_pred bra DELTA_CONST;
+    mov.u64 %r_eight, 8;
+    mul.lo.u64 %r_addr, %r_gid64, %r_eight;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.u64 %r_delta, [%r_addr];
+    bra DELTA_DONE;
+DELTA_CONST:
+    mov.u64 %r_delta, %r_dconst;
+    bra DELTA_DONE;
+DELTA_WORK:
     cvt.u64.u32 %r_i, %r_begin;
-    add.u64 %r_i, %r_i, %r_gid64;
+    add.u64 %r_i, %r_i, %r_iter64;
     add.u64 %r_x, %r_i, 1;
     mov.u64 %r_mul, 1664525;
     mov.u64 %r_add, 1013904223;
     mov.u32 %r_shift, 13;
-    mov.u64 %r_mask, 1023;
+    mov.u64 %r_mask1023, 1023;
     mov.u32 %r_twenty, 20;
     mul.lo.u32 %r_iters, %r_scale, %r_twenty;
     mov.u32 %r_k, 0;
@@ -511,11 +669,24 @@ WORK_LOOP:
     add.u32 %r_k, %r_k, 1;
     bra WORK_LOOP;
 WORK_DONE:
-    and.b64 %r_delta, %r_x, %r_mask;
+    and.b64 %r_delta, %r_x, %r_mask1023;
+DELTA_DONE:
 
     mov.u64 %r_eight, 8;
-    mul.lo.u64 %r_addr_off, %r_local, %r_eight;
-    add.u64 %r_addr, %r_output_base, %r_addr_off;
+    mul.lo.u64 %r_off, %r_local, %r_eight;
+    add.u64 %r_addr, %r_output_base, %r_off;
+    setp.eq.u32 %r_pred, %r_op, 2;
+    @%r_pred bra ATOM_XOR;
+    setp.eq.u32 %r_pred, %r_op, 1;
+    @%r_pred bra ATOM_SUB;
+    atom.global.add.u64 %r_old, [%r_addr], %r_delta;
+    bra DONE;
+ATOM_XOR:
+    atom.global.xor.b64 %r_old, [%r_addr], %r_delta;
+    bra DONE;
+ATOM_SUB:
+    mov.u64 %r_tmp, 0;
+    sub.u64 %r_delta, %r_tmp, %r_delta;
     atom.global.add.u64 %r_old, [%r_addr], %r_delta;
 
 DONE:
@@ -523,10 +694,6 @@ DONE:
     ret;
 }
 
-// Dense staging accumulation: atomically accumulate into device
-// staging (zeroed by the host submission path) at the span-local
-// destination. Identical addressing to the atomic kernel with the
-// staging buffer in place of the output slice.
 .visible .entry sl_stage_add(
     .param .u64 p_staging,
     .param .u64 p_index,
@@ -534,7 +701,12 @@ DONE:
     .param .u32 p_count,
     .param .u32 p_begin,
     .param .u64 p_dest_min,
-    .param .u64 p_span)
+    .param .u64 p_span,
+    .param .u64 p_deltas,
+    .param .u64 p_predicate,
+    .param .u32 p_delta_kind,
+    .param .u64 p_delta_const,
+    .param .u32 p_op)
 {
     .reg .u32 %r_tid;
     .reg .u32 %r_cta;
@@ -547,9 +719,13 @@ DONE:
     .reg .u32 %r_twenty;
     .reg .u32 %r_k;
     .reg .u32 %r_shift;
+    .reg .b8 %r_pv8;
+    .reg .u32 %r_pv;
     .reg .s32 %r_idx_s;
     .reg .u64 %r_index_base;
     .reg .u64 %r_staging_base;
+    .reg .u64 %r_deltas;
+    .reg .u64 %r_predicate;
     .reg .u64 %r_dest_min;
     .reg .u64 %r_span;
     .reg .u64 %r_gid64;
@@ -562,12 +738,14 @@ DONE:
     .reg .u64 %r_tmp;
     .reg .u64 %r_delta;
     .reg .u64 %r_eight;
-    .reg .u64 %r_addr_off;
     .reg .u64 %r_addr;
     .reg .u64 %r_old;
     .reg .u64 %r_mul;
     .reg .u64 %r_add;
-    .reg .u64 %r_mask;
+    .reg .u64 %r_mask1023;
+    .reg .u32 %r_kind;
+    .reg .u64 %r_dconst;
+    .reg .u32 %r_op;
     .reg .pred %r_pred;
 
     mov.u32 %r_tid, %tid.x;
@@ -577,6 +755,14 @@ DONE:
 
     ld.param.u32 %r_count, [p_count];
     setp.ge.u32 %r_pred, %r_gid, %r_count;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_predicate, [p_predicate];
+    cvt.u64.u32 %r_gid64, %r_gid;
+    add.u64 %r_addr, %r_predicate, %r_gid64;
+    ld.global.b8 %r_pv8, [%r_addr];
+    cvt.u32.u8 %r_pv, %r_pv8;
+    setp.eq.u32 %r_pred, %r_pv, 0;
     @%r_pred bra DONE;
 
     ld.param.u64 %r_index_base, [p_index];
@@ -585,8 +771,11 @@ DONE:
     ld.param.u32 %r_scale, [p_work_scale];
     ld.param.u64 %r_dest_min, [p_dest_min];
     ld.param.u64 %r_span, [p_span];
+    ld.param.u64 %r_deltas, [p_deltas];
+    ld.param.u32 %r_kind, [p_delta_kind];
+    ld.param.u64 %r_dconst, [p_delta_const];
+    ld.param.u32 %r_op, [p_op];
 
-    cvt.u64.u32 %r_gid64, %r_gid;
     mov.u64 %r_four, 4;
     mul.lo.u64 %r_off, %r_gid64, %r_four;
     add.u64 %r_off, %r_off, %r_index_base;
@@ -596,13 +785,26 @@ DONE:
     setp.ge.u64 %r_pred, %r_local, %r_span;
     @%r_pred bra DONE;
 
+    setp.eq.u32 %r_pred, %r_kind, 0;
+    @%r_pred bra DELTA_WORK;
+    setp.eq.u32 %r_pred, %r_kind, 1;
+    @%r_pred bra DELTA_CONST;
+    mov.u64 %r_eight, 8;
+    mul.lo.u64 %r_addr, %r_gid64, %r_eight;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.u64 %r_delta, [%r_addr];
+    bra DELTA_DONE;
+DELTA_CONST:
+    mov.u64 %r_delta, %r_dconst;
+    bra DELTA_DONE;
+DELTA_WORK:
     cvt.u64.u32 %r_i, %r_begin;
     add.u64 %r_i, %r_i, %r_gid64;
     add.u64 %r_x, %r_i, 1;
     mov.u64 %r_mul, 1664525;
     mov.u64 %r_add, 1013904223;
     mov.u32 %r_shift, 13;
-    mov.u64 %r_mask, 1023;
+    mov.u64 %r_mask1023, 1023;
     mov.u32 %r_twenty, 20;
     mul.lo.u32 %r_iters, %r_scale, %r_twenty;
     mov.u32 %r_k, 0;
@@ -616,11 +818,24 @@ WORK_LOOP:
     add.u32 %r_k, %r_k, 1;
     bra WORK_LOOP;
 WORK_DONE:
-    and.b64 %r_delta, %r_x, %r_mask;
+    and.b64 %r_delta, %r_x, %r_mask1023;
+DELTA_DONE:
 
     mov.u64 %r_eight, 8;
-    mul.lo.u64 %r_addr_off, %r_local, %r_eight;
-    add.u64 %r_addr, %r_staging_base, %r_addr_off;
+    mul.lo.u64 %r_off, %r_local, %r_eight;
+    add.u64 %r_addr, %r_staging_base, %r_off;
+    setp.eq.u32 %r_pred, %r_op, 2;
+    @%r_pred bra ATOM_XOR;
+    setp.eq.u32 %r_pred, %r_op, 1;
+    @%r_pred bra ATOM_SUB;
+    atom.global.add.u64 %r_old, [%r_addr], %r_delta;
+    bra DONE;
+ATOM_XOR:
+    atom.global.xor.b64 %r_old, [%r_addr], %r_delta;
+    bra DONE;
+ATOM_SUB:
+    mov.u64 %r_tmp, 0;
+    sub.u64 %r_delta, %r_tmp, %r_delta;
     atom.global.add.u64 %r_old, [%r_addr], %r_delta;
 
 DONE:
@@ -628,11 +843,13 @@ DONE:
     ret;
 }
 
-// Dense merge: output[gid] += staging[gid] over the span.
 .visible .entry sl_stage_merge(
     .param .u64 p_staging,
     .param .u64 p_output,
-    .param .u64 p_span)
+    .param .u64 p_span,
+    .param .u32 p_op,
+    .param .u32 p_saturating,
+    .param .u64 p_mask)
 {
     .reg .u32 %r_tid;
     .reg .u32 %r_cta;
@@ -645,8 +862,13 @@ DONE:
     .reg .u64 %r_eight;
     .reg .u64 %r_off;
     .reg .u64 %r_addr;
-    .reg .u64 %r_val;
-    .reg .u64 %r_out;
+    .reg .u64 %r_staged;
+    .reg .u64 %r_cur;
+    .reg .u64 %r_res;
+    .reg .u64 %r_tmp;
+    .reg .u64 %r_wmask;
+    .reg .u32 %r_op;
+    .reg .u32 %r_sat;
     .reg .pred %r_pred;
 
     mov.u32 %r_tid, %tid.x;
@@ -661,22 +883,62 @@ DONE:
 
     ld.param.u64 %r_staging, [p_staging];
     ld.param.u64 %r_output, [p_output];
+    ld.param.u32 %r_op, [p_op];
+    ld.param.u32 %r_sat, [p_saturating];
+    ld.param.u64 %r_wmask, [p_mask];
     mov.u64 %r_eight, 8;
     griddepcontrol.wait;
     mul.lo.u64 %r_off, %r_gid64, %r_eight;
     add.u64 %r_addr, %r_staging, %r_off;
-    ld.global.u64 %r_val, [%r_addr];
+    ld.global.u64 %r_staged, [%r_addr];
     add.u64 %r_addr, %r_output, %r_off;
-    ld.global.u64 %r_out, [%r_addr];
-    add.u64 %r_out, %r_out, %r_val;
-    st.global.u64 [%r_addr], %r_out;
+    ld.global.u64 %r_cur, [%r_addr];
+    mov.u64 %r_res, %r_cur;
+    setp.eq.u32 %r_pred, %r_op, 0;
+    @%r_pred bra APPLY_ADD;
+    setp.eq.u32 %r_pred, %r_op, 1;
+    @%r_pred bra APPLY_SUB;
+    setp.eq.u32 %r_pred, %r_op, 2;
+    @%r_pred bra APPLY_XOR;
+    setp.eq.u32 %r_pred, %r_op, 3;
+    @%r_pred bra APPLY_MIN;
+    setp.eq.u32 %r_pred, %r_op, 4;
+    @%r_pred bra APPLY_MAX;
+    mov.u64 %r_res, %r_staged;
+    bra APPLY_DONE;
+APPLY_ADD:
+    add.u64 %r_res, %r_cur, %r_staged;
+    sub.u64 %r_tmp, %r_wmask, %r_cur;
+    setp.lt.u64 %r_pred, %r_tmp, %r_staged;
+    @!%r_pred bra APPLY_DONE;
+    setp.eq.u32 %r_pred, %r_sat, 0;
+    @%r_pred bra APPLY_DONE;
+    mov.u64 %r_res, %r_wmask;
+    bra APPLY_DONE;
+APPLY_SUB:
+    sub.u64 %r_res, %r_cur, %r_staged;
+    setp.eq.u32 %r_pred, %r_sat, 0;
+    @%r_pred bra APPLY_DONE;
+    setp.le.u64 %r_pred, %r_cur, %r_staged;
+    @!%r_pred bra APPLY_DONE;
+    mov.u64 %r_res, 0;
+    bra APPLY_DONE;
+APPLY_XOR:
+    xor.b64 %r_res, %r_cur, %r_staged;
+    bra APPLY_DONE;
+APPLY_MIN:
+    min.u64 %r_res, %r_cur, %r_staged;
+    bra APPLY_DONE;
+APPLY_MAX:
+    max.u64 %r_res, %r_cur, %r_staged;
+APPLY_DONE:
+    and.b64 %r_res, %r_res, %r_wmask;
+    st.global.u64 [%r_addr], %r_res;
 
 DONE:
     ret;
 }
 
-// Sparse staging accumulation: binary-search the destination in the
-// sorted distinct-key table and atomic-add into compact staging.
 .visible .entry sl_stage_sparse_add(
     .param .u64 p_dests,
     .param .u64 p_deltas,
@@ -776,7 +1038,10 @@ DONE:
     .param .u64 p_keys,
     .param .u64 p_staging,
     .param .u64 p_output,
-    .param .u64 p_key_count)
+    .param .u64 p_key_count,
+    .param .u32 p_op,
+    .param .u32 p_saturating,
+    .param .u64 p_mask)
 {
     .reg .u32 %r_tid;
     .reg .u32 %r_cta;
@@ -790,8 +1055,13 @@ DONE:
     .reg .u64 %r_eight;
     .reg .u64 %r_addr;
     .reg .u64 %r_key;
-    .reg .u64 %r_val;
-    .reg .u64 %r_out;
+    .reg .u64 %r_staged;
+    .reg .u64 %r_cur;
+    .reg .u64 %r_res;
+    .reg .u64 %r_tmp;
+    .reg .u64 %r_wmask;
+    .reg .u32 %r_op;
+    .reg .u32 %r_sat;
     .reg .pred %r_pred;
 
     mov.u32 %r_tid, %tid.x;
@@ -807,6 +1077,9 @@ DONE:
     ld.param.u64 %r_keys, [p_keys];
     ld.param.u64 %r_staging, [p_staging];
     ld.param.u64 %r_output, [p_output];
+    ld.param.u32 %r_op, [p_op];
+    ld.param.u32 %r_sat, [p_saturating];
+    ld.param.u64 %r_wmask, [p_mask];
     mov.u64 %r_eight, 8;
 
     mul.lo.u64 %r_addr, %r_gid64, %r_eight;
@@ -815,23 +1088,56 @@ DONE:
     griddepcontrol.wait;
     mul.lo.u64 %r_addr, %r_gid64, %r_eight;
     add.u64 %r_addr, %r_staging, %r_addr;
-    ld.global.u64 %r_val, [%r_addr];
+    ld.global.u64 %r_staged, [%r_addr];
     mul.lo.u64 %r_addr, %r_key, %r_eight;
     add.u64 %r_addr, %r_output, %r_addr;
-    ld.global.u64 %r_out, [%r_addr];
-    add.u64 %r_out, %r_out, %r_val;
-    st.global.u64 [%r_addr], %r_out;
+    ld.global.u64 %r_cur, [%r_addr];
+    mov.u64 %r_res, %r_cur;
+    setp.eq.u32 %r_pred, %r_op, 0;
+    @%r_pred bra APPLY_ADD;
+    setp.eq.u32 %r_pred, %r_op, 1;
+    @%r_pred bra APPLY_SUB;
+    setp.eq.u32 %r_pred, %r_op, 2;
+    @%r_pred bra APPLY_XOR;
+    setp.eq.u32 %r_pred, %r_op, 3;
+    @%r_pred bra APPLY_MIN;
+    setp.eq.u32 %r_pred, %r_op, 4;
+    @%r_pred bra APPLY_MAX;
+    mov.u64 %r_res, %r_staged;
+    bra APPLY_DONE;
+APPLY_ADD:
+    add.u64 %r_res, %r_cur, %r_staged;
+    sub.u64 %r_tmp, %r_wmask, %r_cur;
+    setp.lt.u64 %r_pred, %r_tmp, %r_staged;
+    @!%r_pred bra APPLY_DONE;
+    setp.eq.u32 %r_pred, %r_sat, 0;
+    @%r_pred bra APPLY_DONE;
+    mov.u64 %r_res, %r_wmask;
+    bra APPLY_DONE;
+APPLY_SUB:
+    sub.u64 %r_res, %r_cur, %r_staged;
+    setp.eq.u32 %r_pred, %r_sat, 0;
+    @%r_pred bra APPLY_DONE;
+    setp.le.u64 %r_pred, %r_cur, %r_staged;
+    @!%r_pred bra APPLY_DONE;
+    mov.u64 %r_res, 0;
+    bra APPLY_DONE;
+APPLY_XOR:
+    xor.b64 %r_res, %r_cur, %r_staged;
+    bra APPLY_DONE;
+APPLY_MIN:
+    min.u64 %r_res, %r_cur, %r_staged;
+    bra APPLY_DONE;
+APPLY_MAX:
+    max.u64 %r_res, %r_cur, %r_staged;
+APPLY_DONE:
+    and.b64 %r_res, %r_res, %r_wmask;
+    st.global.u64 [%r_addr], %r_res;
 
 DONE:
     ret;
 }
 
-// Vectorized conflict-free kernel for host-verified contiguous
-// destination slices (index[begin+i] == dest_min+i for i < count):
-// one thread handles two consecutive elements with a 128-bit v2
-// load/store and per-element work() deltas (v4.u64 would need
-// PTX ISA 8.8 / sm_100). The host guarantees contiguity before
-// selecting this kernel (scalar tail launched separately).
 .visible .entry sl_indirect_add_cf_vec2(
     .param .u64 p_output,
     .param .u32 p_work_scale,
@@ -1453,12 +1759,16 @@ struct BufferSet {
     CUdeviceptr dests_ptr = 0;
     CUdeviceptr deltas_ptr = 0;
     CUdeviceptr keys_ptr = 0;
+    CUdeviceptr delta_arr_ptr = 0;
+    CUdeviceptr predicate_ptr = 0;
     std::size_t index_bytes = 0;
     std::size_t output_bytes = 0;
     std::size_t staging_bytes = 0;
     std::size_t dests_bytes = 0;
     std::size_t deltas_bytes = 0;
     std::size_t keys_bytes = 0;
+    std::size_t delta_arr_bytes = 0;
+    std::size_t predicate_bytes = 0;
 };
 
 struct PendingWork {
@@ -1490,6 +1800,14 @@ struct GraphKey {
     std::uint64_t dest_min = 0;
     std::uint64_t span = 0;
     std::uint64_t keys_count = 0;
+    CUdeviceptr delta_arr_ptr = 0;
+    CUdeviceptr predicate_ptr = 0;
+    std::uint32_t delta_kind = 0;
+    std::uint64_t delta_const = 0;
+    std::uint32_t op = 0;
+    std::uint32_t saturating = 0;
+    std::uint32_t row_width = 1;
+    std::uint64_t mask = ~0ULL;
     bool pdl = false;  // launched with programmatic stream serialization
     bool operator==(const GraphKey& o) const {
         return mode == o.mode && index_ptr == o.index_ptr &&
@@ -1498,7 +1816,12 @@ struct GraphKey {
                keys_ptr == o.keys_ptr && work_scale == o.work_scale &&
                count == o.count && begin == o.begin &&
                dest_min == o.dest_min && span == o.span &&
-               keys_count == o.keys_count && pdl == o.pdl;
+               keys_count == o.keys_count && pdl == o.pdl &&
+               delta_arr_ptr == o.delta_arr_ptr &&
+               predicate_ptr == o.predicate_ptr &&
+               delta_kind == o.delta_kind && delta_const == o.delta_const &&
+               op == o.op && saturating == o.saturating &&
+               row_width == o.row_width && mask == o.mask;
     }
 };
 
@@ -1521,6 +1844,14 @@ struct GraphKeyHash {
         mix(k.dest_min);
         mix(k.span);
         mix(k.keys_count);
+        mix(k.delta_arr_ptr);
+        mix(k.predicate_ptr);
+        mix(k.delta_kind);
+        mix(k.delta_const);
+        mix(k.op);
+        mix(k.saturating);
+        mix(k.row_width);
+        mix(k.mask);
         mix(k.pdl ? 1 : 0);
         return h;
     }
@@ -1582,6 +1913,8 @@ public:
                 if (set.dests_ptr) api_.cuMemFree(set.dests_ptr);
                 if (set.deltas_ptr) api_.cuMemFree(set.deltas_ptr);
                 if (set.keys_ptr) api_.cuMemFree(set.keys_ptr);
+                if (set.delta_arr_ptr) api_.cuMemFree(set.delta_arr_ptr);
+                if (set.predicate_ptr) api_.cuMemFree(set.predicate_ptr);
             }
         }
         if (api_.cuDevicePrimaryCtxRelease) {
@@ -1702,13 +2035,43 @@ private:
         const long long count = resolved.count;
         const long long dest_min = resolved.dest_min;
         const long long span = resolved.span;
+        const SemanticRequirements& req = *request.requirements;
+        if (request.row_width < 1) {
+            why = "NVPTX submission row width must be >= 1";
+            return false;
+        }
+        if (request.mode == ScheduleMode::AtomicParallel &&
+            (!(req.reduction_op == SemanticRequirements::ReductionOp::Add ||
+               req.reduction_op == SemanticRequirements::ReductionOp::Sub ||
+               req.reduction_op == SemanticRequirements::ReductionOp::Xor) ||
+             req.value_width_bits < 64 || req.saturating)) {
+            why = "NVPTX atomic backend requires add/sub/xor at 64-bit "
+                  "non-saturating semantics";
+            return false;
+        }
+        if (req.delta_kind == SemanticRequirements::DeltaKind::Array &&
+            (request.delta_array == nullptr ||
+             request.delta_array->size() <
+                 static_cast<std::size_t>(request.end *
+                                          request.row_width))) {
+            why = "NVPTX submission delta array is missing or short";
+            return false;
+        }
         const std::size_t index_bytes =
             static_cast<std::size_t>(count) * sizeof(int);
         const std::size_t span_bytes =
             static_cast<std::size_t>(span) * sizeof(std::uint64_t);
+        const std::size_t delta_arr_bytes =
+            req.delta_kind == SemanticRequirements::DeltaKind::Array
+                ? static_cast<std::size_t>(count * request.row_width) *
+                      sizeof(std::uint64_t)
+                : 0;
+        const std::size_t predicate_bytes =
+            static_cast<std::size_t>(count);
 
         std::size_t buffer_index = 0;
         if (!acquire_buffers(index_bytes, span_bytes, 0, 0, 0, 0,
+                             delta_arr_bytes, predicate_bytes,
                              buffer_index, why)) {
             return false;
         }
@@ -1734,6 +2097,33 @@ private:
                   api_.error_string(copy_in2);
             return false;
         }
+        CUresult copy_extra = kCudaSuccess;
+        if (req.delta_kind == SemanticRequirements::DeltaKind::Array) {
+            copy_extra = copy_to_device(
+                buffers.delta_arr_ptr,
+                request.delta_array->data() +
+                    static_cast<std::size_t>(request.begin *
+                                             request.row_width),
+                delta_arr_bytes, stream);
+        }
+        if (copy_extra == kCudaSuccess) {
+            if (request.predicate) {
+                copy_extra = copy_to_device(
+                    buffers.predicate_ptr, request.predicate + request.begin,
+                    predicate_bytes, stream);
+            } else {
+                const std::vector<unsigned char> ones(
+                    static_cast<std::size_t>(count), 1);
+                copy_extra = copy_to_device(buffers.predicate_ptr, ones.data(),
+                                            predicate_bytes, stream);
+            }
+        }
+        if (copy_extra != kCudaSuccess) {
+            release_buffers(buffer_index);
+            why = "NVPTX delta/predicate copy failed: " +
+                  api_.error_string(copy_extra);
+            return false;
+        }
 
         CUfunction kernel = request.mode == ScheduleMode::AtomicParallel
                                 ? kernels_.atomic
@@ -1748,9 +2138,23 @@ private:
         std::uint64_t gpu_dest_min =
             static_cast<std::uint64_t>(dest_min);
         std::uint64_t gpu_span = static_cast<std::uint64_t>(span);
-        void* args[] = {&dev_output, &dev_index,   &work_scale,
-                        &gpu_count,   &gpu_begin,   &gpu_dest_min,
-                        &gpu_span};
+        CUdeviceptr dev_deltas = buffers.delta_arr_ptr;
+        CUdeviceptr dev_predicate = buffers.predicate_ptr;
+        std::uint32_t gpu_delta_kind =
+            static_cast<std::uint32_t>(req.delta_kind);
+        std::uint64_t gpu_delta_const = req.delta_constant;
+        std::uint32_t gpu_op =
+            static_cast<std::uint32_t>(req.reduction_op);
+        std::uint32_t gpu_sat = req.saturating ? 1u : 0u;
+        std::uint32_t gpu_row =
+            static_cast<std::uint32_t>(request.row_width);
+        std::uint64_t gpu_mask =
+            sl_width_mask(req.value_width_bits);
+        void* args[] = {&dev_output,   &dev_index,  &work_scale,
+                        &gpu_count,    &gpu_begin,  &gpu_dest_min,
+                        &gpu_span,     &dev_deltas, &dev_predicate,
+                        &gpu_delta_kind, &gpu_delta_const, &gpu_op,
+                        &gpu_sat,      &gpu_row,    &gpu_mask};
         // Vectorized path: when the host verifies the slice is
         // contiguous (index[begin+i] == dest_min+i for all i), the
         // widest available vector kernel (vec4 where its module
@@ -1770,7 +2174,12 @@ private:
                     break;
                 }
             }
-            if (contiguous) {
+            const bool vec_ok =
+                req.delta_kind == SemanticRequirements::DeltaKind::Work &&
+                req.reduction_op == SemanticRequirements::ReductionOp::Add &&
+                !req.saturating && req.value_width_bits >= 64 &&
+                request.predicate == nullptr && request.row_width == 1;
+            if (contiguous && vec_ok) {
                 if (kernels_.cf_vec4 && count >= 4) {
                     vec_width = 4;
                     vec_count = (count / 4) * 4;
@@ -1794,6 +2203,14 @@ private:
         graph_key.begin = gpu_begin;
         graph_key.dest_min = gpu_dest_min;
         graph_key.span = gpu_span;
+        graph_key.delta_arr_ptr = dev_deltas;
+        graph_key.predicate_ptr = dev_predicate;
+        graph_key.delta_kind = gpu_delta_kind;
+        graph_key.delta_const = gpu_delta_const;
+        graph_key.op = gpu_op;
+        graph_key.saturating = gpu_sat;
+        graph_key.row_width = gpu_row;
+        graph_key.mask = gpu_mask;
         // PDL when a disjoint predecessor is still in flight on this
         // stream (the primary kernels trigger dependents near their
         // end; disjoint spans need no griddepcontrol.wait).
@@ -1817,7 +2234,9 @@ private:
             dev_index + static_cast<CUdeviceptr>(vec_count) * sizeof(int);
         void* tail_args[] = {&dev_output,   &dev_index_tail, &work_scale,
                              &gpu_tail_count, &gpu_tail_begin, &gpu_dest_min,
-                             &gpu_span};
+                             &gpu_span,     &dev_deltas,   &dev_predicate,
+                             &gpu_delta_kind, &gpu_delta_const, &gpu_op,
+                             &gpu_sat,      &gpu_row,      &gpu_mask};
         const CUresult launched = launch_or_graph(graph_key, stream, [&]() {
             auto do_launch = [&](CUfunction k, long long items, void** a) {
                 return use_pdl ? launch_ex_pdl(k, items, stream, a)
@@ -1863,6 +2282,22 @@ private:
         const long long count = resolved.count;
         const long long dest_min = resolved.dest_min;
         const long long span = resolved.span;
+        const SemanticRequirements& req = *request.requirements;
+        if (request.row_width != 1 ||
+            !(req.reduction_op == SemanticRequirements::ReductionOp::Add ||
+              req.reduction_op == SemanticRequirements::ReductionOp::Sub ||
+              req.reduction_op == SemanticRequirements::ReductionOp::Xor)) {
+            why = "NVPTX staged backend requires row_width=1 and "
+                  "add/sub/xor semantics";
+            return false;
+        }
+        if (req.delta_kind == SemanticRequirements::DeltaKind::Array &&
+            (request.delta_array == nullptr ||
+             request.delta_array->size() <
+                 static_cast<std::size_t>(request.end))) {
+            why = "NVPTX staged submission delta array is missing or short";
+            return false;
+        }
         // Dense staging allocates one uint64 per destination in the
         // span; refuse absurd spans instead of attempting a huge
         // allocation (the executor's dense rule keeps the dense path
@@ -1887,7 +2322,14 @@ private:
         const std::size_t span_bytes =
             static_cast<std::size_t>(span) * sizeof(std::uint64_t);
         std::size_t buffer_index = 0;
+        const std::size_t delta_arr_bytes =
+            req.delta_kind == SemanticRequirements::DeltaKind::Array
+                ? static_cast<std::size_t>(count) * sizeof(std::uint64_t)
+                : 0;
+        const std::size_t predicate_bytes =
+            static_cast<std::size_t>(count);
         if (!acquire_buffers(index_bytes, span_bytes, span_bytes, 0, 0, 0,
+                             delta_arr_bytes, predicate_bytes,
                              buffer_index, why)) {
             return false;
         }
@@ -1909,6 +2351,25 @@ private:
                                request.output->data() + dest_min, span_bytes,
                                stream);
         }
+        if (r == kCudaSuccess &&
+            req.delta_kind == SemanticRequirements::DeltaKind::Array) {
+            r = copy_to_device(buffers.delta_arr_ptr,
+                               request.delta_array->data() +
+                                   static_cast<std::size_t>(request.begin),
+                               delta_arr_bytes, stream);
+        }
+        if (r == kCudaSuccess) {
+            if (request.predicate) {
+                r = copy_to_device(buffers.predicate_ptr,
+                                   request.predicate + request.begin,
+                                   predicate_bytes, stream);
+            } else {
+                const std::vector<unsigned char> ones(
+                    static_cast<std::size_t>(count), 1);
+                r = copy_to_device(buffers.predicate_ptr, ones.data(),
+                                   predicate_bytes, stream);
+            }
+        }
         if (r != kCudaSuccess) {
             release_buffers(buffer_index);
             why = "NVPTX staged copy-in failed: " + api_.error_string(r);
@@ -1926,9 +2387,19 @@ private:
         CUdeviceptr dev_index = buffers.index_ptr;
         CUdeviceptr dev_staging = buffers.staging_ptr;
         CUdeviceptr dev_output = buffers.output_ptr;
-        void* stage_args[] = {&dev_staging, &dev_index, &work_scale,
-                              &gpu_count,   &gpu_begin, &gpu_dest_min,
-                              &gpu_span};
+        CUdeviceptr dev_deltas = buffers.delta_arr_ptr;
+        CUdeviceptr dev_predicate = buffers.predicate_ptr;
+        std::uint32_t gpu_delta_kind =
+            static_cast<std::uint32_t>(req.delta_kind);
+        std::uint64_t gpu_delta_const = req.delta_constant;
+        std::uint32_t gpu_op =
+            static_cast<std::uint32_t>(req.reduction_op);
+        std::uint32_t gpu_sat = req.saturating ? 1u : 0u;
+        std::uint64_t gpu_mask = sl_width_mask(req.value_width_bits);
+        void* stage_args[] = {&dev_staging, &dev_index,   &work_scale,
+                              &gpu_count,   &gpu_begin,   &gpu_dest_min,
+                              &gpu_span,    &dev_deltas,  &dev_predicate,
+                              &gpu_delta_kind, &gpu_delta_const, &gpu_op};
         GraphKey graph_key;
         graph_key.mode = 2;
         graph_key.index_ptr = dev_index;
@@ -1939,10 +2410,19 @@ private:
         graph_key.begin = gpu_begin;
         graph_key.dest_min = gpu_dest_min;
         graph_key.span = gpu_span;
+        graph_key.delta_arr_ptr = dev_deltas;
+        graph_key.predicate_ptr = dev_predicate;
+        graph_key.delta_kind = gpu_delta_kind;
+        graph_key.delta_const = gpu_delta_const;
+        graph_key.op = gpu_op;
+        graph_key.saturating = gpu_sat;
+        graph_key.row_width = 1;
+        graph_key.mask = gpu_mask;
         r = launch_or_graph(graph_key, stream, [&]() {
             CUresult lr = launch(kernels_.stage_add, count, stream, stage_args);
             if (lr == kCudaSuccess) {
-                void* merge_args[] = {&dev_staging, &dev_output, &gpu_span};
+                void* merge_args[] = {&dev_staging, &dev_output, &gpu_span,
+                                      &gpu_op, &gpu_sat, &gpu_mask};
                 // PDL: merge may start as soon as stage_add triggers
                 // dependents; it griddepcontrol.waits before reading
                 // staging in-kernel.
@@ -1985,6 +2465,10 @@ private:
         std::vector<Pair> pairs;
         pairs.reserve(static_cast<std::size_t>(count));
         for (long long i = request.begin; i < request.end; ++i) {
+            if (request.predicate &&
+                request.predicate[static_cast<std::size_t>(i)] == 0) {
+                continue;
+            }
             const long long dest = static_cast<long long>(
                 (*request.index)[static_cast<std::size_t>(i)]);
             if (dest < dest_min || dest >= dest_min + span) {
@@ -1992,7 +2476,8 @@ private:
                 return false;
             }
             pairs.push_back(Pair{static_cast<std::uint64_t>(dest - dest_min),
-                                 work(i, request.requirements->work_scale)});
+                                 sl_iteration_delta(*request.requirements,
+                                                    request.delta_array, i, 0)});
         }
         std::sort(pairs.begin(), pairs.end(),
                   [](const Pair& a, const Pair& b) { return a.dest < b.dest; });
@@ -2018,7 +2503,7 @@ private:
         if (!acquire_buffers(0, span_bytes, staging_bytes,
                              dests.size() * sizeof(std::uint64_t),
                              deltas.size() * sizeof(std::uint64_t),
-                             keys.size() * sizeof(std::uint64_t),
+                             keys.size() * sizeof(std::uint64_t), 0, 0,
                              buffer_index, why)) {
             return false;
         }
@@ -2053,6 +2538,11 @@ private:
             return false;
         }
 
+        std::uint32_t gpu_op = static_cast<std::uint32_t>(
+            request.requirements->reduction_op);
+        std::uint32_t gpu_sat = request.requirements->saturating ? 1u : 0u;
+        std::uint64_t gpu_mask =
+            sl_width_mask(request.requirements->value_width_bits);
         std::uint64_t gpu_keys = static_cast<std::uint64_t>(keys.size());
         std::uint64_t gpu_count = static_cast<std::uint64_t>(count);
         CUdeviceptr dev_dests = buffers.dests_ptr;
@@ -2072,12 +2562,16 @@ private:
         graph_key.count = static_cast<std::uint32_t>(count);
         graph_key.span = static_cast<std::uint64_t>(span);
         graph_key.keys_count = gpu_keys;
+        graph_key.op = gpu_op;
+        graph_key.saturating = gpu_sat;
+        graph_key.row_width = 1;
+        graph_key.mask = gpu_mask;
         r = launch_or_graph(graph_key, stream, [&]() {
             CUresult lr =
                 launch(kernels_.stage_sparse_add, count, stream, stage_args);
             if (lr == kCudaSuccess) {
                 void* merge_args[] = {&dev_keys, &dev_staging, &dev_output,
-                                      &gpu_keys};
+                                      &gpu_keys, &gpu_op, &gpu_sat, &gpu_mask};
                 lr = launch_ex_pdl(kernels_.merge_sparse,
                                    static_cast<long long>(keys.size()), stream,
                                    merge_args);
@@ -2279,6 +2773,8 @@ private:
     bool acquire_buffers(std::size_t index_bytes, std::size_t span_bytes,
                          std::size_t staging_bytes, std::size_t dests_bytes,
                          std::size_t deltas_bytes, std::size_t keys_bytes,
+                         std::size_t delta_arr_bytes,
+                         std::size_t predicate_bytes,
                          std::size_t& out_index, std::string& why) {
         auto fits = [&](const BufferSet& set) {
             return set.index_bytes >= index_bytes &&
@@ -2286,7 +2782,9 @@ private:
                    set.staging_bytes >= staging_bytes &&
                    set.dests_bytes >= dests_bytes &&
                    set.deltas_bytes >= deltas_bytes &&
-                   set.keys_bytes >= keys_bytes;
+                   set.keys_bytes >= keys_bytes &&
+                   set.delta_arr_bytes >= delta_arr_bytes &&
+                   set.predicate_bytes >= predicate_bytes;
         };
         for (std::size_t k = 0; k < free_list_.size(); ++k) {
             if (fits(pool_[free_list_[k]])) {
@@ -2317,7 +2815,11 @@ private:
                            why) ||
             !ensure_buffer(set.deltas_ptr, set.deltas_bytes, deltas_bytes,
                            why) ||
-            !ensure_buffer(set.keys_ptr, set.keys_bytes, keys_bytes, why)) {
+            !ensure_buffer(set.keys_ptr, set.keys_bytes, keys_bytes, why) ||
+            !ensure_buffer(set.delta_arr_ptr, set.delta_arr_bytes,
+                           delta_arr_bytes, why) ||
+            !ensure_buffer(set.predicate_ptr, set.predicate_bytes,
+                           predicate_bytes, why)) {
             release_buffers(index);
             return false;
         }
@@ -2621,9 +3123,15 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
         if (!env_off && api.has_graph_api() && !streams.empty()) {
             CUdeviceptr zero_ptr = 0;
             std::uint32_t zero32 = 0;
+            std::uint32_t one32 = 1;
             std::uint64_t zero64 = 0;
+            std::uint64_t all_ones = ~0ULL;
+            // Full CF kernel parameter list (count=0: every thread
+            // exits at the total guard before touching memory).
             void* zero_args[] = {&zero_ptr, &zero_ptr, &zero32, &zero32,
-                                 &zero32,   &zero64,   &zero64};
+                                 &zero32,   &zero64,   &zero64,   &zero_ptr,
+                                 &zero_ptr, &zero32,   &zero64,   &zero32,
+                                 &zero32,   &one32,    &all_ones};
             CUresult pr =
                 api.cuStreamBeginCapture(streams[0], 0);
             if (pr == kCudaSuccess) {
@@ -3045,6 +3553,96 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
     return true;
 }
 
+namespace {
+
+// Synchronous FloatExecutionBackend over run_nvptx_fp_reproducible,
+// mirroring MetalFpBackend in metal_backend.mm: submit runs the
+// reproducible segmented-tree reduction to completion before
+// returning Completed, so the leased executor's submit/wait
+// protocol needs no async FP path.
+class NvptxFpBackend final : public FloatExecutionBackend {
+public:
+    const Component& component() const override {
+        static Component relaxed = [] {
+            Component cpu = make_cpu_component();
+            cpu.name = "nvptx_fp";
+            cpu.numerical_mode = "relaxed";
+            cpu.reduction_semantics =
+                SemanticRequirements::ReductionSemantics::
+                    FloatingPointRelaxed;
+            cpu.guaranteed = RequiresBounds | RequiresReductionAddition |
+                             RequiresFloatingPointRelaxed;
+            return cpu;
+        }();
+        return relaxed;
+    }
+    // Plan D capabilities: no certified-plan kernels are implemented
+    // on NVPTX yet, so report honestly like Metal does (tree path is
+    // the separate legacy kernel). With no plan modes available the
+    // executor preflight fails certified contracts closed instead of
+    // certifying bounds this backend did not execute.
+    bool supports_fp_partial4() const override { return false; }
+    bool supports_fp_tree() const override { return false; }
+    bool fp_bitwise_deterministic() const override { return false; }
+    bool submit_fp(const FpExecutionRequest& request, CompletionToken& token,
+                   std::string& why) override {
+        token = CompletionToken{};
+        if (!request.requirements || !request.index || !request.output ||
+            request.begin < 0 || request.end < request.begin ||
+            request.end > static_cast<long long>(request.index->size())) {
+            why = "invalid FP execution request";
+            token.state = ExecutionCompletion::Failed;
+            return false;
+        }
+        if (request.plan) {
+            // Never silently downgrade a certified plan to the legacy
+            // tree kernel: the certificate claims plan bounds.
+            why = "NVPTX FP backend does not implement certified "
+                  "segment plans (fail-closed)";
+            token.state = ExecutionCompletion::Failed;
+            return false;
+        }
+        std::vector<int> subindex(
+            request.index->begin() + static_cast<std::size_t>(request.begin),
+            request.index->begin() + static_cast<std::size_t>(request.end));
+        std::vector<float> result;
+        if (!run_nvptx_fp_reproducible(subindex, *request.output, result,
+                                       request.requirements->work_scale,
+                                       why)) {
+            token.state = ExecutionCompletion::Failed;
+            return false;
+        }
+        *request.output = std::move(result);
+        token.state = ExecutionCompletion::Completed;
+        return true;
+    }
+    ExecutionCompletion poll_fp(CompletionToken& token,
+                                std::string&) override {
+        return token.state;
+    }
+    bool wait_fp(CompletionToken& token, std::string& why) override {
+        if (token.state != ExecutionCompletion::Completed) {
+            why = "synchronous NVPTX FP request did not complete";
+            return false;
+        }
+        return true;
+    }
+};
+
+}  // namespace
+
+std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_backend(
+    std::string& why) {
+    // Probe full availability (driver load, device CC >= 8.0, PTX JIT)
+    // by constructing and discarding a uint64 backend; the FP path
+    // re-probes per call inside run_nvptx_fp_reproducible.
+    std::unique_ptr<ExecutionBackend> probe = make_nvptx_backend(why);
+    if (!probe) return nullptr;
+    probe.reset();
+    why.clear();
+    return std::unique_ptr<FloatExecutionBackend>(new NvptxFpBackend());
+}
+
 #else  // !__linux__
 
 // The driver-API implementation above is Linux-only (dlopen-based
@@ -3080,6 +3678,14 @@ bool run_nvptx_fp_reproducible(const std::vector<int>&,
     why = "NVPTX backend unavailable: requires Linux with libcuda "
           "(run on Linux, WSL2, or a GPU-enabled Docker container)";
     return false;
+}
+
+std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_backend(
+    std::string& why) {
+    why = "NVPTX backend unavailable: requires Linux or Windows with "
+          "libcuda (run on Linux, WSL2, a GPU-enabled Docker "
+          "container, or native Windows)";
+    return nullptr;
 }
 
 std::string nvptx_backend_description() {

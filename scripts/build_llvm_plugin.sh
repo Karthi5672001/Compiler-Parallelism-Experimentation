@@ -62,7 +62,7 @@ if [[ -z "$LLVM_CONFIG" ]]; then
   exit 1
 fi
 
-CXXFLAGS=(-std=c++17 -shared -fPIC -Wall -Wextra)
+CXXFLAGS=(-std=c++20 -shared -fPIC -Wall -Wextra)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   CXXFLAGS+=(-Wl,-undefined,dynamic_lookup)
 fi

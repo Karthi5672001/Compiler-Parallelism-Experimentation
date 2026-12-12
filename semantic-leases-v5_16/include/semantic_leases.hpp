@@ -40,6 +40,13 @@ enum class FallbackStrategy {
 // Requirements describe what must be true, not how to execute.
 // (V4 contract conditions -> dynamic requirements; scheduling
 //  threshold -> scheduling policy.)
+struct MemoryClassClaim {
+    std::string object;
+    std::string klass;  // closed grammar, see PLAN_J_MEMORY_SEMANTICS.md
+    long long producer_window = -1;
+    long long consumer_window = -1;
+};
+
 struct SemanticRequirements {
     int region_id = 1;
 
@@ -102,6 +109,63 @@ struct SemanticRequirements {
     // V5.15: the region requires a reproducible reduction guarantee.
     bool requires_reproducible_reduction = false;
 
+    // Plan D (SEG-CERT): FP error-tolerance contract. Both zero
+    // (default) = legacy uncertified tree semantics, unchanged.
+    double fp_error_tolerance_rel = 0.0;
+    double fp_error_tolerance_abs_ulps = 0.0;
+    bool fp_deterministic_cross_device = false;
+
+    // Plan B (DISTANCE): wavefront request. width>0 = 2-D flattened
+    // anti-diagonal levels (row=i/width, col=i%width); width==0 =
+    // 1-D blocked mode with claimed min_distance between dependent
+    // iterations. Absent/false = legacy scheduling unchanged.
+    std::vector<MemoryClassClaim> memory_classes;
+    // Plan E: density compaction request (inspector-executor).
+    bool density_requested = false;
+    double density_theta = 0.15;
+    bool wavefront_requested = false;
+    long long wavefront_width = 0;
+    bool wavefront_dynamic_width = false;  // width = sqrt(array_size) if square
+    long long wavefront_min_distance = 0;
+
+    // Stage-15 broadening: reduction operation and delta source.
+    // Defaults reproduce the legacy addition-of-work() semantics
+    // exactly, so pre-broadening contracts behave identically.
+    enum class ReductionOp { Add, Sub, Xor, Min, Max, Overwrite };
+    enum class DeltaKind { Work, Constant, Array };
+    ReductionOp reduction_op = ReductionOp::Add;
+    DeltaKind delta_kind = DeltaKind::Work;
+    std::uint64_t delta_constant = 0;
+    // Value semantics: arithmetic wraps modulo 2^value_width_bits
+    // (mask applied after each update), optionally saturating at
+    // the width maximum for add/sub instead of wrapping.
+    int value_width_bits = 64;
+    bool saturating = false;
+    // True when execution must consult a per-iteration predicate
+    // (0 = skip iteration); supplied via ExecutionRequest.
+    bool masked = false;
+    // Stage-15 static conflict-free claim: the contract asserts
+    // destinations are affine-injective in the iteration index
+    // (scale != 0). Frontends do NOT emit this for indirect patterns
+    // (destinations are loaded data, so subscript scale proves
+    // nothing); it is for direct-affine contracts/callers that
+    // materialise the affine destination stream as the index array.
+    // The runtime still checks bounds over every iteration.
+    bool static_conflict_free = false;
+    long long index_expr_scale = 0;
+    // Internal knobs (not from JSON unless noted): row-vector
+    // electrobanding width, sampled-evidence budget (0 = full
+    // inspection), lease deadline (0 = none), backend action hints.
+    int row_width = 1;
+    long long sampled_evidence_limit = 0;
+    long long lease_deadline_ms = 0;
+    bool prefetch_hint = false;
+    bool own_object_hint = false;
+    // Stage-15 scheduling hints: destination-sorted iteration order
+    // (locality) and guided OpenMP scheduling for irregular mixes.
+    bool reorder_hint = false;
+    bool guided_hint = false;
+
     // Internal experiment knob (not from JSON): when false, atomic
     // windows never select the near-memory model (CPU atomic path).
     // Used by the V5.4 conflict-density sweep for controlled
@@ -141,6 +205,36 @@ struct Certificate {
 
     EvidenceStatus bounds_status = EvidenceStatus::Unknown;
     EvidenceStatus distinct_status = EvidenceStatus::Unknown;
+    // Focus-6 substrate (certv3): write-coverage evidence for
+    // Plan N. Proved iff every position of the destination span
+    // is written at least once in a fully inspected window
+    // (distinct_destinations == destination_span); Disproved
+    // when a hole exists; Unknown under budget/sampled paths.
+    EvidenceStatus coverage_status = EvidenceStatus::Unknown;
+    long long covered_elements = 0;
+    // Plan N completion: sector-granular coverage (32B sectors =
+    // 4 u64 elements). Proved iff every sector of the span has
+    // at least one written element.
+    EvidenceStatus sector_status = EvidenceStatus::Unknown;
+    long long covered_sectors = 0;
+    long long total_sectors = 0;
+    // Plan B (DISTANCE): dependence-distance evidence. Proved iff
+    // intra-level destinations are distinct and the declared
+    // level arithmetic holds over the whole window.
+    EvidenceStatus distance_status = EvidenceStatus::Unknown;
+    long long measured_min_distance = -1;
+    long long level_count = 0;
+    long long max_level_width = 0;
+    // Plan D (SEG-CERT): FP certification summary attached by the
+    // executor preflight (deep-checked by validate_fp_certification).
+    bool fp_certified = false;
+    long long fp_segments = 0;
+    long long fp_promoted_iterations = 0;
+    double fp_max_bound_abs = 0.0;
+    std::string fp_mode_summary;  // e.g. "S=0,T=0,P4=12,N=0,F64=3"
+    // Plan J Phase 2: per-object class dispositions summary
+    // ("obj:class=proved|disproved|pending|advisory" joined by ';').
+    std::string memory_summary;
     // V5.17: runtime obligation evidence. Proved iff the actual index
     // input buffer and output buffer do not overlap.
     EvidenceStatus alias_status = EvidenceStatus::Unknown;
@@ -177,6 +271,10 @@ struct Certificate {
 enum class Permission {
     None,               // no leased execution (unsafe)
     SequentialConventional,
+    WavefrontParallel,  // Plan B: distance-verified level execution.
+                        // Rank sits below Atomic; incomparability with
+                        // Atomic/Reproducible is enforced by an equality
+                        // guard in verify_plan (total-order lattice).
     AtomicReduction,
     ReproducibleReduction,
     ConflictFreeParallel
@@ -188,7 +286,8 @@ enum class ScheduleMode {
     ConflictFreeParallel,
     AtomicParallel,
     NearMemoryStaged,   // V5.2: software-modelled near-memory backend
-    Sequential
+    Sequential,
+    WavefrontParallel   // Plan B: level-ordered execution
 };
 
 // Requirement / guarantee tokens matched by set inclusion:
@@ -558,6 +657,24 @@ struct LeaseManager {
         return true;
     }
 
+    // Stage-15 cancellation token: an Issued (not yet submitted)
+    // lease may be cancelled terminally. In-flight leases cannot be
+    // cancelled -- they must complete or fail through wait().
+    bool cancel(int region_id, int window_id, int component_id,
+                const std::string& why = std::string()) {
+        Lease* l = find(region_id, window_id, component_id);
+        if (!l || l->state != LeaseState::Issued || l->in_flight) {
+            return false;
+        }
+        l->state = LeaseState::Failed;
+        l->revoked = true;
+        l->active = false;
+        l->reason = why.empty() ? "cancelled" : why;
+        ++failed;
+        ++revoked;
+        return true;
+    }
+
     // One-shot consumption for window-scoped leases. Returns true only
     // for a currently usable lease; afterwards it can never be used.
     bool consume(int region_id, int window_id, int component_id,
@@ -700,6 +817,9 @@ struct NearMemoryStats {
     long long merged_bytes = 0;       // committed to A
     long long peak_staging_bytes = 0; // largest staging buffer
     long long atomic_updates = 0;     // CPU atomic RMW operations
+    // Plan N: modelled read-for-ownership bytes elided on
+    // coverage-certified staged windows (proxy, not measured).
+    long long coverage_saved_bytes = 0;
 };
 
 // V6.0: backend-independent execution.
@@ -724,7 +844,56 @@ struct ExecutionRequest {
     long long destination_min = 0;
     long long destination_span = 0;
     NearMemoryStats* near_memory_stats = nullptr;
+    // Stage-15 broadening inputs (all optional, legacy defaults):
+    const Data* delta_array = nullptr;        // DeltaKind::Array source
+    const unsigned char* predicate = nullptr; // masked: 0 = skip iter
+    int row_width = 1;                        // embedding rows per iter
+    unsigned actions = LeaseCompute;          // LeaseAction bits
 };
+
+// Width mask for value_width_bits (64 -> all ones).
+inline std::uint64_t sl_width_mask(int bits) {
+    return bits >= 64 ? ~0ULL : ((1ULL << bits) - 1ULL);
+}
+
+// One update step: combine current element with a delta under the
+// contract's reduction op, saturating (add/sub only, clamped to the
+// width mask) or wrapping, then apply the width mask.
+inline std::uint64_t sl_apply_op(std::uint64_t cur, std::uint64_t delta,
+                                 SemanticRequirements::ReductionOp op,
+                                 bool saturating, std::uint64_t mask) {
+    std::uint64_t result = cur;
+    switch (op) {
+        case SemanticRequirements::ReductionOp::Add:
+            result = saturating
+                         ? (mask - cur < delta ? mask : cur + delta)
+                         : cur + delta;
+            break;
+        case SemanticRequirements::ReductionOp::Sub:
+            result = saturating ? (cur > delta ? cur - delta : 0)
+                                : cur - delta;
+            break;
+        case SemanticRequirements::ReductionOp::Xor:
+            result = cur ^ delta;
+            break;
+        case SemanticRequirements::ReductionOp::Min:
+            result = std::min(cur, delta);
+            break;
+        case SemanticRequirements::ReductionOp::Max:
+            result = std::max(cur, delta);
+            break;
+        case SemanticRequirements::ReductionOp::Overwrite:
+            result = delta;
+            break;
+    }
+    return result & mask;
+}
+
+// Delta for iteration `iter`, lane `lane` under the contract's
+// delta source. Implemented in execution.cpp (uses work()).
+std::uint64_t sl_iteration_delta(const SemanticRequirements& req,
+                                 const Data* delta_array, long long iter,
+                                 int lane);
 
 struct CompletionToken {
     // Backend-private handle for asynchronous work.
@@ -806,17 +975,180 @@ bool run_metal_fp_reproducible(const std::vector<int>& index,
                                const std::vector<float>& initial,
                                std::vector<float>& result,
                                int work_scale, std::string& why);
+// CPU counterpart with the identical fixed tree association (the
+// two must agree bitwise; tested).
+bool run_cpu_fp_reproducible(const std::vector<int>& index,
+                             const std::vector<float>& initial,
+                             std::vector<float>& result, int work_scale,
+                             std::string& why);
+
+// Stage-15: FP execution as a true backend slot (leases included),
+// separate from the uint64 executor because Data cannot hold floats.
+struct FpSegmentPlan;  // defined below (Plan D)
+
+struct FpExecutionRequest {
+    const SemanticRequirements* requirements = nullptr;
+    const std::vector<int>* index = nullptr;
+    std::vector<float>* output = nullptr;
+    long long begin = 0;
+    long long end = 0;
+    // Plan D Phase 2: caller deltas (nullptr = legacy work()
+    // deltas) and segment plan (nullptr = legacy tree kernel,
+    // bitwise unchanged). Plan present => per-segment mode
+    // kernels per FpSegmentPlan.
+    const std::vector<float>* deltas = nullptr;
+    const FpSegmentPlan* plan = nullptr;
+};
+
+class FloatExecutionBackend {
+public:
+    virtual ~FloatExecutionBackend() = default;
+    virtual const Component& component() const = 0;
+    virtual bool submit_fp(const FpExecutionRequest& request,
+                           CompletionToken& token, std::string& why) = 0;
+    virtual ExecutionCompletion poll_fp(CompletionToken& token,
+                                        std::string& why) = 0;
+    virtual bool wait_fp(CompletionToken& token, std::string& why) = 0;
+    // Plan D: can this backend accumulate in fp64? (Metal/MSL: no
+    // double type exists - verified compile error.)
+    virtual bool supports_fp64_accum() const { return false; }
+    // Plan D Phase 4 finding: the Apple Metal compiler reassociates
+    // FP adds (observed (a0+a1)+(a2+a3) -> regrouped), so Partial4
+    // is not bitwise-reproducible there. Neumaier (data-dependent
+    // compensation) matched CPU bitwise in tests.
+    virtual bool supports_fp_partial4() const { return true; }
+    // Plan kernel supports Tree only where the backend implements
+    // it (Metal's tree path is the separate legacy kernel).
+    virtual bool supports_fp_tree() const { return true; }
+    // Can this backend guarantee bitwise-identical FP accumulation
+    // modes vs CPU? Apple Metal's compiler reassociates FP adds
+    // (measured: Partial4 and Neumaier both regroup), so it cannot.
+    virtual bool fp_bitwise_deterministic() const { return true; }
+};
+
+std::unique_ptr<FloatExecutionBackend> make_cpu_fp_backend();
+std::unique_ptr<FloatExecutionBackend> make_metal_fp_backend(
+    std::string& why);
+// Stage-15 hybrid CPU+GPU backend: submits the second half of a
+// conflict-free range to the accelerator (async) while the CPU
+// half executes on the host, then merges by destination. Owns both
+// sub-backends. Conflict-free only.
+std::unique_ptr<ExecutionBackend> make_hybrid_backend(
+    std::unique_ptr<ExecutionBackend> cpu,
+    std::unique_ptr<ExecutionBackend> metal);
+// Stage-15 resident Metal backend: sequential submissions with the
+// same output/index slices skip the slice copy-in (caller must not
+// modify the output between submits -- benchmark-loop pattern).
+std::unique_ptr<ExecutionBackend> make_metal_resident_backend(
+    std::string& why);
+
+// Leased FP region execution: issues leases (component from the
+// backend), submits per window, retires only after wait. Returns
+// false on any eligibility/lease/backend failure (fail-closed).
+bool execute_region_fp(const SemanticRequirements& req,
+                       const std::vector<int>& index,
+                       std::vector<float>& A,
+                       const std::vector<Certificate>& certs,
+                       const std::vector<ScheduleDecision>& schedules,
+                       LeaseManager& lease_manager,
+                       const ObjectGenerations& generations,
+                       bool& application_work_started,
+                       FloatExecutionBackend* backend,
+                       bool expire_after_use = true,
+                       const std::vector<float>* deltas = nullptr);
+std::string fp_mode_summary_of(const FpSegmentPlan& plan);
+
+// Plan D Phase 3: deep re-derivation of a certified plan against
+// a certificate's FP fields (independent recomputation).
+bool validate_fp_certification(const Certificate& cert,
+                               const SemanticRequirements& req,
+                               const std::vector<int>& index,
+                               const std::vector<float>* deltas,
+                               const std::vector<float>& initial,
+                               long long begin, long long end,
+                               bool fp64_supported,
+                               const FpSegmentPlan& plan,
+                               std::string& why,
+                               bool partial4_supported = true,
+                               bool tree_supported = true);
+
+// Plan B Phase 1: level of a global iteration index.
+// width>0: (i/width + i%width); width==0: blocked 1-D chunks of
+// min_distance (min_distance<=0 treated as 1).
+long long wavefront_effective_width(const SemanticRequirements& req,
+                                      std::size_t array_size);
+long long wavefront_level_of(long long global_i, long long width,
+                             long long min_distance);
+// Partition [begin,end) into levels (ascending level order).
+std::vector<std::vector<long long>> wavefront_partition(
+    long long begin, long long end, long long width,
+    long long min_distance);
+
+// Plan B evidence: evaluate_window + intra-level distinctness and
+// level arithmetic for the declared wavefront shape.
+Certificate evaluate_wavefront_window(
+    const SemanticRequirements& req, const std::vector<int>& index,
+    std::size_t array_size, int window_id, long long begin, long long end,
+    const ObjectGenerations& generations);
+
 // Human-readable device name for test/report output (empty if none).
 std::string metal_backend_description();
 
-// NVPTX (NVIDIA GPU) conflict-free adapter. Like the Metal adapter it
-// is opt-in (null in the default backend set) and reports the CPU
-// component class. It executes ConflictFreeParallel windows only
-// (integer-modular indirect updates via embedded PTX, JIT-compiled by
-// the host driver); every other mode is refused. The driver API is
-// loaded with dlopen, so no CUDA toolkit is needed at build time and
-// the factory returns nullptr (with `why` explaining) whenever
-// libcuda or a suitable device (compute capability >= 9.0) is absent.
+// Plan D (SEG-CERT) Phase 1: segment plan + error-bound selection.
+// One sort builds segments; per segment the cheapest mode whose
+// proven bound meets the contract tolerance is chosen. Bounds are
+// standard-model (Higham gamma) engineering bounds, empirically
+// validated; see THEORY_B_D.md Part II. Certified execution
+// (executor + backends) is Plan D Phase 2-4.
+enum class FpMode { Sequential, Tree, Partial4, Neumaier, Fp64Accum };
+
+struct FpSegmentPlan {
+    std::vector<std::uint32_t> order;        // iter offsets, grouped by segment
+    std::vector<std::uint32_t> seg_starts;   // size = segments+1
+    std::vector<int> seg_dest;
+    std::vector<FpMode> seg_mode;
+    std::vector<double> seg_scale;           // S = |x0| + sum|xi|
+    std::vector<double> seg_bound_abs;       // claimed absolute bound
+    std::vector<double> seg_exact_abs;       // |exact| estimate (fp64 compensated)
+    std::uint32_t max_segment = 0;
+    long long segment_count = 0;
+    long long promoted_iterations = 0;       // iterations not in Partial4 rung
+    bool certified = false;
+};
+
+// Absolute error bound for `mode` on a segment of n deltas with
+// scale S and |exact| estimate. +inf when the formula is invalid
+// (k*u >= 1, non-finite inputs).
+double fp_mode_bound(FpMode mode, long long n, double S, double exact_abs,
+                     bool fp64_supported);
+
+// Builds segments+stats+selection for [begin,end). deltas==nullptr
+// materialises the legacy work() deltas. Tolerances both zero =>
+// legacy mirror (all Tree, certified=false, returns true).
+// Fail-closed (returns false, why set) on OOB destinations,
+// non-finite operands, or any segment no mode can certify.
+bool build_fp_segment_plan(const SemanticRequirements& req,
+                           const std::vector<int>& index,
+                           const std::vector<float>* deltas,
+                           const std::vector<float>& initial,
+                           long long begin, long long end,
+                           bool fp64_supported,
+                           FpSegmentPlan& plan, std::string& why,
+                           bool partial4_supported = true,
+                           bool tree_supported = true);
+
+// V7.0: mechanism-choice accounting for accelerator dispatch. The
+// executor increments this when an accelerator slot (conflict_free /
+// atomic) actually executes a batch/window, whether by forced choice
+// or by the cost-aware comparison.
+// NVPTX (NVIDIA GPU) accelerator adapters (PC branch, Stages 18-20).
+// Like the Metal adapters they are opt-in (null in the default
+// backend set) and report the CPU component class (staged variant:
+// near-memory class). Execute conflict-free / integer-atomic /
+// staged windows via embedded PTX; the driver API is loaded with
+// dlopen/LoadLibrary, so no CUDA toolkit is needed at build time and
+// the factories return nullptr (with `why`) whenever libcuda or a
+// suitable device (compute capability >= 8.0) is absent.
 std::unique_ptr<ExecutionBackend> make_nvptx_backend(std::string& why);
 // Multi-stream variant of the CPU-class adapter: submissions
 // round-robin across two CUDA streams so independent batches can be
@@ -840,25 +1172,31 @@ bool query_nvptx_backend_stats(ExecutionBackend* backend,
                                NvptxBackendStats& out);
 // Human-readable device name for test/report output (empty if none).
 std::string nvptx_backend_description();
-// Tier-4 parity: reproducible floating-point indirect update on
-// NVPTX. Computes A[dest] += float(work(i)) * 2^-10 with the same
-// fixed association as the Metal path (per-destination pairwise
-// tree over iteration order), so results are bitwise reproducible
-// across runs and oracle-equal. Operates on float arrays directly;
-// returns false with `why` when NVPTX is unavailable (why is then
-// prefixed "NVPTX backend unavailable") or the input is invalid.
+// Reproducible floating-point indirect update on NVPTX (parity with
+// run_metal_fp_reproducible): fixed association via segmented tree
+// rounds, bitwise reproducible and oracle-equal. Availability
+// failures prefix `why` with "NVPTX backend unavailable".
 bool run_nvptx_fp_reproducible(const std::vector<int>& index,
                                const std::vector<float>& initial,
                                std::vector<float>& result,
                                int work_scale, std::string& why);
+// Stage-15 FP executor slot on NVPTX (parity with
+// make_metal_fp_backend): synchronous wrapper over
+// run_nvptx_fp_reproducible, so execute_region_fp can lease and
+// dispatch FP windows to the GPU. The factory probes full backend
+// availability (driver, device, PTX JIT) and returns nullptr with
+// `why` when NVPTX is unavailable.
+std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_backend(
+    std::string& why);
 
-// V7.0: mechanism-choice accounting for accelerator dispatch. The
-// executor increments this when an accelerator slot (conflict_free /
-// atomic) actually executes a batch/window, whether by forced choice
-// or by the cost-aware comparison.
 struct AcceleratorStats {
     long long windows = 0;
     long long iterations = 0;
+    // Online recalibration report (valid when samples > 0).
+    long long recalibration_samples = 0;
+    double adapted_metal_ns_per_iter = -1.0;
+    long long speculative_segments = 0;
+    long long speculative_rollbacks = 0;
 };
 
 // Which accelerator family's cost terms the mechanism-level choice
@@ -866,7 +1204,6 @@ struct AcceleratorStats {
 // Defaults to Metal, preserving the pre-NVPTX behaviour for existing
 // callers and tests that pass a cost model with Metal slots.
 enum class AcceleratorKind { Metal, Nvptx };
-
 struct ExecutionBackendSet {
     ExecutionBackend* cpu = nullptr;           // null -> built-in CPU
     ExecutionBackend* near_memory = nullptr;   // null -> built-in model
@@ -887,6 +1224,15 @@ struct ExecutionBackendSet {
     int pipeline_depth = 0;
     // Accelerator family for cost estimates (see AcceleratorKind).
     AcceleratorKind accelerator_kind = AcceleratorKind::Metal;
+    // Stage-15 online recalibration: when true (and an accelerator
+    // cost model is supplied), measured submit+wait times adapt the
+    // Metal estimate between batches of one region execution.
+    bool online_recalibration = false;
+    // Stage-15 LRPD-style speculation for sequentially-scheduled
+    // windows: execute segments optimistically as conflict-free,
+    // validate distinctness, roll back to a snapshot and re-execute
+    // sequentially on violation. Correct result either way.
+    bool speculative_segments = false;
 };
 
 struct BenchmarkSample {
@@ -1084,6 +1430,8 @@ struct RegionCache {
     std::vector<Certificate> certs;
     std::vector<ScheduleDecision> schedules;
     std::vector<ExecutionPlan> plans;
+    std::vector<Permission> permissions;
+    long long near_memory_eligible_windows = 0;
 
     long long hits = 0;
     long long misses = 0;
@@ -1153,22 +1501,39 @@ int run_stage6_tests();
 
 // V6.1 narrow Metal conflict-free backend tests (hardware opt-in).
 int run_metal_tests();
-
-// NVPTX conflict-free backend tests (hardware opt-in; SKIP + exit 0
-// when no suitable GPU/libcuda is available).
-int run_nvptx_tests();
-int run_nvptx_fp_repro(long long N);
 int run_metal_sweep();
-int run_nvptx_sweep();
 int run_metal_fp_repro(long long N);
-int run_real_kernels(const std::string& contract_filename, long long N,
-                     const CostModel& model);
-int run_metal_holdout(const CostModel& model);
+int run_nvptx_tests();
+int run_nvptx_sweep();
 int run_nvptx_holdout(const CostModel& model);
 // NVML board-power energy probe for NVPTX execution (Linux only;
 // SKIP + exit 0 without libnvidia-ml or a GPU).
 int run_nvptx_energy();
+int run_nvptx_fp_repro(long long N);
+int run_autotune(const std::string& contract_filename, long long N,
+                 const CostModel& model);
+int run_energy_aware(const std::string& contract_filename, long long N,
+                     const CostModel& model);
+int run_hybrid_split(const std::string& contract_filename, long long N,
+                     const CostModel& model);
+int run_fused_regions(const std::string& contract_filename, long long N,
+                      const CostModel& model);
+int run_speculative(const std::string& contract_filename,
+                      long long N, const CostModel& model);
+int run_schedule_cache(const std::string& contract_filename,
+                         long long N, long long iterations,
+                         const CostModel& model);
+int run_real_kernels(const std::string& contract_filename, long long N,
+                     const CostModel& model);
+int run_metal_holdout(const CostModel& model);
 int run_pe_cores();
+int run_wavefront(long long N);
+int run_coverage_report(const std::string& contract_filename, long long N);
+int run_memory_classes(const std::string& contract_filename, long long N);
+int run_ard_reduce(long long N);
+int run_density(long long N);
+int run_fp_certified(const std::string& contract_filename, long long N);
+int run_write_coverage(const std::string& contract_filename, long long N);
 
 // V5.13 experiments.
 void run_validation_compare(const std::string& contract_filename, long long N);
@@ -1231,7 +1596,17 @@ void execute_near_memory_window(
     NearMemoryStats* stats = nullptr,
     long long dest_min_hint = -1,
     long long dest_span_hint = 0,
-    int work_scale = 1
+    int work_scale = 1,
+    const Data* delta_array = nullptr,
+    const unsigned char* predicate = nullptr,
+    SemanticRequirements::ReductionOp op =
+        SemanticRequirements::ReductionOp::Add,
+    SemanticRequirements::DeltaKind delta_kind =
+        SemanticRequirements::DeltaKind::Work,
+    std::uint64_t delta_constant = 0,
+    int value_width_bits = 64,
+    bool saturating = false,
+    bool own_object = false
 );
 void execute_region_v5(
     const SemanticRequirements& req,
@@ -1251,12 +1626,16 @@ void execute_region_v5(
     // batch/window; when null, a supplied accelerator is used
     // unconditionally (forced). Scheduling/permissions are unaffected.
     const CostModel* accelerator_cost_model = nullptr,
-    AcceleratorStats* accelerator_stats = nullptr
+    AcceleratorStats* accelerator_stats = nullptr,
+    // Stage-15 broadening inputs (legacy defaults preserve behaviour):
+    const Data* delta_array = nullptr,
+    const unsigned char* predicate = nullptr
 );
 bool run_inspector_executor(
     const SemanticRequirements& req,
     const std::vector<int>& index,
-    Data& A
+    Data& A,
+    const Data* delta_array = nullptr
 );
 void save_cost_model(const CostModel& model, const std::string& path,
                      const std::string& calibration);

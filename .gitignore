@@ -21,3 +21,15 @@ llvm/indirect_update_demo.ll
 # Frozen stage checkpoints: duplicate snapshots of earlier trees
 # (sources also live in export_latest.zip history), not new work.
 _stage12_checkpoints/
+_polish_checkpoints/
+
+# SwiftPM build outputs (demo sources are tracked, .build is not).
+demo/macos/.build/
+
+# Local transfer bundles and session artifacts (not source).
+/Transfer from macOS 121226/
+/COmpiler export latest/
+session_id.txt
+mlir/build20/
+/pc_transfer/
+/pc_transfer_old/

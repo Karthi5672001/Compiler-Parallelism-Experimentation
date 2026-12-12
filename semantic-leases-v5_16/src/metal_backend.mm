@@ -36,6 +36,7 @@
 #define Component CarbonComponent
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <cstdio>
 #undef Component
 
 #include "semantic_leases.hpp"
@@ -90,6 +91,60 @@ static inline void sl_atomic_add_pair(device atomic_uint* words,
     atomic_fetch_add((device atomic_uint*)hi_word, hi_delta + carry);
 }
 
+// XOR variant of the pair decomposition (no carry, so the two
+// 32-bit words are independent).
+static inline void sl_atomic_xor_pair(device atomic_uint* words,
+                                      ulong local, ulong delta) {
+    atomic_fetch_xor((device atomic_uint*)&words[2 * local],
+                     uint(delta & 0xffffffff));
+    atomic_fetch_xor((device atomic_uint*)&words[2 * local + 1],
+                     uint(delta >> 32));
+}
+
+// One update step (mirrors sl_apply_op in semantic_leases.hpp).
+// op: 0 add, 1 sub, 2 xor, 3 min, 4 max, 5 overwrite.
+static inline ulong sl_apply(ulong cur, ulong delta, uint op,
+                             uint saturating, ulong mask) {
+    ulong result = cur;
+    switch (op) {
+        case 0:
+            result = saturating ? (mask - cur < delta ? mask : cur + delta)
+                                : cur + delta;
+            break;
+        case 1:
+            result = saturating ? (cur > delta ? cur - delta : 0) : cur - delta;
+            break;
+        case 2:
+            result = cur ^ delta;
+            break;
+        case 3:
+            result = min(cur, delta);
+            break;
+        case 4:
+            result = max(cur, delta);
+            break;
+        default:
+            result = delta;
+            break;
+    }
+    return result & mask;
+}
+
+// Delta selection shared by the kernels: kind 0 = work(), 1 =
+// constant, 2 = per-thread buffer (flat gid).
+static inline ulong sl_pick_delta(uint kind, ulong delta_const,
+                                  device const ulong* deltas,
+                                  uint flat_gid, ulong i,
+                                  uint work_scale) {
+    return kind == 0 ? sl_work(i, work_scale)
+                     : (kind == 1 ? delta_const : deltas[flat_gid]);
+}
+
+// Direct kernels share parameters:
+//   0 index, 1 output slice, 2 work_scale, 3 count, 4 begin,
+//   5 dest_min, 6 span, 7 deltas, 8 predicate (per iteration),
+//   9 delta_kind, 10 delta_const, 11 op, 12 saturating,
+//   13 row_width, 14 width mask
 kernel void sl_indirect_add(device const int* index [[buffer(0)]],
                             device ulong* output [[buffer(1)]],
                             constant uint& work_scale [[buffer(2)]],
@@ -97,12 +152,26 @@ kernel void sl_indirect_add(device const int* index [[buffer(0)]],
                             constant uint& begin [[buffer(4)]],
                             constant ulong& dest_min [[buffer(5)]],
                             constant ulong& span [[buffer(6)]],
+                            device const ulong* deltas [[buffer(7)]],
+                            device const uchar* predicate [[buffer(8)]],
+                            constant uint& delta_kind [[buffer(9)]],
+                            constant ulong& delta_const [[buffer(10)]],
+                            constant uint& op [[buffer(11)]],
+                            constant uint& saturating [[buffer(12)]],
+                            constant uint& row_width [[buffer(13)]],
+                            constant ulong& mask [[buffer(14)]],
                             uint gid [[thread_position_in_grid]]) {
-    if (gid >= count) return;
-    const ulong local = ulong(index[gid]) - dest_min;
+    const ulong total = ulong(count) * ulong(row_width);
+    if (gid >= total) return;
+    const uint iter = gid / row_width;
+    if (predicate[iter] == 0) return;
+    const ulong dest = ulong(index[iter]) * ulong(row_width) +
+                       ulong(gid % row_width);
+    const ulong local = dest - dest_min;
     if (local >= span) return;  // outside the authorised span
-    const ulong i = ulong(begin) + ulong(gid);
-    output[local] += sl_work(i, work_scale);
+    const ulong delta = sl_pick_delta(delta_kind, delta_const, deltas, gid,
+                                      ulong(begin) + ulong(iter), work_scale);
+    output[local] = sl_apply(output[local], delta, op, saturating, mask);
 }
 
 kernel void sl_indirect_add_atomic(device const int* index [[buffer(0)]],
@@ -112,18 +181,40 @@ kernel void sl_indirect_add_atomic(device const int* index [[buffer(0)]],
                                    constant uint& begin [[buffer(4)]],
                                    constant ulong& dest_min [[buffer(5)]],
                                    constant ulong& span [[buffer(6)]],
+                                   device const ulong* deltas [[buffer(7)]],
+                                   device const uchar* predicate [[buffer(8)]],
+                                   constant uint& delta_kind [[buffer(9)]],
+                                   constant ulong& delta_const [[buffer(10)]],
+                                   constant uint& op [[buffer(11)]],
+                                   constant uint& saturating [[buffer(12)]],
+                                   constant uint& row_width [[buffer(13)]],
+                                   constant ulong& mask [[buffer(14)]],
                                    uint gid [[thread_position_in_grid]]) {
-    if (gid >= count) return;
-    const ulong local = ulong(index[gid]) - dest_min;
+    (void)saturating;
+    (void)mask;  // host rejects saturating/sub-64 atomic submits
+    const ulong total = ulong(count) * ulong(row_width);
+    if (gid >= total) return;
+    const uint iter = gid / row_width;
+    if (predicate[iter] == 0) return;
+    const ulong dest = ulong(index[iter]) * ulong(row_width) +
+                       ulong(gid % row_width);
+    const ulong local = dest - dest_min;
     if (local >= span) return;  // outside the authorised span
-    const ulong i = ulong(begin) + ulong(gid);
-    sl_atomic_add_pair(output, local, sl_work(i, work_scale));
+    const ulong delta = sl_pick_delta(delta_kind, delta_const, deltas, gid,
+                                      ulong(begin) + ulong(iter), work_scale);
+    if (op == 2) {
+        sl_atomic_xor_pair(output, local, delta);
+    } else {
+        // sub == add of the two's-complement negation.
+        sl_atomic_add_pair(output, local, op == 1 ? (0UL - delta) : delta);
+    }
 }
 
 // Staged execution: accumulate into a zeroed dense staging buffer
-// (same atomic-pair decomposition), then a merge kernel adds the
-// staging span into the output slice. This mirrors the CPU
-// near-memory model's dense strategy on device.
+// (same atomic-pair decomposition), then a merge kernel applies
+// the staging span to the output slice. Mirrors the CPU
+// near-memory model's dense strategy on device. Row width is 1
+// here (host rejects row-vector staged submits).
 kernel void sl_stage_add(device const int* index [[buffer(0)]],
                          device atomic_uint* staging [[buffer(1)]],
                          constant uint& work_scale [[buffer(2)]],
@@ -131,20 +222,34 @@ kernel void sl_stage_add(device const int* index [[buffer(0)]],
                          constant uint& begin [[buffer(4)]],
                          constant ulong& dest_min [[buffer(5)]],
                          constant ulong& span [[buffer(6)]],
+                         device const ulong* deltas [[buffer(7)]],
+                         device const uchar* predicate [[buffer(8)]],
+                         constant uint& op [[buffer(9)]],
+                         constant uint& delta_kind [[buffer(10)]],
+                         constant ulong& delta_const [[buffer(11)]],
                          uint gid [[thread_position_in_grid]]) {
     if (gid >= count) return;
+    if (predicate[gid] == 0) return;
     const ulong local = ulong(index[gid]) - dest_min;
     if (local >= span) return;
-    const ulong i = ulong(begin) + ulong(gid);
-    sl_atomic_add_pair(staging, local, sl_work(i, work_scale));
+    const ulong delta = sl_pick_delta(delta_kind, delta_const, deltas, gid,
+                                      ulong(begin) + ulong(gid), work_scale);
+    if (op == 2) {
+        sl_atomic_xor_pair(staging, local, delta);
+    } else {
+        sl_atomic_add_pair(staging, local, op == 1 ? (0UL - delta) : delta);
+    }
 }
 
 kernel void sl_stage_merge(device const ulong* staging [[buffer(0)]],
                            device ulong* output [[buffer(1)]],
                            constant ulong& span [[buffer(2)]],
+                           constant uint& op [[buffer(3)]],
+                           constant uint& saturating [[buffer(4)]],
+                           constant ulong& mask [[buffer(5)]],
                            uint gid [[thread_position_in_grid]]) {
     if (gid >= span) return;
-    output[gid] += staging[gid];
+    output[gid] = sl_apply(output[gid], staging[gid], op, saturating, mask);
 }
 
 // Sparse staging (wide destination spans): the host supplies
@@ -158,6 +263,7 @@ kernel void sl_stage_sparse(device const ulong* dests [[buffer(0)]],
                             device atomic_uint* staging [[buffer(3)]],
                             constant ulong& key_count [[buffer(4)]],
                             constant ulong& count [[buffer(5)]],
+                            constant uint& op [[buffer(6)]],
                             uint gid [[thread_position_in_grid]]) {
     if (gid >= count) return;
     const ulong dest = dests[gid];
@@ -172,16 +278,25 @@ kernel void sl_stage_sparse(device const ulong* dests [[buffer(0)]],
         }
     }
     if (lo >= key_count || keys[lo] != dest) return;
-    sl_atomic_add_pair(staging, lo, deltas[gid]);
+    if (op == 2) {
+        sl_atomic_xor_pair(staging, lo, deltas[gid]);
+    } else {
+        sl_atomic_add_pair(staging, lo,
+                           op == 1 ? (0UL - deltas[gid]) : deltas[gid]);
+    }
 }
 
 kernel void sl_merge_sparse(device const ulong* keys [[buffer(0)]],
                             device const ulong* staging [[buffer(1)]],
                             device ulong* output [[buffer(2)]],
                             constant ulong& key_count [[buffer(3)]],
+                            constant uint& op [[buffer(4)]],
+                            constant uint& saturating [[buffer(5)]],
+                            constant ulong& mask [[buffer(6)]],
                             uint gid [[thread_position_in_grid]]) {
     if (gid >= key_count) return;
-    output[keys[gid]] += staging[gid];
+    output[keys[gid]] = sl_apply(output[keys[gid]], staging[gid], op,
+                                 saturating, mask);
 }
 
 // Reproducible FP: partials per iteration (no atomics), gathered
@@ -236,6 +351,66 @@ kernel void sl_fp_segment_finish(device const ulong* keys [[buffer(0)]],
     if (gid >= seg_count) return;
     output[keys[gid]] += totals[seg_starts[gid]];
 }
+
+// Plan D Phase 4: per-segment certified modes (host-sorted deltas).
+// One thread per segment. mode 2 = Partial4, mode 3 = Neumaier;
+// association mirrors the CPU kernels exactly (bitwise parity).
+kernel void sl_fp_seg_partial(device const float* sorted [[buffer(0)]],
+                            device const uint* seg_starts [[buffer(1)]],
+                            device const uint* seg_modes [[buffer(2)]],
+                            device float* partials [[buffer(3)]],
+                            constant uint& seg_count [[buffer(4)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= seg_count) return;
+    const uint b = seg_starts[gid];
+    const uint e = seg_starts[gid + 1];
+    if (seg_modes[gid] == 2) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint k = b; k < e; ++k) {
+            const float d = sorted[k];
+            const uint p = (k - b) & 3u;
+            if (p == 0) a0 += d;
+            else if (p == 1) a1 += d;
+            else if (p == 2) a2 += d;
+            else a3 += d;
+        }
+        partials[gid * 4 + 0] = a0;
+        partials[gid * 4 + 1] = a1;
+        partials[gid * 4 + 2] = a2;
+        partials[gid * 4 + 3] = a3;
+    } else {
+        float sum = 0.0f, c = 0.0f;
+        for (uint k = b; k < e; ++k) {
+            const float d = sorted[k];
+            const float t = sum + d;
+            if (fabs(sum) >= fabs(d)) c += (sum - t) + d;
+            else c += (d - t) + sum;
+            sum = t;
+        }
+        partials[gid * 4 + 0] = sum;
+        partials[gid * 4 + 1] = c;
+        partials[gid * 4 + 2] = 0.0f;
+        partials[gid * 4 + 3] = 0.0f;
+    }
+}
+
+kernel void sl_fp_seg_combine(device const float* partials [[buffer(0)]],
+                              device const uint* seg_modes [[buffer(1)]],
+                              device const ulong* keys [[buffer(2)]],
+                              device float* output [[buffer(3)]],
+                              constant uint& seg_count [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= seg_count) return;
+    float total = 0.0f;
+    if (seg_modes[gid] == 2) {
+        total = (partials[gid * 4 + 0] + partials[gid * 4 + 1]) +
+                (partials[gid * 4 + 2] + partials[gid * 4 + 3]);
+    } else {
+        total = partials[gid * 4 + 0] + partials[gid * 4 + 1];
+    }
+    output[keys[gid]] += total;
+}
+
 )METAL";
 
 struct PendingWork {
@@ -252,6 +427,8 @@ struct PendingWork {
     id<MTLBuffer> dests_buffer = nil;
     id<MTLBuffer> deltas_buffer = nil;
     id<MTLBuffer> keys_buffer = nil;
+    id<MTLBuffer> predicate_buffer = nil;
+    id<MTLBuffer> direct_deltas_buffer = nil;
 };
 
 // Shared request validation + destination-span resolution for every
@@ -261,6 +438,25 @@ struct ResolvedMetalRequest {
     long long dest_min = 0;
     long long span = 0;
 };
+
+std::uint32_t metal_op_code(SemanticRequirements::ReductionOp op) {
+    switch (op) {
+        case SemanticRequirements::ReductionOp::Sub: return 1;
+        case SemanticRequirements::ReductionOp::Xor: return 2;
+        case SemanticRequirements::ReductionOp::Min: return 3;
+        case SemanticRequirements::ReductionOp::Max: return 4;
+        case SemanticRequirements::ReductionOp::Overwrite: return 5;
+        default: return 0;
+    }
+}
+
+std::uint32_t metal_delta_kind_code(SemanticRequirements::DeltaKind kind) {
+    switch (kind) {
+        case SemanticRequirements::DeltaKind::Constant: return 1;
+        case SemanticRequirements::DeltaKind::Array: return 2;
+        default: return 0;
+    }
+}
 
 bool resolve_metal_request(const ExecutionRequest& request,
                            ResolvedMetalRequest& out, std::string& why) {
@@ -318,7 +514,8 @@ public:
                  id<MTLComputePipelineState> stage_sparse_pipeline,
                  id<MTLComputePipelineState> merge_sparse_pipeline,
                  ComponentKind kind,
-                 id<MTLCommandQueue> extra_queue = nil)
+                 id<MTLCommandQueue> extra_queue = nil,
+                 bool resident = false)
         : device_(device),
           queue_(queue),
           cf_pipeline_(cf_pipeline),
@@ -327,6 +524,7 @@ public:
           merge_pipeline_(merge_pipeline),
           stage_sparse_pipeline_(stage_sparse_pipeline),
           merge_sparse_pipeline_(merge_sparse_pipeline),
+          resident_mode_(resident),
           kind_(kind) {
         queues_.push_back(queue_);
         if (extra_queue) queues_.push_back(extra_queue);
@@ -374,6 +572,28 @@ public:
         const long long count = resolved.count;
         const long long dest_min = resolved.dest_min;
         const long long span = resolved.span;
+        const SemanticRequirements& req = *request.requirements;
+        if (request.row_width < 1) {
+            why = "Metal submission row width must be >= 1";
+            return false;
+        }
+        if (request.mode == ScheduleMode::AtomicParallel &&
+            (!(req.reduction_op == SemanticRequirements::ReductionOp::Add ||
+               req.reduction_op == SemanticRequirements::ReductionOp::Sub ||
+               req.reduction_op == SemanticRequirements::ReductionOp::Xor) ||
+             req.value_width_bits < 64 || req.saturating)) {
+            why = "Metal atomic backend requires add/sub/xor at 64-bit "
+                  "non-saturating semantics";
+            return false;
+        }
+        if (req.delta_kind == SemanticRequirements::DeltaKind::Array &&
+            (request.delta_array == nullptr ||
+             request.delta_array->size() <
+                 static_cast<std::size_t>(request.end *
+                                          request.row_width))) {
+            why = "Metal submission delta array is missing or short";
+            return false;
+        }
 
         @autoreleasepool {
             const std::size_t index_bytes =
@@ -396,18 +616,65 @@ public:
             // not a fresh allocation per submission). Cached buffers
             // are recopied on every submission, so interleaved CPU
             // windows between GPU batches can never go stale.
-            std::memcpy(index_buffer.contents,
-                        request.index->data() + request.begin, index_bytes);
+            const bool skip_index =
+                resident_mode_ && resident_index_valid_ &&
+                resident_index_ == request.index &&
+                resident_begin_ == request.begin &&
+                resident_end_ == request.end && pending_.empty();
+            if (!skip_index) {
+                std::memcpy(index_buffer.contents,
+                            request.index->data() + request.begin,
+                            index_bytes);
+            }
 
             const std::size_t span_bytes =
                 static_cast<std::size_t>(span) * sizeof(std::uint64_t);
-            std::memcpy(output_buffer.contents,
-                        request.output->data() + dest_min, span_bytes);
+            const bool skip_output =
+                resident_mode_ && resident_output_valid_ &&
+                resident_output_ == request.output &&
+                resident_dest_min_ == dest_min &&
+                resident_span_ == span && pending_.empty();
+            if (!skip_output) {
+                std::memcpy(output_buffer.contents,
+                            request.output->data() + dest_min, span_bytes);
+            }
 
             const std::uint32_t work_scale = static_cast<std::uint32_t>(
                 std::max(0, request.requirements->work_scale));
             std::memcpy(scale_buffer_.contents, &work_scale,
                         sizeof(work_scale));
+
+            id<MTLBuffer> deltas_buffer = nil;
+            if (req.delta_kind == SemanticRequirements::DeltaKind::Array) {
+                deltas_buffer = [device_ newBufferWithBytes:
+                    request.delta_array->data() +
+                        static_cast<std::size_t>(request.begin *
+                                                 request.row_width)
+                    length:static_cast<std::size_t>(
+                               count * request.row_width) *
+                               sizeof(std::uint64_t)
+                    options:MTLResourceStorageModeShared];
+            } else {
+                deltas_buffer = [device_ newBufferWithLength:sizeof(std::uint64_t)
+                                                     options:MTLResourceStorageModeShared];
+            }
+            id<MTLBuffer> predicate_buffer = nil;
+            if (request.predicate) {
+                predicate_buffer = [device_ newBufferWithBytes:
+                    request.predicate + request.begin
+                    length:static_cast<std::size_t>(count)
+                    options:MTLResourceStorageModeShared];
+            } else {
+                std::vector<unsigned char> ones(
+                    static_cast<std::size_t>(count), 1);
+                predicate_buffer = [device_ newBufferWithBytes:ones.data()
+                    length:ones.size()
+                    options:MTLResourceStorageModeShared];
+            }
+            if (!deltas_buffer || !predicate_buffer) {
+                why = "Metal buffer allocation failed";
+                return false;
+            }
 
             id<MTLCommandBuffer> command = [next_queue() commandBuffer];
             id<MTLComputeCommandEncoder> encoder =
@@ -444,12 +711,44 @@ public:
             [encoder setBytes:&gpu_span
                        length:sizeof(gpu_span)
                        atIndex:6];
+            [encoder setBuffer:deltas_buffer offset:0 atIndex:7];
+            [encoder setBuffer:predicate_buffer offset:0 atIndex:8];
+            const std::uint32_t gpu_delta_kind =
+                metal_delta_kind_code(req.delta_kind);
+            const std::uint64_t gpu_delta_const = req.delta_constant;
+            const std::uint32_t gpu_op = metal_op_code(req.reduction_op);
+            const std::uint32_t gpu_saturating = req.saturating ? 1u : 0u;
+            const std::uint32_t gpu_row =
+                static_cast<std::uint32_t>(request.row_width);
+            const std::uint64_t gpu_mask =
+                sl_width_mask(req.value_width_bits);
+            [encoder setBytes:&gpu_delta_kind
+                       length:sizeof(gpu_delta_kind)
+                       atIndex:9];
+            [encoder setBytes:&gpu_delta_const
+                       length:sizeof(gpu_delta_const)
+                       atIndex:10];
+            [encoder setBytes:&gpu_op
+                       length:sizeof(gpu_op)
+                       atIndex:11];
+            [encoder setBytes:&gpu_saturating
+                       length:sizeof(gpu_saturating)
+                       atIndex:12];
+            [encoder setBytes:&gpu_row
+                       length:sizeof(gpu_row)
+                       atIndex:13];
+            [encoder setBytes:&gpu_mask
+                       length:sizeof(gpu_mask)
+                       atIndex:14];
 
             NSUInteger width = std::min<NSUInteger>(
                 pipeline.maxTotalThreadsPerThreadgroup, 256);
             if (width == 0) width = 1;
+            const NSUInteger total_threads =
+                static_cast<NSUInteger>(count) *
+                static_cast<NSUInteger>(request.row_width);
             const NSUInteger groups =
-                (static_cast<NSUInteger>(count) + width - 1) / width;
+                (total_threads + width - 1) / width;
             [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
                    threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
             [encoder endEncoding];
@@ -458,11 +757,28 @@ public:
             const std::uint64_t id = next_id_++;
             pending_[id] = PendingWork{command, index_buffer, output_buffer,
                                        scale_buffer_, nil, request.output,
-                                       dest_min, span};
+                                       dest_min, span, false, nil, nil, nil,
+                                       predicate_buffer, deltas_buffer};
             ++stat_submissions_;
             stat_iterations_ += count;
-            stat_bytes_transferred_ +=
-                static_cast<long long>(index_bytes + 2 * span_bytes);
+            stat_bytes_transferred_ += static_cast<long long>(
+                (skip_index ? 0 : index_bytes) +
+                (skip_output ? span_bytes : 2 * span_bytes) +
+                (req.delta_kind == SemanticRequirements::DeltaKind::Array
+                     ? static_cast<std::size_t>(count * request.row_width) *
+                           sizeof(std::uint64_t)
+                     : 0) +
+                static_cast<std::size_t>(count));
+            if (resident_mode_) {
+                resident_output_ = request.output;
+                resident_dest_min_ = dest_min;
+                resident_span_ = span;
+                resident_output_valid_ = true;
+                resident_index_ = request.index;
+                resident_begin_ = request.begin;
+                resident_end_ = request.end;
+                resident_index_valid_ = true;
+            }
             token.id = id;
             token.state = ExecutionCompletion::Pending;
         }
@@ -557,6 +873,22 @@ private:
         const long long count = resolved.count;
         const long long dest_min = resolved.dest_min;
         const long long span = resolved.span;
+        const SemanticRequirements& req = *request.requirements;
+        if (request.row_width != 1 ||
+            !(req.reduction_op == SemanticRequirements::ReductionOp::Add ||
+              req.reduction_op == SemanticRequirements::ReductionOp::Sub ||
+              req.reduction_op == SemanticRequirements::ReductionOp::Xor)) {
+            why = "Metal staged backend requires row_width=1 and "
+                  "add/sub/xor semantics";
+            return false;
+        }
+        if (req.delta_kind == SemanticRequirements::DeltaKind::Array &&
+            (request.delta_array == nullptr ||
+             request.delta_array->size() <
+                 static_cast<std::size_t>(request.end))) {
+            why = "Metal staged submission delta array is missing or short";
+            return false;
+        }
         // Dense staging allocates one uint64 per destination in the
         // span; refuse absurd spans instead of attempting a huge
         // allocation (the executor's dense rule keeps this path on
@@ -605,6 +937,38 @@ private:
             std::memcpy(scale_buffer_.contents, &work_scale,
                         sizeof(work_scale));
 
+            id<MTLBuffer> deltas_buffer = nil;
+            if (req.delta_kind == SemanticRequirements::DeltaKind::Array) {
+                deltas_buffer = [device_ newBufferWithBytes:
+                    request.delta_array->data() +
+                        static_cast<std::size_t>(request.begin *
+                                                 request.row_width)
+                    length:static_cast<std::size_t>(
+                               count * request.row_width) *
+                               sizeof(std::uint64_t)
+                    options:MTLResourceStorageModeShared];
+            } else {
+                deltas_buffer = [device_ newBufferWithLength:sizeof(std::uint64_t)
+                                                     options:MTLResourceStorageModeShared];
+            }
+            id<MTLBuffer> predicate_buffer = nil;
+            if (request.predicate) {
+                predicate_buffer = [device_ newBufferWithBytes:
+                    request.predicate + request.begin
+                    length:static_cast<std::size_t>(count)
+                    options:MTLResourceStorageModeShared];
+            } else {
+                std::vector<unsigned char> ones(
+                    static_cast<std::size_t>(count), 1);
+                predicate_buffer = [device_ newBufferWithBytes:ones.data()
+                    length:ones.size()
+                    options:MTLResourceStorageModeShared];
+            }
+            if (!deltas_buffer || !predicate_buffer) {
+                why = "Metal buffer allocation failed";
+                return false;
+            }
+
             id<MTLCommandBuffer> command = [next_queue() commandBuffer];
             if (!command) {
                 why = "Metal command encoding failed";
@@ -641,6 +1005,21 @@ private:
             [stage_encoder setBytes:&gpu_span
                              length:sizeof(gpu_span)
                              atIndex:6];
+            [stage_encoder setBuffer:deltas_buffer offset:0 atIndex:7];
+            [stage_encoder setBuffer:predicate_buffer offset:0 atIndex:8];
+            const std::uint32_t gpu_op = metal_op_code(req.reduction_op);
+            const std::uint32_t gpu_delta_kind =
+                metal_delta_kind_code(req.delta_kind);
+            const std::uint64_t gpu_delta_const = req.delta_constant;
+            [stage_encoder setBytes:&gpu_op
+                             length:sizeof(gpu_op)
+                             atIndex:9];
+            [stage_encoder setBytes:&gpu_delta_kind
+                             length:sizeof(gpu_delta_kind)
+                             atIndex:10];
+            [stage_encoder setBytes:&gpu_delta_const
+                             length:sizeof(gpu_delta_const)
+                             atIndex:11];
             NSUInteger stage_width = std::min<NSUInteger>(
                 stage_pipeline_.maxTotalThreadsPerThreadgroup, 256);
             if (stage_width == 0) stage_width = 1;
@@ -665,6 +1044,18 @@ private:
             [merge_encoder setBytes:&gpu_span
                              length:sizeof(gpu_span)
                              atIndex:2];
+            const std::uint32_t gpu_saturating = req.saturating ? 1u : 0u;
+            const std::uint64_t gpu_mask =
+                sl_width_mask(req.value_width_bits);
+            [merge_encoder setBytes:&gpu_op
+                             length:sizeof(gpu_op)
+                             atIndex:3];
+            [merge_encoder setBytes:&gpu_saturating
+                             length:sizeof(gpu_saturating)
+                             atIndex:4];
+            [merge_encoder setBytes:&gpu_mask
+                             length:sizeof(gpu_mask)
+                             atIndex:5];
             NSUInteger merge_width = std::min<NSUInteger>(
                 merge_pipeline_.maxTotalThreadsPerThreadgroup, 256);
             if (merge_width == 0) merge_width = 1;
@@ -679,7 +1070,9 @@ private:
             const std::uint64_t id = next_id_++;
             pending_[id] = PendingWork{command, index_buffer, output_buffer,
                                        scale_buffer_, staging_buffer,
-                                       request.output, dest_min, span};
+                                       request.output, dest_min, span, false,
+                                       nil, nil, nil, predicate_buffer,
+                                       deltas_buffer};
             ++stat_submissions_;
             stat_iterations_ += count;
             stat_bytes_transferred_ +=
@@ -709,6 +1102,10 @@ private:
         std::vector<Pair> pairs;
         pairs.reserve(static_cast<std::size_t>(count));
         for (long long i = request.begin; i < request.end; ++i) {
+            if (request.predicate &&
+                request.predicate[static_cast<std::size_t>(i)] == 0) {
+                continue;
+            }
             const long long dest =
                 static_cast<long long>((*request.index)[static_cast<std::size_t>(i)]);
             if (dest < dest_min || dest >= dest_min + span) {
@@ -716,7 +1113,9 @@ private:
                 return false;
             }
             pairs.push_back(Pair{static_cast<std::uint64_t>(dest - dest_min),
-                                 work(i, request.requirements->work_scale)});
+                                 sl_iteration_delta(*request.requirements,
+                                                    request.delta_array, i,
+                                                    0)});
         }
         std::sort(pairs.begin(), pairs.end(),
                   [](const Pair& a, const Pair& b) { return a.dest < b.dest; });
@@ -773,7 +1172,9 @@ private:
             const std::uint64_t gpu_keys =
                 static_cast<std::uint64_t>(keys.size());
             const std::uint64_t gpu_count =
-                static_cast<std::uint64_t>(count);
+                static_cast<std::uint64_t>(pairs.size());
+            const std::uint32_t gpu_op =
+                metal_op_code(request.requirements->reduction_op);
 
             id<MTLComputeCommandEncoder> stage_encoder =
                 [command computeCommandEncoder];
@@ -792,11 +1193,14 @@ private:
             [stage_encoder setBytes:&gpu_count
                              length:sizeof(gpu_count)
                              atIndex:5];
+            [stage_encoder setBytes:&gpu_op
+                             length:sizeof(gpu_op)
+                             atIndex:6];
             NSUInteger stage_width = std::min<NSUInteger>(
                 stage_sparse_pipeline_.maxTotalThreadsPerThreadgroup, 256);
             if (stage_width == 0) stage_width = 1;
             const NSUInteger stage_groups =
-                (static_cast<NSUInteger>(count) + stage_width - 1) /
+                (static_cast<NSUInteger>(pairs.size()) + stage_width - 1) /
                 stage_width;
             [stage_encoder dispatchThreadgroups:MTLSizeMake(stage_groups, 1, 1)
                           threadsPerThreadgroup:MTLSizeMake(stage_width, 1, 1)];
@@ -816,6 +1220,19 @@ private:
             [merge_encoder setBytes:&gpu_keys
                              length:sizeof(gpu_keys)
                              atIndex:3];
+            const std::uint32_t gpu_saturating =
+                request.requirements->saturating ? 1u : 0u;
+            const std::uint64_t gpu_mask =
+                sl_width_mask(request.requirements->value_width_bits);
+            [merge_encoder setBytes:&gpu_op
+                             length:sizeof(gpu_op)
+                             atIndex:4];
+            [merge_encoder setBytes:&gpu_saturating
+                             length:sizeof(gpu_saturating)
+                             atIndex:5];
+            [merge_encoder setBytes:&gpu_mask
+                             length:sizeof(gpu_mask)
+                             atIndex:6];
             NSUInteger merge_width = std::min<NSUInteger>(
                 merge_sparse_pipeline_.maxTotalThreadsPerThreadgroup, 256);
             if (merge_width == 0) merge_width = 1;
@@ -848,8 +1265,7 @@ private:
                                     std::size_t& capacity_elements,
                                     std::size_t elements) {
         if (!cache || capacity_elements < elements || !pending_.empty()) {
-            std::size_t capacity = capacity_elements ? capacity_elements * 2
-                                                     : elements;
+            std::size_t capacity = 1;
             while (capacity < elements) capacity *= 2;
             id<MTLBuffer> buffer =
                 [device_ newBufferWithLength:capacity * sizeof(std::uint64_t)
@@ -880,8 +1296,11 @@ private:
     id<MTLBuffer> ensure_output_buffer(std::size_t elements) {
         if (!cached_output_ || cached_output_elements_ < elements ||
             !pending_.empty()) {
-            std::size_t capacity = cached_output_elements_ ? cached_output_elements_ * 2
-                                                           : elements;
+            // Fresh allocations (pipelining) size to the need, not
+            // cached*2: doubling on every in-flight submit grows
+            // capacity exponentially. Sequential growth still lands
+            // on a pow2 >= elements via the loop below.
+            std::size_t capacity = 1;
             while (capacity < elements) capacity *= 2;
             id<MTLBuffer> buffer =
                 [device_ newBufferWithLength:capacity * sizeof(std::uint64_t)
@@ -896,9 +1315,7 @@ private:
     id<MTLBuffer> ensure_staging_buffer(std::size_t elements) {
         if (!cached_staging_ || cached_staging_elements_ < elements ||
             !pending_.empty()) {
-            std::size_t capacity = cached_staging_elements_
-                                       ? cached_staging_elements_ * 2
-                                       : elements;
+            std::size_t capacity = 1;
             while (capacity < elements) capacity *= 2;
             id<MTLBuffer> buffer =
                 [device_ newBufferWithLength:capacity * sizeof(std::uint64_t)
@@ -929,6 +1346,15 @@ private:
     long long stat_submissions_ = 0;
     long long stat_iterations_ = 0;
     long long stat_bytes_transferred_ = 0;
+    bool resident_mode_ = false;
+    bool resident_output_valid_ = false;
+    const Data* resident_output_ = nullptr;
+    long long resident_dest_min_ = 0;
+    long long resident_span_ = 0;
+    bool resident_index_valid_ = false;
+    const std::vector<int>* resident_index_ = nullptr;
+    long long resident_begin_ = 0;
+    long long resident_end_ = 0;
     id<MTLBuffer> cached_dests_ = nil;
     std::size_t cached_dests_elements_ = 0;
     id<MTLBuffer> cached_deltas_ = nil;
@@ -987,6 +1413,8 @@ struct MetalPipelines {
     id<MTLComputePipelineState> fp_gather = nil;
     id<MTLComputePipelineState> fp_tree = nil;
     id<MTLComputePipelineState> fp_finish = nil;
+    id<MTLComputePipelineState> fp_seg_partial = nil;
+    id<MTLComputePipelineState> fp_seg_combine = nil;
 };
 
 // Load (or reuse the cached) pipeline set for the default device.
@@ -1052,6 +1480,12 @@ bool load_metal_pipelines(MetalPipelines& out, std::string& why) {
         loaded.fp_finish =
             make_pipeline(device, library, "sl_fp_segment_finish", why);
         if (!loaded.fp_finish) return false;
+        loaded.fp_seg_partial =
+            make_pipeline(device, library, "sl_fp_seg_partial", why);
+        if (!loaded.fp_seg_partial) return false;
+        loaded.fp_seg_combine =
+            make_pipeline(device, library, "sl_fp_seg_combine", why);
+        if (!loaded.fp_seg_combine) return false;
         cached = loaded;
         cached_registry_id = registry_id;
         out = loaded;
@@ -1061,7 +1495,7 @@ bool load_metal_pipelines(MetalPipelines& out, std::string& why) {
 
 std::unique_ptr<ExecutionBackend> make_metal_backend_of_kind(
     MetalBackend::ComponentKind kind, std::string& why,
-    int queue_count = 1) {
+    int queue_count = 1, bool resident = false) {
     @autoreleasepool {
         MetalPipelines pipelines;
         if (!load_metal_pipelines(pipelines, why)) return nullptr;
@@ -1082,7 +1516,7 @@ std::unique_ptr<ExecutionBackend> make_metal_backend_of_kind(
         return std::unique_ptr<ExecutionBackend>(new MetalBackend(
             pipelines.device, queue, pipelines.cf, pipelines.atomic,
             pipelines.stage, pipelines.merge, pipelines.stage_sparse,
-            pipelines.merge_sparse, kind, extra_queue));
+            pipelines.merge_sparse, kind, extra_queue, resident));
     }
 }
 
@@ -1104,6 +1538,13 @@ std::unique_ptr<ExecutionBackend> make_metal_pipelined_backend(
     return make_metal_backend_of_kind(
         MetalBackend::ComponentKind::CpuClass, why,
         /*queue_count=*/2);
+}
+
+std::unique_ptr<ExecutionBackend> make_metal_resident_backend(
+    std::string& why) {
+    return make_metal_backend_of_kind(
+        MetalBackend::ComponentKind::CpuClass, why,
+        /*queue_count=*/1, /*resident=*/true);
 }
 
 bool run_metal_fp_reproducible(const std::vector<int>& index,
@@ -1374,6 +1815,212 @@ bool run_metal_fp_reproducible(const std::vector<int>& index,
 std::unique_ptr<ExecutionBackend> make_metal_conflict_free_backend(
     std::string& why) {
     return make_metal_backend(why);
+}
+
+namespace {
+
+// Plan D Phase 4: execute a certified segment plan on Metal.
+// sorted_deltas are already in plan order; keys are absolute
+// destinations; seg_modes use kernel codes (2=Partial4, 3=Neumaier).
+bool run_metal_fp_plan(const std::vector<float>& sorted_deltas,
+                       const std::vector<std::uint32_t>& seg_starts,
+                       const std::vector<std::uint32_t>& seg_modes,
+                       const std::vector<std::uint64_t>& keys,
+                       const std::vector<float>& initial,
+                       std::vector<float>& result, std::string& why) {
+    @autoreleasepool {
+        if (initial.empty()) {
+            why = "FP plan run has an empty output buffer";
+            return false;
+        }
+        result = initial;
+        if (keys.empty()) { why.clear(); return true; }
+        MetalPipelines pipelines;
+        if (!load_metal_pipelines(pipelines, why)) return false;
+        id<MTLCommandQueue> queue = [pipelines.device newCommandQueue];
+        if (!queue) {
+            why = "Metal command queue creation failed";
+            return false;
+        }
+        auto make_buf = [&](const void* data, std::size_t bytes) {
+            return data
+                ? [pipelines.device newBufferWithBytes:data length:bytes
+                        options:MTLResourceStorageModeShared]
+                : [pipelines.device newBufferWithLength:bytes
+                        options:MTLResourceStorageModeShared];
+        };
+        id<MTLBuffer> b_sorted = make_buf(sorted_deltas.data(),
+            sorted_deltas.size() * sizeof(float));
+        id<MTLBuffer> b_starts = make_buf(seg_starts.data(),
+            seg_starts.size() * sizeof(std::uint32_t));
+        id<MTLBuffer> b_modes = make_buf(seg_modes.data(),
+            seg_modes.size() * sizeof(std::uint32_t));
+        id<MTLBuffer> b_keys = make_buf(keys.data(),
+            keys.size() * sizeof(std::uint64_t));
+        id<MTLBuffer> b_out = make_buf(result.data(),
+            result.size() * sizeof(float));
+        id<MTLBuffer> b_scratch = make_buf(nullptr,
+            keys.size() * 4 * sizeof(float));
+        if (!b_sorted || !b_starts || !b_modes || !b_keys || !b_out ||
+            !b_scratch) {
+            why = "Metal FP plan buffer allocation failed";
+            return false;
+        }
+        const std::uint32_t seg_count =
+            static_cast<std::uint32_t>(keys.size());
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        if (!cmd) {
+            why = "Metal FP plan command encoding failed";
+            return false;
+        }
+        NSUInteger width = std::min<NSUInteger>(
+            pipelines.fp_seg_partial.maxTotalThreadsPerThreadgroup, 256);
+        if (width == 0) width = 1;
+        const NSUInteger groups = (seg_count + width - 1) / width;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pipelines.fp_seg_partial];
+        [enc setBuffer:b_sorted offset:0 atIndex:0];
+        [enc setBuffer:b_starts offset:0 atIndex:1];
+        [enc setBuffer:b_modes offset:0 atIndex:2];
+        [enc setBuffer:b_scratch offset:0 atIndex:3];
+        [enc setBytes:&seg_count length:sizeof(seg_count) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc endEncoding];
+        // Separate dispatch = hard materialisation boundary: the
+        // combine tree below cannot be reassociated into the
+        // partials kernel (observed otherwise: Apple compiler
+        // regroups (a0+a1)+(a2+a3), breaking CPU bitwise parity).
+        id<MTLComputeCommandEncoder> enc2 = [cmd computeCommandEncoder];
+        [enc2 setComputePipelineState:pipelines.fp_seg_combine];
+        [enc2 setBuffer:b_scratch offset:0 atIndex:0];
+        [enc2 setBuffer:b_modes offset:0 atIndex:1];
+        [enc2 setBuffer:b_keys offset:0 atIndex:2];
+        [enc2 setBuffer:b_out offset:0 atIndex:3];
+        [enc2 setBytes:&seg_count length:sizeof(seg_count) atIndex:4];
+        [enc2 dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+        [enc2 endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) {
+            why = "Metal FP plan command buffer did not complete";
+            if (cmd.error)
+                why += ": " + std::string(
+                    cmd.error.localizedDescription.UTF8String);
+            return false;
+        }
+        std::memcpy(result.data(), b_out.contents,
+                    result.size() * sizeof(float));
+        why.clear();
+        return true;
+    }
+}
+
+class MetalFpBackend final : public FloatExecutionBackend {
+public:
+    const Component& component() const override {
+        static Component relaxed = [] {
+            Component cpu = make_cpu_component();
+            cpu.name = "metal_fp";
+            cpu.numerical_mode = "relaxed";
+            cpu.reduction_semantics =
+                SemanticRequirements::ReductionSemantics::
+                    FloatingPointRelaxed;
+            cpu.guaranteed = RequiresBounds | RequiresReductionAddition |
+                             RequiresFloatingPointRelaxed;
+            return cpu;
+        }();
+        return relaxed;
+    }
+    bool supports_fp_partial4() const override { return false; }
+    bool supports_fp_tree() const override { return false; }
+    bool fp_bitwise_deterministic() const override { return false; }
+    bool submit_fp(const FpExecutionRequest& request, CompletionToken& token,
+                   std::string& why) override {
+        token = CompletionToken{};
+        if (!request.requirements || !request.index || !request.output ||
+            request.begin < 0 || request.end < request.begin ||
+            request.end > static_cast<long long>(request.index->size())) {
+            why = "invalid FP execution request";
+            token.state = ExecutionCompletion::Failed;
+            return false;
+        }
+        std::vector<int> subindex(
+            request.index->begin() + static_cast<std::size_t>(request.begin),
+            request.index->begin() + static_cast<std::size_t>(request.end));
+        std::vector<float> result;
+        if (request.plan) {
+            // Plan D Phase 4: certified per-segment modes. Only
+            // Partial4/Neumaier are supported on Metal (no fp64 in
+            // MSL; executor preflight filters the ladder by
+            // supports_fp64_accum()). Anything else fails closed.
+            const FpSegmentPlan& plan = *request.plan;
+            std::vector<std::uint32_t> modes;
+            modes.reserve(plan.seg_dest.size());
+            for (FpMode m : plan.seg_mode) {
+                if (m == FpMode::Partial4) modes.push_back(2);
+                else if (m == FpMode::Neumaier) modes.push_back(3);
+                else {
+                    why = "Metal FP plan mode unsupported";
+                    token.state = ExecutionCompletion::Failed;
+                    return false;
+                }
+            }
+            std::vector<float> sorted;
+            sorted.reserve(plan.order.size());
+            for (std::uint32_t off : plan.order) {
+                const long long i = request.begin + off;
+                sorted.push_back(request.deltas
+                    ? (*request.deltas)[static_cast<std::size_t>(i)]
+                    : static_cast<float>(work(i, request.requirements->work_scale)) *
+                          0.0009765625f);
+            }
+            std::vector<std::uint64_t> keys;
+            keys.reserve(plan.seg_dest.size());
+            for (int d : plan.seg_dest)
+                keys.push_back(static_cast<std::uint64_t>(d));
+            if (!run_metal_fp_plan(sorted, plan.seg_starts, modes, keys,
+                                   *request.output, result, why)) {
+                token.state = ExecutionCompletion::Failed;
+                return false;
+            }
+            *request.output = std::move(result);
+            token.state = ExecutionCompletion::Completed;
+            return true;
+        }
+        if (!run_metal_fp_reproducible(subindex, *request.output, result,
+                                       request.requirements->work_scale,
+                                       why)) {
+            token.state = ExecutionCompletion::Failed;
+            return false;
+        }
+        *request.output = std::move(result);
+        token.state = ExecutionCompletion::Completed;
+        return true;
+    }
+    ExecutionCompletion poll_fp(CompletionToken& token,
+                                std::string&) override {
+        return token.state;
+    }
+    bool wait_fp(CompletionToken& token, std::string& why) override {
+        if (token.state != ExecutionCompletion::Completed) {
+            why = "synchronous Metal FP request did not complete";
+            return false;
+        }
+        return true;
+    }
+};
+
+}  // namespace
+
+std::unique_ptr<FloatExecutionBackend> make_metal_fp_backend(
+    std::string& why) {
+    MetalPipelines pipelines;
+    if (!load_metal_pipelines(pipelines, why)) return nullptr;
+    why.clear();
+    return std::unique_ptr<FloatExecutionBackend>(new MetalFpBackend());
 }
 
 std::string metal_backend_description() {

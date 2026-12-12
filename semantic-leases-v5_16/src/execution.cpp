@@ -1,5 +1,7 @@
 #include "semantic_leases.hpp"
 
+#include <unordered_set>
+
 // Tier-4 observability: os_signpost intervals (Apple) around region
 // execution and backend submit/wait, visible in Instruments. No-op
 // on other platforms. RAII so every return path ends its intervals.
@@ -69,6 +71,21 @@ std::uint64_t work(long long i, int work_scale) {
     return x & 1023ULL;
 }
 
+std::uint64_t sl_iteration_delta(const SemanticRequirements& req,
+                                 const Data* delta_array, long long iter,
+                                 int lane) {
+    switch (req.delta_kind) {
+        case SemanticRequirements::DeltaKind::Constant:
+            return req.delta_constant;
+        case SemanticRequirements::DeltaKind::Array:
+            return (*delta_array)[static_cast<std::size_t>(
+                iter * req.row_width + lane)];
+        case SemanticRequirements::DeltaKind::Work:
+        default:
+            return work(iter, req.work_scale);
+    }
+}
+
 double milliseconds(
     Clock::time_point a,
     Clock::time_point b
@@ -130,8 +147,51 @@ void execute_near_memory_window(
     NearMemoryStats* stats,
     long long dest_min_hint,
     long long dest_span_hint,
-    int work_scale
+    int work_scale,
+    const Data* delta_array,
+    const unsigned char* predicate,
+    SemanticRequirements::ReductionOp op,
+    SemanticRequirements::DeltaKind delta_kind,
+    std::uint64_t delta_constant,
+    int value_width_bits,
+    bool saturating,
+    bool own_object
 ) {
+    const std::uint64_t width_mask = sl_width_mask(value_width_bits);
+    const std::uint64_t staged_identity =
+        op == SemanticRequirements::ReductionOp::Min ? ~0ULL : 0ULL;
+    auto delta_of = [&](long long i) -> std::uint64_t {
+        switch (delta_kind) {
+            case SemanticRequirements::DeltaKind::Constant:
+                return delta_constant;
+            case SemanticRequirements::DeltaKind::Array:
+                return (*delta_array)[static_cast<std::size_t>(i)];
+            default:
+                return work(i, work_scale);
+        }
+    };
+    auto combine = [&](std::uint64_t staged, std::uint64_t delta) {
+        switch (op) {
+            case SemanticRequirements::ReductionOp::Sub:
+                return staged + delta;  // merged by subtraction
+            case SemanticRequirements::ReductionOp::Xor:
+                return staged ^ delta;
+            case SemanticRequirements::ReductionOp::Min:
+                return std::min(staged, delta);
+            case SemanticRequirements::ReductionOp::Max:
+                return std::max(staged, delta);
+            case SemanticRequirements::ReductionOp::Overwrite:
+                return delta;
+            default:
+                return staged + delta;
+        }
+    };
+    auto merge_apply = [&](std::uint64_t cur, std::uint64_t staged) {
+        return sl_apply_op(cur, staged, op, saturating, width_mask);
+    };
+    auto active = [&](long long i) {
+        return predicate == nullptr || predicate[static_cast<std::size_t>(i)] != 0;
+    };
     const long long iters = std::max<long long>(0, end - begin);
     bool dense_requested =
         dest_min_hint >= 0 && use_dense_staging(dest_span_hint, iters);
@@ -180,6 +240,10 @@ void execute_near_memory_window(
     if (parallel_dense) strategy = Strategy::ParallelDense;
     else if (parallel_staging) strategy = Strategy::ParallelHash;
     else if (dense_requested) strategy = Strategy::SerialDense;
+    // OwnObject action: the backend owns the staging buffer for this
+    // window -- prefer the single-owner serial dense strategy when
+    // the dense rule allows it.
+    if (own_object && dense_requested) strategy = Strategy::SerialDense;
 
     const auto alloc_start = Clock::now();
 
@@ -193,14 +257,15 @@ void execute_near_memory_window(
             dense_buffers.assign(
                 static_cast<std::size_t>(thread_count),
                 std::vector<std::uint64_t>(
-                    static_cast<std::size_t>(dest_span_hint), 0));
+                    static_cast<std::size_t>(dest_span_hint),
+                    staged_identity));
             break;
         case Strategy::ParallelHash:
             hash_buffers.resize(static_cast<std::size_t>(thread_count));
             break;
         case Strategy::SerialDense:
             dense_buffer.assign(
-                static_cast<std::size_t>(dest_span_hint), 0);
+                static_cast<std::size_t>(dest_span_hint), staged_identity);
             break;
         case Strategy::SerialHash:
             hash_staging.reserve(static_cast<std::size_t>(iters));
@@ -216,10 +281,12 @@ void execute_near_memory_window(
                 auto& buffer = dense_buffers[static_cast<std::size_t>(tid)];
                 #pragma omp for schedule(static)
                 for (long long i = begin; i < end; ++i) {
-                    buffer[static_cast<std::size_t>(
+                    if (!active(i)) continue;
+                    auto& slot = buffer[static_cast<std::size_t>(
                         static_cast<long long>(
                             index[static_cast<std::size_t>(i)]) -
-                        dest_min_hint)] += work(i, work_scale);
+                        dest_min_hint)];
+                    slot = combine(slot, delta_of(i));
                 }
             }
             break;
@@ -231,23 +298,33 @@ void execute_near_memory_window(
                 auto& local = hash_buffers[static_cast<std::size_t>(tid)];
                 #pragma omp for schedule(static)
                 for (long long i = begin; i < end; ++i) {
-                    local[index[static_cast<std::size_t>(i)]] += work(i, work_scale);
+                    if (!active(i)) continue;
+                    auto [it, inserted] = local.try_emplace(
+                        index[static_cast<std::size_t>(i)], staged_identity);
+                    (void)inserted;
+                    it->second = combine(it->second, delta_of(i));
                 }
             }
             break;
 
         case Strategy::SerialDense:
             for (long long i = begin; i < end; ++i) {
-                dense_buffer[static_cast<std::size_t>(
+                if (!active(i)) continue;
+                auto& slot = dense_buffer[static_cast<std::size_t>(
                     static_cast<long long>(
                         index[static_cast<std::size_t>(i)]) -
-                    dest_min_hint)] += work(i, work_scale);
+                    dest_min_hint)];
+                slot = combine(slot, delta_of(i));
             }
             break;
 
         case Strategy::SerialHash:
             for (long long i = begin; i < end; ++i) {
-                hash_staging[index[static_cast<std::size_t>(i)]] += work(i, work_scale);
+                if (!active(i)) continue;
+                auto [it, inserted] = hash_staging.try_emplace(
+                    index[static_cast<std::size_t>(i)], staged_identity);
+                (void)inserted;
+                it->second = combine(it->second, delta_of(i));
             }
             break;
     }
@@ -257,13 +334,16 @@ void execute_near_memory_window(
     switch (strategy) {
         case Strategy::ParallelDense:
             for (long long off = 0; off < dest_span_hint; ++off) {
-                std::uint64_t sum = 0;
+                std::uint64_t staged = staged_identity;
                 for (int t = 0; t < thread_count; ++t) {
-                    sum += dense_buffers[static_cast<std::size_t>(t)]
-                                        [static_cast<std::size_t>(off)];
+                    staged = combine(
+                        staged,
+                        dense_buffers[static_cast<std::size_t>(t)]
+                                     [static_cast<std::size_t>(off)]);
                 }
-                if (sum != 0) {
-                    A[static_cast<std::size_t>(dest_min_hint + off)] += sum;
+                if (staged != staged_identity) {
+                    auto& target = A[static_cast<std::size_t>(dest_min_hint + off)];
+                    target = merge_apply(target, staged);
                     ++merged_entries;
                 }
             }
@@ -272,7 +352,8 @@ void execute_near_memory_window(
         case Strategy::ParallelHash:
             for (auto& local : hash_buffers) {
                 for (const auto& entry : local) {
-                    A[static_cast<std::size_t>(entry.first)] += entry.second;
+                    auto& target = A[static_cast<std::size_t>(entry.first)];
+                    target = merge_apply(target, entry.second);
                     ++merged_entries;
                 }
             }
@@ -282,8 +363,9 @@ void execute_near_memory_window(
             for (long long off = 0; off < dest_span_hint; ++off) {
                 const std::uint64_t value =
                     dense_buffer[static_cast<std::size_t>(off)];
-                if (value != 0) {
-                    A[static_cast<std::size_t>(dest_min_hint + off)] += value;
+                if (value != staged_identity) {
+                    auto& target = A[static_cast<std::size_t>(dest_min_hint + off)];
+                    target = merge_apply(target, value);
                     ++merged_entries;
                 }
             }
@@ -291,7 +373,8 @@ void execute_near_memory_window(
 
         case Strategy::SerialHash:
             for (const auto& entry : hash_staging) {
-                A[static_cast<std::size_t>(entry.first)] += entry.second;
+                auto& target = A[static_cast<std::size_t>(entry.first)];
+                target = merge_apply(target, entry.second);
                 ++merged_entries;
             }
             break;
@@ -396,7 +479,8 @@ unsigned actions_for_mode(ScheduleMode mode) {
 bool supports_leased_execution(ScheduleMode mode) {
     return mode == ScheduleMode::ConflictFreeParallel ||
            mode == ScheduleMode::AtomicParallel ||
-           mode == ScheduleMode::NearMemoryStaged;
+           mode == ScheduleMode::NearMemoryStaged ||
+           mode == ScheduleMode::WavefrontParallel;
 }
 
 bool backend_matches(ExecutionBackend* backend, ScheduleMode mode,
@@ -469,10 +553,34 @@ void execute_region_v5(
     bool expire_after_use,
     const ExecutionBackendSet* backends,
     const CostModel* accelerator_cost_model,
-    AcceleratorStats* accelerator_stats
+    AcceleratorStats* accelerator_stats,
+    const Data* delta_array,
+    const unsigned char* predicate
 ) {
     application_work_started = false;
     SignpostInterval region_interval(SignpostKind::Region);
+    // Stage-15 lease deadline (0 = none): wall-clock budget for the
+    // whole region execution; checked before every batch/window
+    // submission. In-flight pipelined batches drain through the
+    // normal failure path (leases fail terminally, never retried).
+    const auto deadline_start = Clock::now();
+    auto past_deadline = [&]() {
+        if (req.lease_deadline_ms <= 0) return false;
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() -
+                                                      deadline_start)
+                .count();
+        return elapsed_ms > static_cast<double>(req.lease_deadline_ms);
+    };
+    auto actions_for_batch = [&](ScheduleMode batch_mode) {
+        unsigned actions = actions_for_mode(batch_mode);
+        if (req.prefetch_hint) actions |= LeasePrefetch;
+        if (batch_mode == ScheduleMode::NearMemoryStaged &&
+            req.own_object_hint) {
+            actions |= LeaseOwnObject;
+        }
+        return actions;
+    };
 
     // TOCTOU model (V5.1): hold lease ownership for the whole
     // execution. Generation re-checks happen under this lock, so a
@@ -504,6 +612,17 @@ void execute_region_v5(
         effective.near_memory = owned_near_memory.get();
     }
     if (!effective.sequential) effective.sequential = effective.cpu;
+
+    // Stage-15 online recalibration: a mutable copy of the caller's
+    // cost model whose Metal per-iteration term adapts (EMA) to
+    // measured submit+wait times as batches complete. Only the
+    // mechanism choice reads it; scheduling/permissions untouched.
+    CostModel adaptive_model;
+    const CostModel* effective_accel_model = accelerator_cost_model;
+    if (accelerator_cost_model && effective.online_recalibration) {
+        adaptive_model = *accelerator_cost_model;
+        effective_accel_model = &adaptive_model;
+    }
 
     // No leased execution if any window lacks a usable lease where
     // one is required, is unsafe, or has no backend that matches the
@@ -582,7 +701,9 @@ void execute_region_v5(
                  perm != Permission::ConflictFreeParallel) ||
                 ((mode == ScheduleMode::AtomicParallel ||
                   mode == ScheduleMode::NearMemoryStaged) &&
-                 perm != Permission::AtomicReduction);
+                 perm != Permission::AtomicReduction) ||
+                (mode == ScheduleMode::WavefrontParallel &&
+                 perm != Permission::WavefrontParallel);
             if (mode_exceeds_permission) {
                 lease_manager.expire_all();
                 return;
@@ -590,7 +711,8 @@ void execute_region_v5(
 
             if (supports_leased_execution(mode) &&
                 (perm == Permission::ConflictFreeParallel ||
-                 perm == Permission::AtomicReduction) &&
+                 perm == Permission::AtomicReduction ||
+                 perm == Permission::WavefrontParallel) &&
                 !lease_manager.is_usable(certs[w].region_id,
                                          static_cast<int>(w),
                                          component_id, generations,
@@ -701,6 +823,11 @@ void execute_region_v5(
                        cur < certs.size() &&
                        schedules[cur].mode ==
                            ScheduleMode::ConflictFreeParallel) {
+                    if (past_deadline()) {
+                        failure_why = "lease deadline exceeded";
+                        failed = true;
+                        break;
+                    }
                     CfBatchInfo batch = compute_cf_batch(cur);
                     const long long batch_span =
                         batch.run_max - batch.run_min + 1;
@@ -709,7 +836,7 @@ void execute_region_v5(
                     if (!accelerator_is_profitable(
                             batch_iterations, batch_span, req.work_scale,
                             effective.accelerator_kind,
-                            accelerator_cost_model)) {
+                            effective_accel_model)) {
                         break;
                     }
                     bool overlaps = false;
@@ -739,9 +866,14 @@ void execute_region_v5(
                     request.begin = batch.batch_begin;
                     request.end = batch.batch_end;
                     request.mode = mode;
-                    request.destination_min = batch.run_min;
-                    request.destination_span = batch_span;
+                    request.destination_min =
+                        batch.run_min * req.row_width;
+                    request.destination_span = batch_span * req.row_width;
                     request.near_memory_stats = near_memory_stats;
+                    request.delta_array = delta_array;
+                    request.predicate = predicate;
+                    request.row_width = req.row_width;
+                    request.actions = actions_for_batch(mode);
                     application_work_started = true;
                     any_submitted = true;
                     CompletionToken token;
@@ -881,6 +1013,10 @@ void execute_region_v5(
             // V6.0: mark every covered lease in flight before
             // submitting the batch. No lease can be reused while the
             // component owns it.
+            if (past_deadline()) {
+                lease_manager.expire_all();
+                return;
+            }
             std::vector<std::size_t> submitted;
             bool submitted_ok = submit_leases(
                 lease_manager, certs, w, run_end, cpu_component_id,
@@ -905,11 +1041,17 @@ void execute_region_v5(
             // windows are pairwise disjoint), so an accelerator can
             // transfer only the touched span instead of all of A.
             // The CPU backend ignores these fields for this mode.
-            request.destination_min = run_min;
-            request.destination_span = run_max - run_min + 1;
+            request.destination_min = run_min * req.row_width;
+            request.destination_span =
+                (run_max - run_min + 1) * req.row_width;
             request.near_memory_stats = near_memory_stats;
+            request.delta_array = delta_array;
+            request.predicate = predicate;
+            request.row_width = req.row_width;
+            request.actions = actions_for_batch(mode);
 
             application_work_started = true;
+            const auto batch_submit_start = Clock::now();
             const long long batch_span = run_max - run_min + 1;
             const long long batch_iterations = batch_end - batch_begin;
             ExecutionBackend* accelerator = effective.conflict_free;
@@ -918,7 +1060,7 @@ void execute_region_v5(
                 accelerator_is_profitable(batch_iterations, batch_span,
                                           req.work_scale,
                                           effective.accelerator_kind,
-                                          accelerator_cost_model);
+                                          effective_accel_model);
             ExecutionBackend* backend =
                 use_accelerator ? accelerator : effective.cpu;
             CompletionToken token;
@@ -950,6 +1092,24 @@ void execute_region_v5(
                 return;
             }
 
+            if (use_accelerator && effective_accel_model == &adaptive_model &&
+                batch_iterations > 0) {
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(
+                        Clock::now() - batch_submit_start)
+                        .count();
+                const double observed_ns_per_iter =
+                    elapsed_ms * 1e6 / static_cast<double>(batch_iterations);
+                adaptive_model.metal_ns_per_iter =
+                    0.8 * adaptive_model.metal_ns_per_iter +
+                    0.2 * observed_ns_per_iter;
+                if (accelerator_stats) {
+                    ++accelerator_stats->recalibration_samples;
+                    accelerator_stats->adapted_metal_ns_per_iter =
+                        adaptive_model.metal_ns_per_iter;
+                }
+            }
+
             // Completion (not submission) is what retires the leases.
             bool all_completed = false;
             complete_submitted_leases(lease_manager, certs, submitted,
@@ -961,6 +1121,15 @@ void execute_region_v5(
                                       "completion transition rejected");
                 lease_manager.expire_all();
                 return;
+            }
+            // Plan N: modelled RFO elision on certified-coverage
+            // staged windows (accounting only; values unchanged).
+            if (mode == ScheduleMode::NearMemoryStaged &&
+                near_memory_stats &&
+                certs[w].coverage_status == EvidenceStatus::Proved) {
+                near_memory_stats->coverage_saved_bytes +=
+                    certs[w].covered_elements *
+                    static_cast<long long>(req.row_width) * 8;
             }
             if (use_accelerator && accelerator != effective.cpu &&
                 accelerator_stats) {
@@ -975,6 +1144,10 @@ void execute_region_v5(
         bool completed = false;
         if (mode == ScheduleMode::AtomicParallel ||
             mode == ScheduleMode::NearMemoryStaged) {
+            if (past_deadline()) {
+                lease_manager.expire_all();
+                return;
+            }
             std::vector<std::size_t> submitted;
             if (!submit_leases(lease_manager, certs, w, w + 1,
                                component_id, generations,
@@ -994,9 +1167,15 @@ void execute_region_v5(
             request.begin = s;
             request.end = e;
             request.mode = mode;
-            request.destination_min = certs[w].destination_min;
-            request.destination_span = certs[w].destination_span;
+            request.destination_min =
+                certs[w].destination_min * req.row_width;
+            request.destination_span =
+                certs[w].destination_span * req.row_width;
             request.near_memory_stats = near_memory_stats;
+            request.delta_array = delta_array;
+            request.predicate = predicate;
+            request.row_width = req.row_width;
+            request.actions = actions_for_batch(mode);
 
             application_work_started = true;
             // V7.0: atomic windows may use the atomic accelerator
@@ -1004,18 +1183,39 @@ void execute_region_v5(
             // the same mechanism-level profitability choice as
             // conflict-free batches. The staged backend selects its
             // dense or sparse staging internally by span width.
+            // Metal slots honour only add/sub/xor (atomic) and
+            // add/sub/xor (staged); other ops stay on CPU backends.
+            // (Per-backend capability extension point for CUDA etc.)
+            auto metal_op_ok = [&](ScheduleMode m) {
+                const auto op = req.reduction_op;
+                const bool add_sub_xor =
+                    op == SemanticRequirements::ReductionOp::Add ||
+                    op == SemanticRequirements::ReductionOp::Sub ||
+                    op == SemanticRequirements::ReductionOp::Xor;
+                if (m == ScheduleMode::AtomicParallel) {
+                    return add_sub_xor && req.value_width_bits == 64 &&
+                           !req.saturating;
+                }
+                if (m == ScheduleMode::NearMemoryStaged) {
+                    return add_sub_xor && req.row_width == 1;
+                }
+                return true;  // conflict-free: Metal applies all ops
+            };
             ExecutionBackend* accelerator =
                 mode == ScheduleMode::AtomicParallel
                     ? effective.atomic
                 : mode == ScheduleMode::NearMemoryStaged
                     ? effective.staged
                     : nullptr;
+            if (accelerator && !metal_op_ok(mode)) {
+                accelerator = nullptr;
+            }
             const bool use_accelerator =
                 accelerator != nullptr &&
                 accelerator_is_profitable(e - s, certs[w].destination_span,
                                           req.work_scale,
                                           effective.accelerator_kind,
-                                          accelerator_cost_model);
+                                          effective_accel_model);
             ExecutionBackend* backend =
                 use_accelerator ? accelerator
                 : mode == ScheduleMode::AtomicParallel
@@ -1069,7 +1269,265 @@ void execute_region_v5(
             completed = true;
         }
 
+        if (!completed && mode == ScheduleMode::WavefrontParallel &&
+            req.row_width == 1) {
+            // Plan B Phase 1: level-ordered execution. Levels run
+            // sequentially; iterations within a level are pairwise
+            // independent (distance evidence) and run in parallel.
+            // Lease lifecycle mirrors the FP executor: submit,
+            // execute levels, complete only after all levels done.
+            std::vector<std::size_t> submitted;
+            if (!submit_leases(lease_manager, certs, w, w + 1, component_id,
+                               generations, actions_for_mode(mode),
+                               req.requirements_hash, submitted)) {
+                lease_manager.expire_all();
+                return;
+            }
+            application_work_started = true;
+            if (past_deadline()) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id, "deadline exceeded");
+                lease_manager.expire_all();
+                return;
+            }
+            const std::uint64_t width_mask =
+                sl_width_mask(req.value_width_bits);
+            const auto levels = wavefront_partition(
+                s, e, wavefront_effective_width(req, A.size()),
+                req.wavefront_min_distance);
+            for (const auto& level : levels) {
+#pragma omp parallel for schedule(static)
+                for (long long li = 0;
+                     li < static_cast<long long>(level.size()); ++li) {
+                    const long long i =
+                        level[static_cast<std::size_t>(li)];
+                    if (predicate &&
+                        predicate[static_cast<std::size_t>(i)] == 0) {
+                        continue;
+                    }
+                    auto& target = A[static_cast<std::size_t>(
+                        index[static_cast<std::size_t>(i)])];
+                    target = sl_apply_op(
+                        target,
+                        sl_iteration_delta(req, delta_array, i, 0),
+                        req.reduction_op, req.saturating, width_mask);
+                }
+            }
+            bool all_completed = false;
+            complete_submitted_leases(lease_manager, certs, submitted,
+                                      component_id, expire_after_use,
+                                      all_completed);
+            if (!all_completed) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id,
+                                      "completion transition rejected");
+                lease_manager.expire_all();
+                return;
+            }
+            completed = true;
+        }
+
+        if (!completed && mode == ScheduleMode::Sequential &&
+            req.density_requested && delta_array && req.row_width == 1) {
+            // Plan E completion: density compaction in the main
+            // executor. Build the nonzero-delta list for this
+            // window; above theta, fall through to the dense
+            // sequential submit below (list discarded).
+            std::vector<long long> compact_list;
+            compact_list.reserve(static_cast<std::size_t>(e - s));
+            for (long long i = s; i < e; ++i)
+                if (sl_iteration_delta(req, delta_array, i, 0) != 0)
+                    compact_list.push_back(i);
+            const double density =
+                static_cast<double>(compact_list.size()) /
+                static_cast<double>(std::max(1LL, e - s));
+            if (density <= req.density_theta) {
+                const std::uint64_t width_mask =
+                    sl_width_mask(req.value_width_bits);
+                application_work_started = true;
+                for (long long i : compact_list) {
+                    if (past_deadline()) {
+                        lease_manager.expire_all();
+                        return;
+                    }
+                    if (predicate &&
+                        predicate[static_cast<std::size_t>(i)] == 0) {
+                        continue;
+                    }
+                    auto& target = A[static_cast<std::size_t>(
+                        index[static_cast<std::size_t>(i)])];
+                    target = sl_apply_op(
+                        target,
+                        sl_iteration_delta(req, delta_array, i, 0),
+                        req.reduction_op, req.saturating, width_mask);
+                }
+                completed = true;
+            }
+        }
+
         if (!completed) {
+            // Stage-15 LRPD-style speculation: sequentially-scheduled
+            // windows execute segment-by-segment optimistically as
+            // conflict-free; a distinctness validation over the
+            // segment decides commit vs snapshot-rollback + sequential
+            // re-execution. Result is the sequential one either way.
+            bool speculative_done = false;
+            if (effective.speculative_segments && req.row_width == 1) {
+                ExecutionBackend* spec_backend =
+                    effective.conflict_free ? effective.conflict_free
+                                            : effective.cpu;
+                if (spec_backend &&
+                    spec_backend->supports(
+                        ScheduleMode::ConflictFreeParallel)) {
+                    speculative_done = true;
+                    const long long span_begin = certs[w].destination_min;
+                    const long long span_len = certs[w].destination_span;
+                    const bool span_ok =
+                        span_begin >= 0 && span_len > 0 &&
+                        span_begin + span_len <=
+                            static_cast<long long>(A.size());
+                    if (!span_ok) {
+                        lease_manager.expire_all();
+                        return;
+                    }
+                    // Segment granularity bounds rollback waste:
+                    // CPU speculation uses small segments (cheap
+                    // launches), accelerator speculation larger ones
+                    // (launch latency dominates). Full LRPD prefix
+                    // commit within a segment is a refinement over
+                    // this segment-granularity rollback.
+                    // LRPD-style segment commit (pre-validated):
+                    // scan the segment in order for the first
+                    // duplicate destination; execute the distinct
+                    // prefix conflict-free, the duplicate iteration
+                    // sequentially, then continue with the remainder.
+                    // No speculative work is wasted (the scan touches
+                    // only the index array), and no snapshot/undo log
+                    // is needed -- unlike classic LRPD's in-flight
+                    // detection, this fits black-box backend submits.
+                    // Pointer-chasing the first duplicate also bounds
+                    // the sequential fallback to single iterations.
+                    const long long kSegmentSize =
+                        spec_backend == effective.cpu ? 8192 : 4096;
+                    auto submit_range = [&](long long range_begin,
+                                            long long range_end,
+                                            ScheduleMode range_mode) {
+                        ExecutionRequest request;
+                        request.requirements = &req;
+                        request.index = &index;
+                        request.output = &A;
+                        request.begin = range_begin;
+                        request.end = range_end;
+                        request.mode = range_mode;
+                        request.destination_min = span_begin;
+                        request.destination_span = span_len;
+                        request.near_memory_stats = near_memory_stats;
+                        request.delta_array = delta_array;
+                        request.predicate = predicate;
+                        request.row_width = 1;
+                        request.actions = actions_for_batch(range_mode);
+                        application_work_started = true;
+                        CompletionToken token;
+                        std::string why;
+                        bool ok;
+                        {
+                            SignpostInterval interval(SignpostKind::Submit);
+                            ok = spec_backend->submit(request, token, why);
+                        }
+                        if (ok && token.state ==
+                                      ExecutionCompletion::Pending) {
+                            SignpostInterval interval(SignpostKind::Wait);
+                            ok = spec_backend->wait(token, why);
+                            if (!ok) {
+                                token.state = ExecutionCompletion::Failed;
+                            }
+                        }
+                        return ok && token.state ==
+                                         ExecutionCompletion::Completed;
+                    };
+                    for (long long seg = s;
+                         seg < e && speculative_done; seg += kSegmentSize) {
+                        const long long seg_end =
+                            std::min(seg + kSegmentSize, e);
+                        long long cur = seg;
+                        while (cur < seg_end) {
+                            if (past_deadline()) {
+                                lease_manager.expire_all();
+                                return;
+                            }
+                            // Find first duplicate in [cur, seg_end).
+                            long long first_dup = -1;
+                            if (span_len <= std::max(65536LL,
+                                                     4 * (seg_end - cur))) {
+                                std::vector<unsigned char> seen(
+                                    static_cast<std::size_t>(span_len), 0);
+                                for (long long i = cur;
+                                     i < seg_end && first_dup < 0; ++i) {
+                                    if (predicate &&
+                                        predicate[static_cast<std::size_t>(i)] ==
+                                            0) {
+                                        continue;
+                                    }
+                                    const long long dest =
+                                        static_cast<long long>(
+                                            index[static_cast<std::size_t>(i)]) -
+                                        span_begin;
+                                    if (dest < 0 || dest >= span_len ||
+                                        seen[static_cast<std::size_t>(dest)]) {
+                                        first_dup = i;
+                                    } else {
+                                        seen[static_cast<std::size_t>(dest)] = 1;
+                                    }
+                                }
+                            } else {
+                                std::unordered_set<long long> seen;
+                                seen.reserve(static_cast<std::size_t>(seg_end - cur));
+                                for (long long i = cur;
+                                     i < seg_end && first_dup < 0; ++i) {
+                                    if (predicate &&
+                                        predicate[static_cast<std::size_t>(i)] ==
+                                            0) {
+                                        continue;
+                                    }
+                                    if (!seen.insert(static_cast<long long>(
+                                                         index[static_cast<std::size_t>(i)]))
+                                             .second) {
+                                        first_dup = i;
+                                    }
+                                }
+                            }
+                            const long long run_end =
+                                first_dup < 0 ? seg_end : first_dup;
+                            if (run_end > cur) {
+                                if (accelerator_stats) {
+                                    ++accelerator_stats->speculative_segments;
+                                }
+                                if (!submit_range(
+                                        cur, run_end,
+                                        ScheduleMode::ConflictFreeParallel)) {
+                                    lease_manager.expire_all();
+                                    return;
+                                }
+                                cur = run_end;
+                            }
+                            if (first_dup >= 0) {
+                                if (accelerator_stats) {
+                                    ++accelerator_stats
+                                          ->speculative_rollbacks;
+                                }
+                                if (!submit_range(
+                                        first_dup, first_dup + 1,
+                                        ScheduleMode::Sequential)) {
+                                    lease_manager.expire_all();
+                                    return;
+                                }
+                                cur = first_dup + 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!speculative_done) {
             ExecutionRequest request;
             request.requirements = &req;
             request.index = &index;
@@ -1077,11 +1535,21 @@ void execute_region_v5(
             request.begin = s;
             request.end = e;
             request.mode = ScheduleMode::Sequential;
-            request.destination_min = certs[w].destination_min;
-            request.destination_span = certs[w].destination_span;
+            request.destination_min =
+                certs[w].destination_min * req.row_width;
+            request.destination_span =
+                certs[w].destination_span * req.row_width;
             request.near_memory_stats = near_memory_stats;
+            request.delta_array = delta_array;
+            request.predicate = predicate;
+            request.row_width = req.row_width;
+            request.actions = actions_for_batch(request.mode);
 
             application_work_started = true;
+            if (past_deadline()) {
+                lease_manager.expire_all();
+                return;
+            }
             ExecutionBackend* backend = backend_for_mode(effective,
                                                          request.mode);
             CompletionToken token;
@@ -1106,6 +1574,7 @@ void execute_region_v5(
                 lease_manager.expire_any_component(
                     certs[w].region_id, static_cast<int>(w));
             }
+            }  // if (!speculative_done)
         }
         ++w;
     }
@@ -1120,12 +1589,202 @@ void execute_region_v5(
 // execute it immediately, then move on. No whole-region rejection
 // guarantee: earlier windows may already have executed when a
 // later window proves unsafe. Returns false if stopped early.
+// Stage-15 FP executor slot: leased execution over float arrays.
+// Issues leases itself (FP pipelines are experiment-constructed),
+// submits per window through the float backend, and retires leases
+// only after wait — the same lifecycle discipline as the uint64
+// executor. Association is the fixed tree (see fp_tree_apply_range
+// / sl_fp_tree_round), identical across backends.
+bool execute_region_fp(const SemanticRequirements& req,
+                       const std::vector<int>& index,
+                       std::vector<float>& A,
+                       const std::vector<Certificate>& certs,
+                       const std::vector<ScheduleDecision>& schedules,
+                       LeaseManager& lease_manager,
+                       const ObjectGenerations& generations,
+                       bool& application_work_started,
+                       FloatExecutionBackend* backend,
+                       bool expire_after_use,
+                       const std::vector<float>* deltas) {
+    std::vector<Certificate> certs_owned = certs;
+    const std::vector<Certificate>& certs_ref = certs_owned;
+    application_work_started = false;
+    if (!backend || schedules.size() != certs_ref.size()) return false;
+    SignpostInterval region_interval(SignpostKind::Region);
+    std::lock_guard<std::mutex> ownership_lock(*lease_manager.ownership_mutex);
+    lease_manager.revoke_stale(generations);
+    const Component& component = backend->component();
+    const int component_id = component.id;
+
+    // Preflight: bounds proved + backend component matches entries
+    // are only checked via issue eligibility below; bounds here.
+    for (const Certificate& cert : certs) {
+        if (cert.bounds_status != EvidenceStatus::Proved) return false;
+    }
+    // Plan D Phase 3 preflight: when tolerances are set, build and
+    // deeply validate a certified segment plan for EVERY window
+    // before any lease is issued (fail-closed: nothing executed,
+    // application_work_started stays false). A is still the
+    // untouched initial state here.
+    std::vector<FpSegmentPlan> plans;
+    const bool fp_certified_req =
+        req.fp_error_tolerance_rel > 0.0 ||
+        req.fp_error_tolerance_abs_ulps > 0.0;
+    if (fp_certified_req) {
+        if (req.fp_deterministic_cross_device &&
+            !backend->fp_bitwise_deterministic()) {
+            return false;  // cannot certify bitwise determinism here
+        }
+        plans.resize(certs_owned.size());
+        // deterministic_cross_device forces the common-denominator
+        // ladder (no Fp64Accum) so CPU and Metal plans - and hence
+        // bitwise results - agree whenever the contract asks for it.
+        const bool fp64_ok = backend->supports_fp64_accum() &&
+                             !req.fp_deterministic_cross_device;
+        const bool p4_ok = backend->supports_fp_partial4() &&
+                           !req.fp_deterministic_cross_device;
+        const bool tree_ok = backend->supports_fp_tree();
+        for (std::size_t w = 0; w < certs_owned.size(); ++w) {
+            std::string pwhy;
+            if (!build_fp_segment_plan(
+                    req, index, deltas, A, certs_owned[w].window_begin,
+                    certs_owned[w].window_end, fp64_ok, plans[w], pwhy,
+                    p4_ok, tree_ok)) {
+                return false;
+            }
+            Certificate& c = certs_owned[w];
+            c.fp_certified = true;
+            c.fp_segments = plans[w].segment_count;
+            c.fp_promoted_iterations = plans[w].promoted_iterations;
+            c.fp_max_bound_abs = 0.0;
+            for (double b : plans[w].seg_bound_abs)
+                c.fp_max_bound_abs = std::max(c.fp_max_bound_abs, b);
+            c.fp_mode_summary = fp_mode_summary_of(plans[w]);
+            c.claims.push_back("fp_error_bound_certified");
+            c.certificate_bytes = measure_certificate_bytes(c);
+            std::string vwhy;
+            if (!validate_fp_certification(
+                    c, req, index, deltas, A, c.window_begin, c.window_end,
+                    fp64_ok, plans[w], vwhy, p4_ok, tree_ok)) {
+                return false;
+            }
+        }
+    }
+
+    // Issue all leases before any work (fail before starting).
+    for (std::size_t w = 0; w < certs_ref.size(); ++w) {
+        if (schedules[w].mode == ScheduleMode::Sequential) continue;
+        const Permission perm = determine_permission(certs_ref[w], req);
+        if (!lease_manager.issue(certs_ref[w], component, perm, generations, req,
+                                 LeaseScope::Window, LeaseCompute,
+                                 schedules[w].mode)) {
+            lease_manager.expire_all();
+            return false;
+        }
+    }
+
+    const auto deadline_start = Clock::now();
+    auto past_deadline = [&]() {
+        if (req.lease_deadline_ms <= 0) return false;
+        return std::chrono::duration<double, std::milli>(Clock::now() -
+                                                         deadline_start)
+                   .count() > static_cast<double>(req.lease_deadline_ms);
+    };
+
+    for (std::size_t w = 0; w < certs_ref.size(); ++w) {
+        const long long begin = certs_ref[w].window_begin;
+        const long long end = certs_ref[w].window_end;
+        const bool leased = schedules[w].mode != ScheduleMode::Sequential;
+        std::vector<std::size_t> submitted;
+        if (past_deadline()) {
+            lease_manager.expire_all();
+            return false;
+        }
+        if (leased) {
+            if (!submit_leases(lease_manager, certs, w, w + 1, component_id,
+                               generations, LeaseCompute,
+                               req.requirements_hash, submitted)) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id,
+                                      "FP lease submission rejected");
+                lease_manager.expire_all();
+                return false;
+            }
+        }
+        FpExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &A;
+        request.begin = begin;
+        request.end = end;
+        request.deltas = deltas;
+        if (fp_certified_req) request.plan = &plans[w];
+        application_work_started = true;
+        CompletionToken token;
+        std::string why;
+        bool ok;
+        {
+            SignpostInterval interval(SignpostKind::Submit);
+            ok = backend->submit_fp(request, token, why);
+        }
+        if (ok && token.state == ExecutionCompletion::Pending) {
+            SignpostInterval interval(SignpostKind::Wait);
+            ok = backend->wait_fp(token, why);
+            if (!ok) token.state = ExecutionCompletion::Failed;
+        }
+        if (!ok || token.state != ExecutionCompletion::Completed) {
+            if (leased) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id,
+                                      why.empty()
+                                          ? "FP execution failed"
+                                          : why);
+            }
+            lease_manager.expire_all();
+            return false;
+        }
+        if (leased) {
+            bool all_completed = false;
+            complete_submitted_leases(lease_manager, certs, submitted,
+                                      component_id, expire_after_use,
+                                      all_completed);
+            if (!all_completed) {
+                fail_submitted_leases(lease_manager, certs, submitted,
+                                      component_id,
+                                      "completion transition rejected");
+                lease_manager.expire_all();
+                return false;
+            }
+        } else if (expire_after_use) {
+            lease_manager.expire_any_component(
+                certs_ref[w].region_id, static_cast<int>(w));
+        }
+    }
+    if (expire_after_use) {
+        lease_manager.expire_invocation_scoped();
+    }
+    return true;
+}
+
 bool run_inspector_executor(
     const SemanticRequirements& req,
     const std::vector<int>& index,
-    Data& A
+    Data& A,
+    const Data* delta_array
 ) {
     const int work_scale = req.work_scale;
+    (void)work_scale;
+    // The inspector baseline has no predicate/row inputs; array
+    // deltas require the caller-supplied delta_array (Plan E).
+    if ((req.delta_kind == SemanticRequirements::DeltaKind::Array &&
+         !delta_array) ||
+        req.masked || req.row_width > 1) {
+        return false;
+    }
+    const std::uint64_t width_mask = sl_width_mask(req.value_width_bits);
+    auto delta_of = [&](long long i) {
+        return sl_iteration_delta(req, delta_array, i, 0);
+    };
     const ObjectGenerations generations{1, 1};
     const long long N = static_cast<long long>(index.size());
     const long long window = static_cast<long long>(req.window_size);
@@ -1144,25 +1803,64 @@ bool run_inspector_executor(
         const ScheduleDecision decision =
             schedule_window(perm, e - s, req);
 
+        // Plan E: density compaction. Build the nonzero-delta list
+        // once per window; if measured density exceeds theta, fall
+        // through to the dense loops untouched (list discarded).
+        std::vector<long long> compact_list;
+        bool use_compact = false;
+        if (req.density_requested) {
+            compact_list.reserve(static_cast<std::size_t>(e - s));
+            for (long long i = s; i < e; ++i)
+                if (delta_of(i) != 0) compact_list.push_back(i);
+            const double density =
+                static_cast<double>(compact_list.size()) /
+                static_cast<double>(std::max(1LL, e - s));
+            use_compact = density <= req.density_theta;
+            if (!use_compact) compact_list.clear();
+        }
+        auto apply_at = [&](long long i) {
+            auto& target = A[static_cast<std::size_t>(
+                index[static_cast<std::size_t>(i)])];
+            target = sl_apply_op(target, delta_of(i), req.reduction_op,
+                                 req.saturating, width_mask);
+        };
+
         if (decision.mode == ScheduleMode::ConflictFreeParallel) {
+            if (use_compact) {
+#pragma omp parallel for schedule(static)
+                for (long long li = 0;
+                     li < static_cast<long long>(compact_list.size()); ++li)
+                    apply_at(compact_list[static_cast<std::size_t>(li)]);
+            } else {
             #pragma omp parallel for schedule(static)
             for (long long i = s; i < e; ++i) {
-                A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] += work(i, work_scale);
+                auto& target = A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])];
+                target = sl_apply_op(target, delta_of(i), req.reduction_op,
+                                     req.saturating, width_mask);
+            }
             }
         }
         else if (decision.mode == ScheduleMode::AtomicParallel) {
-            #pragma omp parallel for schedule(static)
-            for (long long i = s; i < e; ++i) {
-                const std::size_t target =
-                    static_cast<std::size_t>(index[static_cast<std::size_t>(i)]);
-                const std::uint64_t delta = work(i, work_scale);
-                #pragma omp atomic update
-                A[target] += delta;
+            // Permitted ops here are add/sub/xor/min/max (pipeline
+            // downgrades overwrite/saturating/sub-64 to sequential).
+            #pragma omp critical
+            {
+                for (long long i = s; i < e; ++i) {
+                    auto& target = A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])];
+                    target = sl_apply_op(target, delta_of(i),
+                                         req.reduction_op, req.saturating,
+                                         width_mask);
+                }
             }
+        }
+        else if (use_compact) {
+            for (long long i : compact_list) apply_at(i);
         }
         else {
             for (long long i = s; i < e; ++i) {
-                A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] += work(i, work_scale);
+                auto& target = A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])];
+                target = sl_apply_op(target, delta_of(i), req.reduction_op,
+                                     req.saturating, width_mask);
             }
         }
     }

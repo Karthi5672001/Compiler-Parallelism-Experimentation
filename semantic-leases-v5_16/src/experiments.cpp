@@ -1,5 +1,7 @@
 #include "semantic_leases.hpp"
 
+#include "test_contract.hpp"
+
 #include <array>
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -1653,478 +1655,6 @@ int run_metal_sweep() {
     return 0;
 }
 
-// NVPTX mechanism break-even sweep (mirrors run_metal_sweep): times
-// one conflict-free submission (submit + completion barrier) against
-// the CPU backend across two destination-span shapes and fits
-// per-shape launch/slope terms. From the two slopes the transfer
-// term is derived (compact transfers 20 B/iter: 4 B index + 2x8 B
-// span in/out; wide transfers 4 B/iter plus a constant span), giving
-// suggested CostModel defaults. Printed, not auto-applied. Without
-// libcuda/GPU the factory is unavailable and this reports SKIP.
-int run_nvptx_sweep() {
-    std::string why;
-    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
-    if (!nvptx) {
-        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
-        return 0;
-    }
-    std::unique_ptr<ExecutionBackend> cpu = make_cpu_execution_backend();
-
-    SemanticRequirements req;
-    req.work_scale = 1;
-
-    const long long wide_n = 1LL << 20;
-    const long long sizes[] = {256,     1024,    4096,   16384,
-                               65536,   262144,  1048576};
-    const int warmup_trials = 2;
-    const int measured_trials = 7;
-
-    std::cout << "nvptx_sweep warmup_trials=" << warmup_trials
-              << " measured_trials=" << measured_trials
-              << " work_scale=1 cpu_threads=" << omp_get_max_threads()
-              << " device=" << nvptx_backend_description() << "\n";
-    std::cout << "span_mode,iterations,output_elements,nvptx_median_ms,"
-                 "cpu_median_ms,ratio_nvptx_over_cpu,correct\n";
-
-    auto median_of = [](std::vector<double> values) {
-        std::sort(values.begin(), values.end());
-        return values[values.size() / 2];
-    };
-
-    double compact_slope_ms = 0.0, compact_intercept_ms = 0.0;
-    double wide_slope_ms = 0.0;
-
-    for (const char* span_mode : {"compact", "wide"}) {
-        const bool wide = std::string(span_mode) == "wide";
-        std::vector<double> fit_x;
-        std::vector<double> fit_y;
-
-        for (const long long iters : sizes) {
-            const long long out_n = wide ? wide_n : iters;
-            std::vector<int> index(static_cast<std::size_t>(iters));
-            const long long step = wide ? ((wide_n / iters) | 1LL) : 1;
-            for (long long i = 0; i < iters; ++i) {
-                index[static_cast<std::size_t>(i)] =
-                    static_cast<int>((i * step) % out_n);
-            }
-
-            Data expected(static_cast<std::size_t>(out_n), 0);
-            run_sequential(index, expected, 1);
-
-            auto make_request = [&](Data& output) {
-                ExecutionRequest request;
-                request.requirements = &req;
-                request.index = &index;
-                request.output = &output;
-                request.begin = 0;
-                request.end = iters;
-                request.mode = ScheduleMode::ConflictFreeParallel;
-                request.destination_min = 0;
-                request.destination_span = out_n;
-                return request;
-            };
-
-            bool correct = true;
-            {
-                Data output(static_cast<std::size_t>(out_n), 0);
-                CompletionToken token;
-                std::string fail;
-                const ExecutionRequest request = make_request(output);
-                if (!nvptx->submit(request, token, fail) ||
-                    !nvptx->wait(token, fail) || output != expected) {
-                    correct = false;
-                }
-                Data cpu_output(static_cast<std::size_t>(out_n), 0);
-                CompletionToken cpu_token;
-                const ExecutionRequest cpu_request =
-                    make_request(cpu_output);
-                if (!cpu->submit(cpu_request, cpu_token, fail) ||
-                    cpu_output != expected) {
-                    correct = false;
-                }
-            }
-
-            auto time_backend = [&](ExecutionBackend& backend,
-                                    bool asynchronous) {
-                std::vector<double> samples;
-                for (int trial = 0; trial < warmup_trials + measured_trials;
-                     ++trial) {
-                    Data output(static_cast<std::size_t>(out_n), 0);
-                    CompletionToken token;
-                    std::string fail;
-                    const ExecutionRequest request = make_request(output);
-                    const auto start = Clock::now();
-                    backend.submit(request, token, fail);
-                    if (asynchronous) backend.wait(token, fail);
-                    const auto stop = Clock::now();
-                    if (trial >= warmup_trials) {
-                        samples.push_back(milliseconds(start, stop));
-                    }
-                }
-                return median_of(samples);
-            };
-
-            const double nvptx_ms = time_backend(*nvptx, true);
-            const double cpu_ms = time_backend(*cpu, false);
-            fit_x.push_back(static_cast<double>(iters));
-            fit_y.push_back(nvptx_ms);
-
-            std::cout << span_mode << "," << iters << "," << out_n << ","
-                      << nvptx_ms << "," << cpu_ms << ","
-                      << (cpu_ms > 0.0 ? nvptx_ms / cpu_ms : 0.0) << ","
-                      << (correct ? "yes" : "NO") << "\n";
-        }
-
-        // Least-squares fit nvptx_ms = intercept + slope * iterations.
-        const double n = static_cast<double>(fit_x.size());
-        double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
-        for (std::size_t i = 0; i < fit_x.size(); ++i) {
-            sx += fit_x[i];
-            sy += fit_y[i];
-            sxx += fit_x[i] * fit_x[i];
-            sxy += fit_x[i] * fit_y[i];
-        }
-        const double denom = n * sxx - sx * sx;
-        const double slope_ms = denom != 0.0 ? (n * sxy - sx * sy) / denom : 0.0;
-        const double intercept_ms = (sy - slope_ms * sx) / n;
-        std::cout << "# fit span_mode=" << span_mode
-                  << " launch_overhead_ns=" << intercept_ms * 1e6
-                  << " ns_per_iter=" << slope_ms * 1e6 << "\n";
-        if (wide) {
-            wide_slope_ms = slope_ms;
-        } else {
-            compact_slope_ms = slope_ms;
-            compact_intercept_ms = intercept_ms;
-        }
-    }
-
-    // Derive the three CostModel terms: compact transfers 20 B/iter
-    // (4 B index + 2x8 B span), wide transfers 4 B/iter (span fixed).
-    double transfer_ns = (compact_slope_ms - wide_slope_ms) * 1e6 / 16.0;
-    if (transfer_ns < 0.0) transfer_ns = 0.0;
-    const double per_iter_ns = wide_slope_ms * 1e6 - 4.0 * transfer_ns;
-    std::cout << "# suggested nvptx_launch_overhead_ns="
-              << compact_intercept_ms * 1e6
-              << " nvptx_ns_per_iter="
-              << (per_iter_ns > 0.0 ? per_iter_ns : 0.0)
-              << " nvptx_transfer_ns_per_byte=" << transfer_ns << "\n";
-
-    NvptxBackendStats stats;
-    if (query_nvptx_backend_stats(nvptx.get(), stats)) {
-        std::cout << "# backend_stats submissions=" << stats.submissions
-                  << " iterations=" << stats.iterations
-                  << " bytes_transferred=" << stats.bytes_transferred
-                  << " (cumulative across this sweep)\n";
-    }
-    return 0;
-}
-
-// NVPTX disciplined refit of the cost terms (mirrors
-// run_metal_holdout): measures submit+wait medians on a calibration
-// grid varying iterations and span independently, fits
-//   nvptx_ns = launch + per_iter*iters + transfer*bytes
-// by least squares (normal equations), then scores both the fit and
-// the current CostModel defaults against held-out shapes. Prints
-// suggested values; applying them is a deliberate header edit.
-// Note: measurements in a GPU-passthrough container include shim
-// transfer overhead; recalibrate on bare metal/WSL2 when available.
-int run_nvptx_holdout(const CostModel& current_model) {
-    std::string why;
-    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
-    if (!nvptx) {
-        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
-        return 0;
-    }
-    SemanticRequirements req;
-    req.work_scale = 1;
-
-    auto measure_median_ms = [&](long long iters, long long span) {
-        const long long step = span >= iters ? ((span / iters) | 1LL) : 1;
-        std::vector<int> index(static_cast<std::size_t>(iters));
-        for (long long i = 0; i < iters; ++i) {
-            index[static_cast<std::size_t>(i)] =
-                step == 1 && span < iters
-                    ? static_cast<int>(i % span)
-                    : static_cast<int>((i * step) % span);
-        }
-        std::vector<double> samples;
-        for (int trial = 0; trial < 6; ++trial) {
-            Data output(static_cast<std::size_t>(span), 0);
-            ExecutionRequest request;
-            request.requirements = &req;
-            request.index = &index;
-            request.output = &output;
-            request.begin = 0;
-            request.end = iters;
-            request.mode = ScheduleMode::ConflictFreeParallel;
-            request.destination_min = 0;
-            request.destination_span = span;
-            CompletionToken token;
-            std::string fail;
-            const auto start = Clock::now();
-            nvptx->submit(request, token, fail);
-            nvptx->wait(token, fail);
-            const auto stop = Clock::now();
-            if (trial >= 1) samples.push_back(milliseconds(start, stop));
-        }
-        std::sort(samples.begin(), samples.end());
-        return samples[samples.size() / 2];
-    };
-
-    struct Shape {
-        long long iters;
-        long long span;
-    };
-    const Shape calibration[] = {{4096, 4096},
-                                 {65536, 65536},
-                                 {262144, 262144},
-                                 {1048576, 1048576},
-                                 {4096, 1048576},
-                                 {65536, 1048576}};
-    const Shape holdout[] = {{262144, 1048576}, {16384, 16384}};
-
-    // Normal equations for [1, iters, bytes] -> ns.
-    double ata[3][3] = {};
-    double aty[3] = {};
-    auto row_for = [](const Shape& s) {
-        const double bytes =
-            static_cast<double>(accelerator_transfer_bytes(s.iters, s.span));
-        return std::array<double, 3>{1.0, static_cast<double>(s.iters),
-                                     bytes};
-    };
-    std::cout << "nvptx_holdout calibration (device: "
-              << nvptx_backend_description() << "):\n";
-    for (const Shape& shape : calibration) {
-        const double ns = measure_median_ms(shape.iters, shape.span) * 1e6;
-        const auto x = row_for(shape);
-        for (int r = 0; r < 3; ++r) {
-            aty[r] += x[r] * ns;
-            for (int c = 0; c < 3; ++c) ata[r][c] += x[r] * x[c];
-        }
-        std::cout << "  iters=" << shape.iters << " span=" << shape.span
-                  << " median_ns=" << ns << "\n";
-    }
-    // Gaussian elimination with partial pivoting.
-    double aug[3][4];
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) aug[r][c] = ata[r][c];
-        aug[r][3] = aty[r];
-    }
-    bool singular = false;
-    for (int col = 0; col < 3 && !singular; ++col) {
-        int pivot = col;
-        for (int r = col + 1; r < 3; ++r) {
-            if (std::fabs(aug[r][col]) > std::fabs(aug[pivot][col])) {
-                pivot = r;
-            }
-        }
-        if (std::fabs(aug[pivot][col]) < 1e-12) {
-            singular = true;
-            break;
-        }
-        if (pivot != col) {
-            for (int c = col; c < 4; ++c) std::swap(aug[pivot][c], aug[col][c]);
-        }
-        for (int r = col + 1; r < 3; ++r) {
-            const double factor = aug[r][col] / aug[col][col];
-            for (int c = col; c < 4; ++c) aug[r][c] -= factor * aug[col][c];
-        }
-    }
-    double fitted[3] = {current_model.nvptx_launch_overhead_ns,
-                        current_model.nvptx_ns_per_iter,
-                        current_model.nvptx_transfer_ns_per_byte};
-    if (!singular) {
-        for (int r = 2; r >= 0; --r) {
-            double value = aug[r][3];
-            for (int c = r + 1; c < 3; ++c) value -= aug[r][c] * fitted[c];
-            fitted[r] = value / aug[r][r];
-        }
-    }
-    std::cout << "nvptx_holdout " << (singular ? "SINGULAR fallback=current\n"
-                                               : "fit complete\n");
-    std::cout << "suggested_nvptx_launch_overhead_ns=" << fitted[0] << "\n";
-    std::cout << "suggested_nvptx_ns_per_iter=" << fitted[1] << "\n";
-    std::cout << "suggested_nvptx_transfer_ns_per_byte=" << fitted[2] << "\n";
-
-    auto predict_ns = [](const double params[3], const Shape& s) {
-        const double bytes =
-            static_cast<double>(accelerator_transfer_bytes(s.iters, s.span));
-        return params[0] + params[1] * static_cast<double>(s.iters) +
-               params[2] * bytes;
-    };
-    const double current_params[3] = {
-        current_model.nvptx_launch_overhead_ns,
-        current_model.nvptx_ns_per_iter,
-        current_model.nvptx_transfer_ns_per_byte};
-    std::cout << "nvptx_holdout held-out:\n";
-    for (const Shape& shape : holdout) {
-        const double measured = measure_median_ms(shape.iters, shape.span) * 1e6;
-        const double fit_pred = predict_ns(fitted, shape);
-        const double cur_pred = predict_ns(current_params, shape);
-        auto pct = [](double pred, double actual) {
-            return actual > 0.0 ? std::fabs(pred - actual) / actual * 100.0
-                                : 0.0;
-        };
-        std::cout << "  iters=" << shape.iters << " span=" << shape.span
-                  << " measured_ns=" << measured
-                  << " fit_ns=" << fit_pred << " fit_err_pct=" << pct(fit_pred, measured)
-                  << " current_ns=" << cur_pred
-                  << " current_err_pct=" << pct(cur_pred, measured) << "\n";
-    }
-    return 0;
-}
-
-// NVPTX board-power energy probe (Tier-4): measures whole-GPU
-// power via NVML while sustaining conflict-free submissions, and
-// reports idle-baseline-subtracted energy per iteration and per MB
-// transferred. This is the NVPTX analogue of the powermetrics-based
-// energy_check.sh flow on Apple hardware; in a passthrough container
-// the reading is board power including the passthrough overhead
-// floor, so treat absolute values as environment-specific.
-int run_nvptx_energy() {
-#if defined(__linux__)
-    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) lib = dlopen("libnvidia-ml.so", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) {
-        std::cout << "SKIP: NVPTX energy probe unavailable "
-                     "(libnvidia-ml not visible)\n";
-        return 0;
-    }
-    using NvmlResult = int;
-    using PFN_init = NvmlResult (*)();
-    using PFN_handle = NvmlResult (*)(unsigned int, void**);
-    using PFN_power = NvmlResult (*)(void*, unsigned int*);
-    using PFN_name = NvmlResult (*)(void*, char*, unsigned int);
-    using PFN_shutdown = NvmlResult (*)();
-    auto sym = [&](const char* name) { return dlsym(lib, name); };
-    auto nvml_init = reinterpret_cast<PFN_init>(sym("nvmlInit_v2"));
-    auto nvml_handle =
-        reinterpret_cast<PFN_handle>(sym("nvmlDeviceGetHandleByIndex"));
-    auto nvml_power =
-        reinterpret_cast<PFN_power>(sym("nvmlDeviceGetPowerUsage"));
-    auto nvml_name = reinterpret_cast<PFN_name>(sym("nvmlDeviceGetName"));
-    auto nvml_shutdown = reinterpret_cast<PFN_shutdown>(sym("nvmlShutdown"));
-    if (!nvml_init || !nvml_handle || !nvml_power || !nvml_shutdown) {
-        std::cout << "SKIP: NVPTX energy probe unavailable "
-                     "(NVML symbols missing)\n";
-        dlclose(lib);
-        return 0;
-    }
-    if (nvml_init() != 0) {
-        std::cout << "SKIP: NVPTX energy probe unavailable "
-                     "(nvmlInit failed)\n";
-        dlclose(lib);
-        return 0;
-    }
-    void* handle = nullptr;
-    if (nvml_handle(0, &handle) != 0) {
-        std::cout << "SKIP: NVPTX energy probe unavailable "
-                     "(no NVML device)\n";
-        nvml_shutdown();
-        dlclose(lib);
-        return 0;
-    }
-    char name[64] = {};
-    if (nvml_name) nvml_name(handle, name, sizeof(name));
-    auto read_power_mw = [&]() {
-        unsigned int mw = 0;
-        return nvml_power(handle, &mw) == 0 ? static_cast<double>(mw) : -1.0;
-    };
-    auto median_of = [](std::vector<double> values) {
-        std::sort(values.begin(), values.end());
-        return values[values.size() / 2];
-    };
-
-    std::string why;
-    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
-    if (!nvptx) {
-        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
-        nvml_shutdown();
-        dlclose(lib);
-        return 0;
-    }
-
-    // Idle baseline (median board power with no work submitted).
-    std::vector<double> idle;
-    for (int i = 0; i < 20; ++i) {
-        const double mw = read_power_mw();
-        if (mw >= 0.0) idle.push_back(mw);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    const double idle_mw = idle.empty() ? 0.0 : median_of(idle);
-
-    // Sustained conflict-free workload with periodic power samples.
-    SemanticRequirements req;
-    req.work_scale = 1;
-    const long long iters = 65536;
-    std::vector<int> index(static_cast<std::size_t>(iters));
-    for (long long i = 0; i < iters; ++i) {
-        index[static_cast<std::size_t>(i)] = static_cast<int>(i);
-    }
-    Data output(static_cast<std::size_t>(iters), 0);
-    std::vector<double> active;
-    long long total_iterations = 0;
-    long long batches = 0;
-    const auto t0 = Clock::now();
-    auto next_sample = t0;
-    while (true) {
-        ExecutionRequest request;
-        request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
-        request.begin = 0;
-        request.end = iters;
-        request.mode = ScheduleMode::ConflictFreeParallel;
-        request.destination_min = 0;
-        request.destination_span = iters;
-        CompletionToken token;
-        std::string fail;
-        nvptx->submit(request, token, fail);
-        nvptx->wait(token, fail);
-        ++batches;
-        total_iterations += iters;
-        const auto now = Clock::now();
-        if (now >= next_sample) {
-            const double mw = read_power_mw();
-            if (mw >= 0.0) active.push_back(mw);
-            next_sample = now + std::chrono::milliseconds(20);
-        }
-        if (now - t0 > std::chrono::milliseconds(3000)) break;
-    }
-    const double seconds = milliseconds(t0, Clock::now()) / 1000.0;
-    double active_mw = 0.0;
-    for (double v : active) active_mw += v;
-    active_mw = active.empty() ? 0.0 : active_mw / active.size();
-    const double delta_w = (active_mw - idle_mw) / 1000.0;
-    const double energy_j = delta_w * seconds;
-    const long long bytes = batches *
-        accelerator_transfer_bytes(iters, iters);
-    std::cout << "nvptx_energy device=" << name
-              << " backend=" << nvptx_backend_description() << "\n";
-    std::cout << "idle_board_power_w=" << idle_mw / 1000.0
-              << " active_board_power_w=" << active_mw / 1000.0
-              << " delta_w=" << delta_w << "\n";
-    std::cout << "duration_s=" << seconds << " batches=" << batches
-              << " iterations=" << total_iterations << "\n";
-    if (bytes > 0) {
-        std::cout << "energy_mj_per_mb="
-                  << energy_j * 1000.0 / (bytes / 1e6) << "\n";
-    }
-    if (total_iterations > 0) {
-        std::cout << "energy_mj_per_million_iterations="
-                  << energy_j * 1000.0 / (total_iterations / 1e6) << "\n";
-    }
-
-    nvptx.reset();
-    nvml_shutdown();
-    dlclose(lib);
-    return 0;
-#else
-    std::cout << "SKIP: NVPTX energy probe requires Linux with NVML\n";
-    return 0;
-#endif
-}
-
 // V7.0 loose end: disciplined refit of the Metal cost terms.
 // Measures submit+wait medians on a calibration grid varying
 // iterations and span independently, fits
@@ -2635,6 +2165,478 @@ int run_pe_cores() {
 #endif
 }
 
+// NVPTX mechanism break-even sweep (mirrors run_metal_sweep): times
+// one conflict-free submission (submit + completion barrier) against
+// the CPU backend across two destination-span shapes and fits
+// per-shape launch/slope terms. From the two slopes the transfer
+// term is derived (compact transfers 20 B/iter: 4 B index + 2x8 B
+// span in/out; wide transfers 4 B/iter plus a constant span), giving
+// suggested CostModel defaults. Printed, not auto-applied. Without
+// libcuda/GPU the factory is unavailable and this reports SKIP.
+int run_nvptx_sweep() {
+    std::string why;
+    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
+    if (!nvptx) {
+        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
+        return 0;
+    }
+    std::unique_ptr<ExecutionBackend> cpu = make_cpu_execution_backend();
+
+    SemanticRequirements req;
+    req.work_scale = 1;
+
+    const long long wide_n = 1LL << 20;
+    const long long sizes[] = {256,     1024,    4096,   16384,
+                               65536,   262144,  1048576};
+    const int warmup_trials = 2;
+    const int measured_trials = 7;
+
+    std::cout << "nvptx_sweep warmup_trials=" << warmup_trials
+              << " measured_trials=" << measured_trials
+              << " work_scale=1 cpu_threads=" << omp_get_max_threads()
+              << " device=" << nvptx_backend_description() << "\n";
+    std::cout << "span_mode,iterations,output_elements,nvptx_median_ms,"
+                 "cpu_median_ms,ratio_nvptx_over_cpu,correct\n";
+
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+
+    double compact_slope_ms = 0.0, compact_intercept_ms = 0.0;
+    double wide_slope_ms = 0.0;
+
+    for (const char* span_mode : {"compact", "wide"}) {
+        const bool wide = std::string(span_mode) == "wide";
+        std::vector<double> fit_x;
+        std::vector<double> fit_y;
+
+        for (const long long iters : sizes) {
+            const long long out_n = wide ? wide_n : iters;
+            std::vector<int> index(static_cast<std::size_t>(iters));
+            const long long step = wide ? ((wide_n / iters) | 1LL) : 1;
+            for (long long i = 0; i < iters; ++i) {
+                index[static_cast<std::size_t>(i)] =
+                    static_cast<int>((i * step) % out_n);
+            }
+
+            Data expected(static_cast<std::size_t>(out_n), 0);
+            run_sequential(index, expected, 1);
+
+            auto make_request = [&](Data& output) {
+                ExecutionRequest request;
+                request.requirements = &req;
+                request.index = &index;
+                request.output = &output;
+                request.begin = 0;
+                request.end = iters;
+                request.mode = ScheduleMode::ConflictFreeParallel;
+                request.destination_min = 0;
+                request.destination_span = out_n;
+                return request;
+            };
+
+            bool correct = true;
+            {
+                Data output(static_cast<std::size_t>(out_n), 0);
+                CompletionToken token;
+                std::string fail;
+                const ExecutionRequest request = make_request(output);
+                if (!nvptx->submit(request, token, fail) ||
+                    !nvptx->wait(token, fail) || output != expected) {
+                    correct = false;
+                }
+                Data cpu_output(static_cast<std::size_t>(out_n), 0);
+                CompletionToken cpu_token;
+                const ExecutionRequest cpu_request =
+                    make_request(cpu_output);
+                if (!cpu->submit(cpu_request, cpu_token, fail) ||
+                    cpu_output != expected) {
+                    correct = false;
+                }
+            }
+
+            auto time_backend = [&](ExecutionBackend& backend,
+                                    bool asynchronous) {
+                std::vector<double> samples;
+                for (int trial = 0; trial < warmup_trials + measured_trials;
+                     ++trial) {
+                    Data output(static_cast<std::size_t>(out_n), 0);
+                    CompletionToken token;
+                    std::string fail;
+                    const ExecutionRequest request = make_request(output);
+                    const auto start = Clock::now();
+                    backend.submit(request, token, fail);
+                    if (asynchronous) backend.wait(token, fail);
+                    const auto stop = Clock::now();
+                    if (trial >= warmup_trials) {
+                        samples.push_back(milliseconds(start, stop));
+                    }
+                }
+                return median_of(samples);
+            };
+
+            const double nvptx_ms = time_backend(*nvptx, true);
+            const double cpu_ms = time_backend(*cpu, false);
+            fit_x.push_back(static_cast<double>(iters));
+            fit_y.push_back(nvptx_ms);
+
+            std::cout << span_mode << "," << iters << "," << out_n << ","
+                      << nvptx_ms << "," << cpu_ms << ","
+                      << (cpu_ms > 0.0 ? nvptx_ms / cpu_ms : 0.0) << ","
+                      << (correct ? "yes" : "NO") << "\n";
+        }
+
+        // Least-squares fit nvptx_ms = intercept + slope * iterations.
+        const double n = static_cast<double>(fit_x.size());
+        double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        for (std::size_t i = 0; i < fit_x.size(); ++i) {
+            sx += fit_x[i];
+            sy += fit_y[i];
+            sxx += fit_x[i] * fit_x[i];
+            sxy += fit_x[i] * fit_y[i];
+        }
+        const double denom = n * sxx - sx * sx;
+        const double slope_ms = denom != 0.0 ? (n * sxy - sx * sy) / denom : 0.0;
+        const double intercept_ms = (sy - slope_ms * sx) / n;
+        std::cout << "# fit span_mode=" << span_mode
+                  << " launch_overhead_ns=" << intercept_ms * 1e6
+                  << " ns_per_iter=" << slope_ms * 1e6 << "\n";
+        if (wide) {
+            wide_slope_ms = slope_ms;
+        } else {
+            compact_slope_ms = slope_ms;
+            compact_intercept_ms = intercept_ms;
+        }
+    }
+
+    // Derive the three CostModel terms: compact transfers 20 B/iter
+    // (4 B index + 2x8 B span), wide transfers 4 B/iter (span fixed).
+    double transfer_ns = (compact_slope_ms - wide_slope_ms) * 1e6 / 16.0;
+    if (transfer_ns < 0.0) transfer_ns = 0.0;
+    const double per_iter_ns = wide_slope_ms * 1e6 - 4.0 * transfer_ns;
+    std::cout << "# suggested nvptx_launch_overhead_ns="
+              << compact_intercept_ms * 1e6
+              << " nvptx_ns_per_iter="
+              << (per_iter_ns > 0.0 ? per_iter_ns : 0.0)
+              << " nvptx_transfer_ns_per_byte=" << transfer_ns << "\n";
+
+    NvptxBackendStats stats;
+    if (query_nvptx_backend_stats(nvptx.get(), stats)) {
+        std::cout << "# backend_stats submissions=" << stats.submissions
+                  << " iterations=" << stats.iterations
+                  << " bytes_transferred=" << stats.bytes_transferred
+                  << " (cumulative across this sweep)\n";
+    }
+    return 0;
+}
+
+// NVPTX disciplined refit of the cost terms (mirrors
+// run_metal_holdout): measures submit+wait medians on a calibration
+// grid varying iterations and span independently, fits
+//   nvptx_ns = launch + per_iter*iters + transfer*bytes
+// by least squares (normal equations), then scores both the fit and
+// the current CostModel defaults against held-out shapes. Prints
+// suggested values; applying them is a deliberate header edit.
+// Note: measurements in a GPU-passthrough container include shim
+// transfer overhead; recalibrate on bare metal/WSL2 when available.
+int run_nvptx_holdout(const CostModel& current_model) {
+    std::string why;
+    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
+    if (!nvptx) {
+        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
+        return 0;
+    }
+    SemanticRequirements req;
+    req.work_scale = 1;
+
+    auto measure_median_ms = [&](long long iters, long long span) {
+        const long long step = span >= iters ? ((span / iters) | 1LL) : 1;
+        std::vector<int> index(static_cast<std::size_t>(iters));
+        for (long long i = 0; i < iters; ++i) {
+            index[static_cast<std::size_t>(i)] =
+                step == 1 && span < iters
+                    ? static_cast<int>(i % span)
+                    : static_cast<int>((i * step) % span);
+        }
+        std::vector<double> samples;
+        for (int trial = 0; trial < 6; ++trial) {
+            Data output(static_cast<std::size_t>(span), 0);
+            ExecutionRequest request;
+            request.requirements = &req;
+            request.index = &index;
+            request.output = &output;
+            request.begin = 0;
+            request.end = iters;
+            request.mode = ScheduleMode::ConflictFreeParallel;
+            request.destination_min = 0;
+            request.destination_span = span;
+            CompletionToken token;
+            std::string fail;
+            const auto start = Clock::now();
+            nvptx->submit(request, token, fail);
+            nvptx->wait(token, fail);
+            const auto stop = Clock::now();
+            if (trial >= 1) samples.push_back(milliseconds(start, stop));
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    struct Shape {
+        long long iters;
+        long long span;
+    };
+    const Shape calibration[] = {{4096, 4096},
+                                 {65536, 65536},
+                                 {262144, 262144},
+                                 {1048576, 1048576},
+                                 {4096, 1048576},
+                                 {65536, 1048576}};
+    const Shape holdout[] = {{262144, 1048576}, {16384, 16384}};
+
+    // Normal equations for [1, iters, bytes] -> ns.
+    double ata[3][3] = {};
+    double aty[3] = {};
+    auto row_for = [](const Shape& s) {
+        const double bytes =
+            static_cast<double>(accelerator_transfer_bytes(s.iters, s.span));
+        return std::array<double, 3>{1.0, static_cast<double>(s.iters),
+                                     bytes};
+    };
+    std::cout << "nvptx_holdout calibration (device: "
+              << nvptx_backend_description() << "):\n";
+    for (const Shape& shape : calibration) {
+        const double ns = measure_median_ms(shape.iters, shape.span) * 1e6;
+        const auto x = row_for(shape);
+        for (int r = 0; r < 3; ++r) {
+            aty[r] += x[r] * ns;
+            for (int c = 0; c < 3; ++c) ata[r][c] += x[r] * x[c];
+        }
+        std::cout << "  iters=" << shape.iters << " span=" << shape.span
+                  << " median_ns=" << ns << "\n";
+    }
+    // Gaussian elimination with partial pivoting.
+    double aug[3][4];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) aug[r][c] = ata[r][c];
+        aug[r][3] = aty[r];
+    }
+    bool singular = false;
+    for (int col = 0; col < 3 && !singular; ++col) {
+        int pivot = col;
+        for (int r = col + 1; r < 3; ++r) {
+            if (std::fabs(aug[r][col]) > std::fabs(aug[pivot][col])) {
+                pivot = r;
+            }
+        }
+        if (std::fabs(aug[pivot][col]) < 1e-12) {
+            singular = true;
+            break;
+        }
+        if (pivot != col) {
+            for (int c = col; c < 4; ++c) std::swap(aug[pivot][c], aug[col][c]);
+        }
+        for (int r = col + 1; r < 3; ++r) {
+            const double factor = aug[r][col] / aug[col][col];
+            for (int c = col; c < 4; ++c) aug[r][c] -= factor * aug[col][c];
+        }
+    }
+    double fitted[3] = {current_model.nvptx_launch_overhead_ns,
+                        current_model.nvptx_ns_per_iter,
+                        current_model.nvptx_transfer_ns_per_byte};
+    if (!singular) {
+        for (int r = 2; r >= 0; --r) {
+            double value = aug[r][3];
+            for (int c = r + 1; c < 3; ++c) value -= aug[r][c] * fitted[c];
+            fitted[r] = value / aug[r][r];
+        }
+    }
+    std::cout << "nvptx_holdout " << (singular ? "SINGULAR fallback=current\n"
+                                               : "fit complete\n");
+    std::cout << "suggested_nvptx_launch_overhead_ns=" << fitted[0] << "\n";
+    std::cout << "suggested_nvptx_ns_per_iter=" << fitted[1] << "\n";
+    std::cout << "suggested_nvptx_transfer_ns_per_byte=" << fitted[2] << "\n";
+
+    auto predict_ns = [](const double params[3], const Shape& s) {
+        const double bytes =
+            static_cast<double>(accelerator_transfer_bytes(s.iters, s.span));
+        return params[0] + params[1] * static_cast<double>(s.iters) +
+               params[2] * bytes;
+    };
+    const double current_params[3] = {
+        current_model.nvptx_launch_overhead_ns,
+        current_model.nvptx_ns_per_iter,
+        current_model.nvptx_transfer_ns_per_byte};
+    std::cout << "nvptx_holdout held-out:\n";
+    for (const Shape& shape : holdout) {
+        const double measured = measure_median_ms(shape.iters, shape.span) * 1e6;
+        const double fit_pred = predict_ns(fitted, shape);
+        const double cur_pred = predict_ns(current_params, shape);
+        auto pct = [](double pred, double actual) {
+            return actual > 0.0 ? std::fabs(pred - actual) / actual * 100.0
+                                : 0.0;
+        };
+        std::cout << "  iters=" << shape.iters << " span=" << shape.span
+                  << " measured_ns=" << measured
+                  << " fit_ns=" << fit_pred << " fit_err_pct=" << pct(fit_pred, measured)
+                  << " current_ns=" << cur_pred
+                  << " current_err_pct=" << pct(cur_pred, measured) << "\n";
+    }
+    return 0;
+}
+
+// NVPTX board-power energy probe (Tier-4): measures whole-GPU
+// power via NVML while sustaining conflict-free submissions, and
+// reports idle-baseline-subtracted energy per iteration and per MB
+// transferred. This is the NVPTX analogue of the powermetrics-based
+// energy_check.sh flow on Apple hardware; in a passthrough container
+// the reading is board power including the passthrough overhead
+// floor, so treat absolute values as environment-specific.
+int run_nvptx_energy() {
+#if defined(__linux__)
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libnvidia-ml.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(libnvidia-ml not visible)\n";
+        return 0;
+    }
+    using NvmlResult = int;
+    using PFN_init = NvmlResult (*)();
+    using PFN_handle = NvmlResult (*)(unsigned int, void**);
+    using PFN_power = NvmlResult (*)(void*, unsigned int*);
+    using PFN_name = NvmlResult (*)(void*, char*, unsigned int);
+    using PFN_shutdown = NvmlResult (*)();
+    auto sym = [&](const char* name) { return dlsym(lib, name); };
+    auto nvml_init = reinterpret_cast<PFN_init>(sym("nvmlInit_v2"));
+    auto nvml_handle =
+        reinterpret_cast<PFN_handle>(sym("nvmlDeviceGetHandleByIndex"));
+    auto nvml_power =
+        reinterpret_cast<PFN_power>(sym("nvmlDeviceGetPowerUsage"));
+    auto nvml_name = reinterpret_cast<PFN_name>(sym("nvmlDeviceGetName"));
+    auto nvml_shutdown = reinterpret_cast<PFN_shutdown>(sym("nvmlShutdown"));
+    if (!nvml_init || !nvml_handle || !nvml_power || !nvml_shutdown) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(NVML symbols missing)\n";
+        dlclose(lib);
+        return 0;
+    }
+    if (nvml_init() != 0) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(nvmlInit failed)\n";
+        dlclose(lib);
+        return 0;
+    }
+    void* handle = nullptr;
+    if (nvml_handle(0, &handle) != 0) {
+        std::cout << "SKIP: NVPTX energy probe unavailable "
+                     "(no NVML device)\n";
+        nvml_shutdown();
+        dlclose(lib);
+        return 0;
+    }
+    char name[64] = {};
+    if (nvml_name) nvml_name(handle, name, sizeof(name));
+    auto read_power_mw = [&]() {
+        unsigned int mw = 0;
+        return nvml_power(handle, &mw) == 0 ? static_cast<double>(mw) : -1.0;
+    };
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+
+    std::string why;
+    std::unique_ptr<ExecutionBackend> nvptx = make_nvptx_backend(why);
+    if (!nvptx) {
+        std::cout << "SKIP: NVPTX backend unavailable (" << why << ")\n";
+        nvml_shutdown();
+        dlclose(lib);
+        return 0;
+    }
+
+    // Idle baseline (median board power with no work submitted).
+    std::vector<double> idle;
+    for (int i = 0; i < 20; ++i) {
+        const double mw = read_power_mw();
+        if (mw >= 0.0) idle.push_back(mw);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const double idle_mw = idle.empty() ? 0.0 : median_of(idle);
+
+    // Sustained conflict-free workload with periodic power samples.
+    SemanticRequirements req;
+    req.work_scale = 1;
+    const long long iters = 65536;
+    std::vector<int> index(static_cast<std::size_t>(iters));
+    for (long long i = 0; i < iters; ++i) {
+        index[static_cast<std::size_t>(i)] = static_cast<int>(i);
+    }
+    Data output(static_cast<std::size_t>(iters), 0);
+    std::vector<double> active;
+    long long total_iterations = 0;
+    long long batches = 0;
+    const auto t0 = Clock::now();
+    auto next_sample = t0;
+    while (true) {
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &output;
+        request.begin = 0;
+        request.end = iters;
+        request.mode = ScheduleMode::ConflictFreeParallel;
+        request.destination_min = 0;
+        request.destination_span = iters;
+        CompletionToken token;
+        std::string fail;
+        nvptx->submit(request, token, fail);
+        nvptx->wait(token, fail);
+        ++batches;
+        total_iterations += iters;
+        const auto now = Clock::now();
+        if (now >= next_sample) {
+            const double mw = read_power_mw();
+            if (mw >= 0.0) active.push_back(mw);
+            next_sample = now + std::chrono::milliseconds(20);
+        }
+        if (now - t0 > std::chrono::milliseconds(3000)) break;
+    }
+    const double seconds = milliseconds(t0, Clock::now()) / 1000.0;
+    double active_mw = 0.0;
+    for (double v : active) active_mw += v;
+    active_mw = active.empty() ? 0.0 : active_mw / active.size();
+    const double delta_w = (active_mw - idle_mw) / 1000.0;
+    const double energy_j = delta_w * seconds;
+    const long long bytes = batches *
+        accelerator_transfer_bytes(iters, iters);
+    std::cout << "nvptx_energy device=" << name
+              << " backend=" << nvptx_backend_description() << "\n";
+    std::cout << "idle_board_power_w=" << idle_mw / 1000.0
+              << " active_board_power_w=" << active_mw / 1000.0
+              << " delta_w=" << delta_w << "\n";
+    std::cout << "duration_s=" << seconds << " batches=" << batches
+              << " iterations=" << total_iterations << "\n";
+    if (bytes > 0) {
+        std::cout << "energy_mj_per_mb="
+                  << energy_j * 1000.0 / (bytes / 1e6) << "\n";
+    }
+    if (total_iterations > 0) {
+        std::cout << "energy_mj_per_million_iterations="
+                  << energy_j * 1000.0 / (total_iterations / 1e6) << "\n";
+    }
+
+    nvptx.reset();
+    nvml_shutdown();
+    dlclose(lib);
+    return 0;
+#else
+    std::cout << "SKIP: NVPTX energy probe requires Linux with NVML\n";
+    return 0;
+#endif
+}
+
 // Tier-4 parity: reproducible FP indirect update on NVPTX vs naive
 // atomic FP (mirrors run_metal_fp_repro below; same dataset, same
 // tree-mirror oracle, bitwise comparisons).
@@ -2748,6 +2750,7 @@ int run_nvptx_fp_repro(long long N) {
     return (repro_identical && repro_matches_oracle) ? 0 : 1;
 }
 
+
 // Tier-4: reproducible FP indirect update on Metal vs naive atomic
 // FP. Deltas are float(work(i)) * 2^-10 (exact scaling), summed per
 // destination in iteration order by the sequential oracle and by
@@ -2849,6 +2852,14 @@ int run_metal_fp_repro(long long N) {
             repro_identical = false;
         }
     }
+    std::vector<float> cpu_result;
+    const bool cpu_ok =
+        run_cpu_fp_reproducible(index, initial, cpu_result, 1, why);
+    const bool cpu_matches_metal =
+        cpu_ok && bitwise_equal(cpu_result, repro_result);
+    std::cout << "metal_fp_repro,impl=cpu_tree,equals_metal="
+              << (cpu_matches_metal ? "yes" : "NO") << "\n";
+    repro_identical = repro_identical && cpu_matches_metal;
     std::cout << "metal_fp_repro,impl=metal_segmented,reproducible="
               << (repro_identical ? "yes" : "NO")
               << ",equals_tree_oracle="
@@ -2868,4 +2879,1192 @@ int run_metal_fp_repro(long long N) {
     std::cout << "metal_fp_repro,impl=openmp_atomic_fp,oracle_matches="
               << atomic_matches << "/3\n";
     return (repro_identical && repro_matches_oracle) ? 0 : 1;
+}
+
+// Stage-15 autotune: sweep window size x threads x backend on the
+// actual contract workload and print the best configuration. Each
+// configuration rebuilds the pipeline (window affects certs) and
+// times pipeline+execution over 3 trials (median).
+int run_autotune(const std::string& contract_filename, long long N,
+                 const CostModel& model) {
+    SemanticRequirements base_req = load_requirements(contract_filename, 0);
+    const std::vector<int> index =
+        generate_workload(N, base_req.window_size, "mixed");
+    Data expected(static_cast<std::size_t>(N), 0);
+    run_sequential(index, expected, base_req.work_scale);
+    const ObjectGenerations generations{1, 1};
+
+    std::string why;
+    auto metal = make_metal_backend(why);
+    auto metal_staged = make_metal_staged_backend(why);
+    const bool have_metal = metal != nullptr && metal_staged != nullptr;
+
+    std::cout << "autotune N=" << N << " metal=" << (have_metal ? "yes" : "skip") << "\n";
+    std::cout << "window,threads,impl,median_ms,correct\n";
+    double best_ms = 1e300;
+    std::string best_desc;
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+    for (int window : {256, 4096, 16384}) {
+        for (int threads : {1, 4}) {
+            for (const char* impl_name : {"cpu", "metal_force"}) {
+                const bool use_metal = std::string(impl_name) == "metal_force";
+                if (use_metal && !have_metal) {
+                    std::cout << window << "," << threads << "," << impl_name
+                              << ",skip,skip\n";
+                    continue;
+                }
+                SemanticRequirements req = base_req;
+                req.window_size = window;
+                req.max_inspected_elements =
+                    std::max(base_req.max_inspected_elements,
+                             static_cast<long long>(window));
+                req.max_certificate_bytes =
+                    std::max<long long>(base_req.max_certificate_bytes,
+                                        1 << 20);
+                std::vector<double> samples;
+                bool correct = true;
+                for (int trial = 0; trial < 3; ++trial) {
+                    omp_set_num_threads(threads);
+                    Data output(static_cast<std::size_t>(N), 0);
+                    const auto start = Clock::now();
+                    V5RunResult pipeline = run_v5_pipeline(
+                        req, index, output, generations, model);
+                    ExecutionBackendSet backends;
+                    if (use_metal) {
+                        backends.conflict_free = metal.get();
+                        backends.atomic = metal.get();
+                        backends.staged = metal_staged.get();
+                    }
+                    bool started = false;
+                    execute_region_v5(req, index, output, pipeline.certs,
+                                      pipeline.schedules, pipeline.leases,
+                                      generations, started, nullptr, nullptr,
+                                      true,
+                                      use_metal ? &backends : nullptr);
+                    const auto stop = Clock::now();
+                    if (trial == 0 && (output != expected ||
+                                       pipeline.rejected_region)) {
+                        correct = false;
+                    }
+                    samples.push_back(milliseconds(start, stop));
+                }
+                const double median = median_of(samples);
+                std::cout << window << "," << threads << "," << impl_name
+                          << "," << median << ","
+                          << (correct ? "yes" : "NO") << "\n";
+                if (correct && median < best_ms) {
+                    best_ms = median;
+                    best_desc = std::string("window=") +
+                                std::to_string(window) +
+                                " threads=" + std::to_string(threads) +
+                                " impl=" + impl_name;
+                }
+            }
+        }
+    }
+    std::cout << "BEST " << best_desc << " median_ms=" << best_ms << "\n";
+    omp_set_num_threads(omp_get_num_procs());
+    return best_desc.empty() ? 1 : 0;
+}
+
+// Stage-15 energy-aware scheduling experiment: per-policy wall time
+// and estimated energy from accounted activity bytes x the measured
+// median 67.7 mJ/MB (Stage-12 powermetrics runs, N=1M mixed).
+int run_energy_aware(const std::string& contract_filename, long long N,
+                     const CostModel& model) {
+    constexpr double kMjPerMb = 67.7;
+    SemanticRequirements req = load_requirements(contract_filename, 0);
+    const std::vector<int> index =
+        generate_workload(N, req.window_size, "mixed");
+    Data expected(static_cast<std::size_t>(N), 0);
+    run_sequential(index, expected, req.work_scale);
+    const ObjectGenerations generations{1, 1};
+    std::string why;
+    auto metal = make_metal_backend(why);
+    auto metal_staged = make_metal_staged_backend(why);
+    const bool have_metal = metal != nullptr && metal_staged != nullptr;
+
+    double budget_mj = -1.0;
+    if (const char* env = std::getenv("SEMANTIC_LEASES_ENERGY_BUDGET_MJ")) {
+        budget_mj = std::atof(env);
+    }
+    std::cout << "energy_aware N=" << N << " budget_mj=" << budget_mj << "\n";
+    std::cout << "policy,median_ms,accounted_mb,est_mj,correct\n";
+    struct Row { std::string name; double ms; double mj; bool ok; };
+    std::vector<Row> rows;
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+    struct Policy { const char* name; int kind; };  // 0 cpu 1 metal 2 cost-aware
+    for (const Policy& policy : {Policy{"cpu_only", 0},
+                                 Policy{"metal_forced", 1},
+                                 Policy{"cost_aware", 2}}) {
+        const bool use_metal = policy.kind != 0;
+        if (use_metal && !have_metal) {
+            std::cout << policy.name << ",skip,skip,skip,skip\n";
+            continue;
+        }
+        std::vector<double> times;
+        std::vector<double> energies;
+        bool correct = true;
+        for (int trial = 0; trial < 5; ++trial) {
+            Data output(static_cast<std::size_t>(N), 0);
+            V5RunResult pipeline =
+                run_v5_pipeline(req, index, output, generations, model);
+            NearMemoryStats stats;
+            ExecutionBackendSet backends;
+            if (use_metal) {
+                backends.conflict_free = metal.get();
+                backends.atomic = metal.get();
+                backends.staged = metal_staged.get();
+            }
+            bool started = false;
+            const auto start = Clock::now();
+            execute_region_v5(
+                req, index, output, pipeline.certs, pipeline.schedules,
+                pipeline.leases, generations, started, nullptr, &stats, true,
+                use_metal ? &backends : nullptr,
+                policy.kind == 2 ? &model : nullptr);
+            const auto stop = Clock::now();
+            if (trial == 0 && (output != expected ||
+                               pipeline.rejected_region)) {
+                correct = false;
+            }
+            times.push_back(milliseconds(start, stop));
+            // Mechanism-independent accounted activity (the proxy):
+            // index reads for every iteration + atomic RMW bytes +
+            // staged span bytes, derived from the schedules so all
+            // policies (incl. Metal, which writes no CPU stats) are
+            // accounted on the same basis.
+            double accounted_bytes =
+                static_cast<double>(index.size()) * 4.0;
+            for (std::size_t w = 0; w < pipeline.certs.size(); ++w) {
+                const long long iters = pipeline.certs[w].window_end -
+                                        pipeline.certs[w].window_begin;
+                if (pipeline.schedules[w].mode ==
+                    ScheduleMode::AtomicParallel) {
+                    accounted_bytes += static_cast<double>(iters) * 8.0;
+                } else if (pipeline.schedules[w].mode ==
+                           ScheduleMode::NearMemoryStaged) {
+                    accounted_bytes += static_cast<double>(
+                                           pipeline.certs[w].destination_span) *
+                                       8.0;
+                }
+            }
+            (void)stats;
+            energies.push_back(accounted_bytes / 1048576.0 * kMjPerMb);
+        }
+        const double median_ms = median_of(times);
+        const double median_mj = median_of(energies);
+        const double accounted_mb =
+            median_mj > 0 ? median_mj / kMjPerMb : 0.0;
+        std::cout << policy.name << "," << median_ms << "," << accounted_mb
+                  << "," << median_mj << "," << (correct ? "yes" : "NO")
+                  << "\n";
+        rows.push_back({policy.name, median_ms, median_mj, correct});
+    }
+    if (budget_mj >= 0.0) {
+        const Row* pick = nullptr;
+        for (const Row& row : rows) {
+            if (row.ok && row.mj <= budget_mj &&
+                (pick == nullptr || row.ms < pick->ms)) {
+                pick = &row;
+            }
+        }
+        if (pick) {
+            std::cout << "PICK_UNDER_BUDGET policy=" << pick->name
+                      << " est_mj=" << pick->mj << " median_ms=" << pick->ms
+                      << "\n";
+        } else {
+            std::cout << "PICK_UNDER_BUDGET none (all policies over budget)\n";
+        }
+    }
+    return 0;
+}
+
+// Stage-15 hybrid split benchmark: CPU-only vs Metal-only vs hybrid
+// (CPU half concurrent with Metal half) on a conflict-free pattern.
+int run_hybrid_split(const std::string& contract_filename, long long N,
+                     const CostModel& model) {
+    SemanticRequirements req = load_requirements(contract_filename, 0);
+    const std::vector<int> index =
+        generate_workload(N, req.window_size, "unique");
+    Data expected(static_cast<std::size_t>(N), 0);
+    run_sequential(index, expected, req.work_scale);
+    const ObjectGenerations generations{1, 1};
+    std::string why;
+    auto metal = make_metal_backend(why);
+    auto metal_staged = make_metal_staged_backend(why);
+    const bool have_metal = metal != nullptr && metal_staged != nullptr;
+    std::cout << "hybrid_split N=" << N
+              << " metal=" << (have_metal ? "yes" : "skip") << "\n";
+    std::cout << "impl,median_ms,correct\n";
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+    auto hybrid = have_metal
+                      ? make_hybrid_backend(make_cpu_execution_backend(),
+                                            make_metal_backend(why))
+                      : nullptr;
+    struct Impl { const char* name; int kind; };  // 0 cpu 1 metal 2 hybrid
+    for (const Impl& impl : {Impl{"cpu_only", 0}, Impl{"metal_only", 1},
+                             Impl{"hybrid", 2}}) {
+        if (impl.kind != 0 && !have_metal) {
+            std::cout << impl.name << ",skip,skip\n";
+            continue;
+        }
+        std::vector<double> samples;
+        bool correct = true;
+        for (int trial = 0; trial < 5; ++trial) {
+            Data output(static_cast<std::size_t>(N), 0);
+            V5RunResult pipeline =
+                run_v5_pipeline(req, index, output, generations, model);
+            ExecutionBackendSet backends;
+            if (impl.kind == 1) {
+                backends.conflict_free = metal.get();
+                backends.atomic = metal.get();
+                backends.staged = metal_staged.get();
+            } else if (impl.kind == 2) {
+                backends.conflict_free = hybrid.get();
+            }
+            bool started = false;
+            const auto start = Clock::now();
+            execute_region_v5(req, index, output, pipeline.certs,
+                              pipeline.schedules, pipeline.leases,
+                              generations, started, nullptr, nullptr, true,
+                              impl.kind == 0 ? nullptr : &backends);
+            const auto stop = Clock::now();
+            if (trial == 0 && (output != expected ||
+                               pipeline.rejected_region)) {
+                correct = false;
+            }
+            samples.push_back(milliseconds(start, stop));
+        }
+        std::cout << impl.name << "," << median_of(samples) << ","
+                  << (correct ? "yes" : "NO") << "\n";
+    }
+    return 0;
+}
+
+// Stage-15 cross-region fusion prototype (API level): two regions
+// sharing one index stream are submitted window-by-window to the
+// same backend without waiting between regions, then both waits
+// complete. Executor-internal fusion across execute_region_v5 calls
+// remains future work; this demonstrates the overlap at the public
+// pipeline/backend API surface.
+int run_fused_regions(const std::string& contract_filename, long long N,
+                      const CostModel& model) {
+    SemanticRequirements req1 = load_requirements(contract_filename, 0);
+    SemanticRequirements req2 = req1;
+    req2.region_id = req1.region_id + 1;
+    req2.requirements_hash = req1.requirements_hash + "-r2";
+    req1.use_near_memory_model = false;
+    req2.use_near_memory_model = false;
+    const std::vector<int> index =
+        generate_workload(N, req1.window_size, "mixed");
+    Data expected(static_cast<std::size_t>(N), 0);
+    run_sequential(index, expected, req1.work_scale);
+    const ObjectGenerations generations{1, 1};
+    std::string why;
+    auto metal = make_metal_backend(why);
+    const bool have_metal = metal != nullptr;
+    std::cout << "fused_regions N=" << N
+              << " impl=" << (have_metal ? "metal" : "cpu") << "\n";
+    std::cout << "impl,median_ms,correct\n";
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+
+    auto make_backend = [&]() {
+        if (have_metal) {
+            auto fresh = make_metal_backend(why);
+            if (fresh) return fresh;
+        }
+        return make_cpu_execution_backend();
+    };
+
+    // Sequential baseline: two whole-region executions.
+    {
+        std::vector<double> samples;
+        bool correct = true;
+        for (int trial = 0; trial < 3; ++trial) {
+            Data out1(static_cast<std::size_t>(N), 0);
+            Data out2(static_cast<std::size_t>(N), 0);
+            auto backend = make_backend();
+            const auto start = Clock::now();
+            for (int region = 0; region < 2; ++region) {
+                const SemanticRequirements& req =
+                    region == 0 ? req1 : req2;
+                Data& out = region == 0 ? out1 : out2;
+                V5RunResult pipeline = run_v5_pipeline(
+                    req, index, out, generations, model);
+                ExecutionBackendSet backends;
+                backends.conflict_free = backend.get();
+                backends.atomic = backend.get();
+                bool started = false;
+                execute_region_v5(req, index, out, pipeline.certs,
+                                  pipeline.schedules, pipeline.leases,
+                                  generations, started, nullptr, nullptr,
+                                  true, &backends);
+            }
+            const auto stop = Clock::now();
+            if (trial == 0 && (out1 != expected || out2 != expected)) {
+                correct = false;
+            }
+            samples.push_back(milliseconds(start, stop));
+        }
+        std::cout << "sequential_two_region," << median_of(samples) << ","
+                  << (correct ? "yes" : "NO") << "\n";
+    }
+
+    // Fused: per window, submit region1 then region2 before waiting.
+    {
+        std::vector<double> samples;
+        bool correct = true;
+        for (int trial = 0; trial < 3; ++trial) {
+            Data out1(static_cast<std::size_t>(N), 0);
+            Data out2(static_cast<std::size_t>(N), 0);
+            V5RunResult pipe1 =
+                run_v5_pipeline(req1, index, out1, generations, model);
+            V5RunResult pipe2 =
+                run_v5_pipeline(req2, index, out2, generations, model);
+            auto backend = make_backend();
+            const auto start = Clock::now();
+            const std::size_t windows =
+                std::min(pipe1.certs.size(), pipe2.certs.size());
+            bool ok = windows == pipe1.certs.size();
+            for (std::size_t w = 0; ok && w < windows; ++w) {
+                struct Half {
+                    const SemanticRequirements* req;
+                    V5RunResult* pipe;
+                    Data* out;
+                };
+                const Half halves[2] = {{&req1, &pipe1, &out1},
+                                        {&req2, &pipe2, &out2}};
+                CompletionToken tokens[2];
+                for (int h = 0; h < 2 && ok; ++h) {
+                    const Certificate& cert = halves[h].pipe->certs[w];
+                    ok = halves[h].pipe->leases.submit(
+                        cert.region_id, static_cast<int>(w), 0, generations,
+                        LeaseCompute, halves[h].req->requirements_hash);
+                    if (!ok) break;
+                    ExecutionRequest request;
+                    request.requirements = halves[h].req;
+                    request.index = &index;
+                    request.output = halves[h].out;
+                    request.begin = cert.window_begin;
+                    request.end = cert.window_end;
+                    request.mode = halves[h].pipe->schedules[w].mode;
+                    request.destination_min = cert.destination_min;
+                    request.destination_span = cert.destination_span;
+                    std::string fail;
+                    ok = backend->submit(request, tokens[h], fail);
+                    if (!ok) {
+                        std::cerr << "fused submit failed h=" << h
+                                  << " w=" << w << " why=" << fail << "\n";
+                    }
+                }
+                for (int h = 0; h < 2 && ok; ++h) {
+                    std::string fail;
+                    ok = tokens[h].state != ExecutionCompletion::Pending ||
+                         backend->wait(tokens[h], fail);
+                    ok = ok && tokens[h].state ==
+                                   ExecutionCompletion::Completed;
+                    if (ok) {
+                        const Certificate& cert =
+                            halves[h].pipe->certs[w];
+                        ok = halves[h].pipe->leases.complete(
+                            cert.region_id, static_cast<int>(w), 0, true);
+                    }
+                }
+                if (!ok) correct = false;
+            }
+            const auto stop = Clock::now();
+            if (trial == 0 && (out1 != expected || out2 != expected)) {
+                correct = false;
+                for (std::size_t i = 0; i < expected.size(); ++i) {
+                    if (out1[i] != expected[i]) {
+                        std::cerr << "fused mismatch out1 idx=" << i
+                                  << " got=" << out1[i]
+                                  << " want=" << expected[i] << "\n";
+                        break;
+                    }
+                }
+                for (std::size_t i = 0; i < expected.size(); ++i) {
+                    if (out2[i] != expected[i]) {
+                        std::cerr << "fused mismatch out2 idx=" << i
+                                  << " got=" << out2[i]
+                                  << " want=" << expected[i] << "\n";
+                        break;
+                    }
+                }
+            }
+            samples.push_back(milliseconds(start, stop));
+        }
+        std::cout << "fused_api_level," << median_of(samples) << ","
+                  << (correct ? "yes" : "NO") << "\n";
+    }
+    return 0;
+}
+
+// Stage-15 inspector caching experiment: repeated executions over
+// the same index stream (timestepping pattern) with/without the
+// RegionCache. Reports pipeline+execute medians and cache counters.
+int run_schedule_cache(const std::string& contract_filename, long long N,
+                       long long iterations, const CostModel& model) {
+    SemanticRequirements req = load_requirements(contract_filename, 0);
+    const std::vector<int> index =
+        generate_workload(N, req.window_size, "mixed");
+    Data expected(static_cast<std::size_t>(N), 0);
+    run_sequential(index, expected, req.work_scale);
+    const ObjectGenerations generations{1, 1};
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+
+    std::cout << "schedule_cache N=" << N << " iterations=" << iterations << "\n";
+    std::cout << "phase,median_ms,correct\n";
+    for (const char* phase : {"uncached", "cached"}) {
+        const bool use_cache = std::string(phase) == "cached";
+        RegionCache cache;
+        std::vector<double> samples;
+        bool correct = true;
+        for (long long it = 0; it < iterations; ++it) {
+            Data output(static_cast<std::size_t>(N), 0);
+            const auto start = Clock::now();
+            V5RunResult pipeline =
+                use_cache ? run_v5_pipeline_cached(req, index, output,
+                                                   generations, cache, model)
+                          : run_v5_pipeline(req, index, output, generations,
+                                            model);
+            bool started = false;
+            execute_region_v5(req, index, output, pipeline.certs,
+                              pipeline.schedules, pipeline.leases,
+                              generations, started, nullptr, nullptr, true,
+                              nullptr);
+            const auto stop = Clock::now();
+            if (it == 0 && (output != expected ||
+                            pipeline.rejected_region)) {
+                correct = false;
+            }
+            samples.push_back(milliseconds(start, stop));
+        }
+        std::cout << phase << "," << median_of(samples) << ","
+                  << (correct ? "yes" : "NO") << "\n";
+        if (use_cache) {
+            std::cout << "# cache hits=" << cache.hits
+                      << " misses=" << cache.misses << "\n";
+        }
+    }
+    return 0;
+}
+
+// Stage-15 speculation experiment: rare-duplicate vs frequent-duplicate
+// streams under conflict_free=required (sequential scheduling).
+// Measured on M4/work(): speculation does NOT beat plain sequential
+// (rare: ~1.1x slower; frequent: ~1.5x) because pooled NEON CF is
+// only break-even vs the scalar loop (no u64x64 NEON multiply) and
+// scan/submit overheads dominate. It wins only where per-iteration
+// work parallelises cleanly -- the mechanism is correct and bounded,
+// the workload here is not favourable. Reported as measured.
+int run_speculative(const std::string& contract_filename, long long N,
+                    const CostModel& model) {
+    SemanticRequirements req = load_requirements(contract_filename, 0);
+    req.conflict_free = "required";
+    req.use_near_memory_model = false;
+    const ObjectGenerations generations{1, 1};
+
+    struct Dataset { const char* name; std::vector<int> index; };
+    std::vector<Dataset> datasets;
+    {
+        std::vector<int> idx(static_cast<std::size_t>(N));
+        for (long long i = 0; i < N; ++i) {
+            // One duplicate per 50000 iterations: long conflict-free
+            // runs that the thread pool can actually parallelise.
+            idx[static_cast<std::size_t>(i)] =
+                (i % 50000 == 49999 && i > 0)
+                    ? idx[static_cast<std::size_t>(i - 1)]
+                    : static_cast<int>(i);
+        }
+        datasets.push_back({"rare_dup", std::move(idx)});
+    }
+    {
+        std::vector<int> idx(static_cast<std::size_t>(N));
+        for (long long i = 0; i < N; ++i) {
+            idx[static_cast<std::size_t>(i)] = static_cast<int>(i % 512);
+        }
+        datasets.push_back({"frequent_dup", std::move(idx)});
+    }
+
+    std::cout << "speculative N=" << N << "\n";
+    std::cout << "dataset,scale,impl,median_ms,segments,rollbacks,correct\n";
+    auto median_of = [](std::vector<double> values) {
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
+    };
+    for (const Dataset& dataset : datasets) {
+      for (int scale : {1, 20}) {
+        req.work_scale = scale;
+        Data expected(static_cast<std::size_t>(N), 0);
+        run_sequential(dataset.index, expected, req.work_scale);
+        for (const char* impl_name : {"off", "on"}) {
+            const bool speculative = std::string(impl_name) == "on";
+            std::vector<double> samples;
+            bool correct = true;
+            AcceleratorStats last_stats;
+            for (int trial = 0; trial < 5; ++trial) {
+                Data output(static_cast<std::size_t>(N), 0);
+                V5RunResult pipeline = run_v5_pipeline(
+                    req, dataset.index, output, generations, model);
+                ExecutionBackendSet backends;
+                backends.speculative_segments = speculative;
+                AcceleratorStats stats;
+                bool started = false;
+                const auto start = Clock::now();
+                execute_region_v5(req, dataset.index, output, pipeline.certs,
+                                  pipeline.schedules, pipeline.leases,
+                                  generations, started, nullptr, nullptr,
+                                  true, &backends, nullptr, &stats);
+                const auto stop = Clock::now();
+                if (trial == 0 && output != expected) correct = false;
+                last_stats = stats;
+                samples.push_back(milliseconds(start, stop));
+            }
+            std::cout << dataset.name << ",ws=" << scale << "," << impl_name
+                      << "," << median_of(samples) << ","
+                      << last_stats.speculative_segments << ","
+                      << last_stats.speculative_rollbacks << ","
+                      << (correct ? "yes" : "NO") << "\n";
+        }
+      }
+    }
+    return 0;
+}
+
+// Plan B Phase 1 (lite): tiled wavefront edit-distance DP in-tree.
+// Persistent OpenMP region (one parallel region, barrier per tile
+// anti-diagonal); tiles sequential internally. Bitwise-checked
+// vs sequential row-major oracle. Certificate/permission
+// integration (WavefrontParallel) follows once this gate passes.
+int run_wavefront(long long N) {
+    if (N <= 0) { std::cout << "FAIL: N must be positive\n"; return 1; }
+    std::uint64_t rs = 0x2545f4914f6cdd1dULL;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    std::vector<int> A(static_cast<std::size_t>(N));
+    std::vector<int> B(static_cast<std::size_t>(N));
+    for (long long i = 0; i < N; ++i) {
+        A[static_cast<std::size_t>(i)] = static_cast<int>(nu32() % 4);
+        B[static_cast<std::size_t>(i)] = static_cast<int>(nu32() % 4);
+    }
+    const long long W = N + 1;
+    auto at = [&](long long i, long long j) -> std::size_t {
+        return static_cast<std::size_t>(i * W + j);
+    };
+    std::vector<int> C(static_cast<std::size_t>(W * W), 0);
+    auto cell = [&](long long i, long long j) {
+        const int cost = (A[static_cast<std::size_t>(i - 1)] ==
+                          B[static_cast<std::size_t>(j - 1)]) ? 0 : 1;
+        const int a = C[at(i - 1, j)] + 1;
+        const int b = C[at(i, j - 1)] + 1;
+        const int c = C[at(i - 1, j - 1)] + cost;
+        C[at(i, j)] = std::min(a, std::min(b, c));
+    };
+    auto sequential = [&]() {
+        for (long long j = 0; j <= N; ++j) C[at(0, j)] = static_cast<int>(j);
+        for (long long i = 1; i <= N; ++i) {
+            C[at(i, 0)] = static_cast<int>(i);
+            for (long long j = 1; j <= N; ++j) cell(i, j);
+        }
+    };
+    const long long TILE = 64;
+    const long long TN = (N + TILE - 1) / TILE;
+    auto wavefront = [&]() {
+#pragma omp parallel
+        {
+            // Border rows/cols set by one thread region-wide first.
+#pragma omp single
+            {
+                for (long long i = 0; i <= N; ++i) {
+                    C[at(i, 0)] = static_cast<int>(i);
+                    C[at(0, i)] = static_cast<int>(i);
+                }
+            }
+            for (long long td = 0; td <= 2 * (TN - 1); ++td) {
+#pragma omp for schedule(static)
+                for (long long ti = std::max(0LL, td - (TN - 1));
+                     ti <= std::min(TN - 1, td); ++ti) {
+                    const long long tj = td - ti;
+                    const long long i0 = ti * TILE + 1;
+                    const long long i1 = std::min(N, (ti + 1) * TILE);
+                    const long long j0 = tj * TILE + 1;
+                    const long long j1 = std::min(N, (tj + 1) * TILE);
+                    for (long long i = i0; i <= i1; ++i)
+                        for (long long j = j0; j <= j1; ++j) cell(i, j);
+                }
+            }
+        }
+    };
+    auto median_of = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    // Per-diagonal persistent-pool baseline (Plan B Phase 4-lite):
+    // barrier per antidiagonal, no tiling - the design the tiled
+    // form must beat, and the honest cost of naive wavefronts.
+    auto wave_diag = [&]() {
+#pragma omp parallel
+        {
+#pragma omp single
+            {
+                for (long long i = 0; i <= N; ++i) {
+                    C[at(i, 0)] = static_cast<int>(i);
+                    C[at(0, i)] = static_cast<int>(i);
+                }
+            }
+            for (long long d = 2; d <= 2 * N; ++d) {
+                const long long i0 = std::max(1LL, d - N);
+                const long long i1 = std::min(N, d - 1);
+#pragma omp for schedule(static)
+                for (long long i = i0; i <= i1; ++i) {
+                    const long long j = d - i;
+                    if (j >= 1 && j <= N) cell(i, j);
+                }
+            }
+        }
+    };
+    sequential();
+    std::vector<int> ref = C;
+    wavefront();
+    const bool correct = (C == ref);
+    wave_diag();
+    const bool correct_diag = (C == ref);
+    std::vector<double> ts, tw, td;
+    for (int r = 0; r < 3; ++r) {
+        auto t0 = Clock::now(); sequential();
+        ts.push_back(milliseconds(t0, Clock::now()));
+        t0 = Clock::now(); wavefront();
+        tw.push_back(milliseconds(t0, Clock::now()));
+        t0 = Clock::now(); wave_diag();
+        td.push_back(milliseconds(t0, Clock::now()));
+    }
+    const double ms_seq = median_of(ts), ms_wave = median_of(tw);
+    const double ms_diag = median_of(td);
+    std::cout << "wavefront,N=" << N << ",seq_ms=" << ms_seq
+              << ",diag_ms=" << ms_diag
+              << ",tiled_ms=" << ms_wave
+              << ",speedup=" << (ms_wave > 0 ? ms_seq / ms_wave : 0.0)
+              << ",diag_correct=" << (correct_diag ? "yes" : "NO")
+              << ",correct=" << (correct ? "yes" : "NO") << "\n";
+    return correct ? 0 : 1;
+}
+
+// Plan D Phase 5: certified FP evaluation (CPU). Sweep tolerances
+// x patterns; adaptive planned execution vs legacy tree, bound
+// compliance vs double-double oracle, promotion rate.
+int run_fp_certified(const std::string& contract_filename, long long N) {
+    if (N <= 0) { std::cout << "FAIL: N must be positive\n"; return 1; }
+    SemanticRequirements req = load_requirements(contract_filename);
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.work_scale = 1;
+    auto backend = make_cpu_fp_backend();
+    std::uint64_t rs = 0xFEEDFACEULL;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    auto median_of = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    std::cout << "pattern,tol,impl,ms,violations,promotion_pct,build_ok\n";
+    for (const char* pattern : {"uniform", "zipf"}) {
+        const long long span = 8192;
+        std::vector<int> index(static_cast<std::size_t>(N));
+        std::vector<float> deltas(static_cast<std::size_t>(N));
+        for (long long i = 0; i < N; ++i) {
+            const double u = nu32() / 4294967296.0;
+            index[static_cast<std::size_t>(i)] =
+                std::string(pattern) == "zipf"
+                    ? static_cast<int>(span * u * u)
+                    : static_cast<int>(nu32() % static_cast<std::uint32_t>(span));
+            const double e = static_cast<int>(nu32() % 13) - 6;
+            deltas[static_cast<std::size_t>(i)] = static_cast<float>(
+                (nu32() & 1 ? -1.0 : 1.0) * std::pow(2.0, e) *
+                (0.5 + nu32() / 4294967296.0));
+        }
+        std::vector<float> initial(static_cast<std::size_t>(span));
+        for (auto& v : initial)
+            v = static_cast<float>((nu32() / 4294967296.0 - 0.5) * 2000.0);
+        // Exact oracle per destination (double-double).
+        std::vector<double> exact(static_cast<std::size_t>(span));
+        {
+            std::vector<std::vector<float>> segs(static_cast<std::size_t>(span));
+            for (long long i = 0; i < N; ++i)
+                segs[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])]
+                    .push_back(deltas[static_cast<std::size_t>(i)]);
+            for (long long d = 0; d < span; ++d) {
+                double hi = initial[static_cast<std::size_t>(d)], lo = 0.0;
+                for (float fv : segs[static_cast<std::size_t>(d)]) {
+                    const double xv = fv;
+                    const double t = hi + xv;
+                    const double bb = t - hi;
+                    lo += (hi - (t - bb)) + (xv - bb);
+                    hi = t;
+                }
+                exact[static_cast<std::size_t>(d)] = hi + lo;
+            }
+        }
+        auto count_viol = [&](const std::vector<float>& A,
+                              const FpSegmentPlan* plan) {
+            long long v = 0;
+            if (plan) {
+                for (long long sgi = 0; sgi < plan->segment_count; ++sgi) {
+                    const int d = plan->seg_dest[static_cast<std::size_t>(sgi)];
+                    const double err = std::fabs(
+                        static_cast<double>(A[static_cast<std::size_t>(d)]) -
+                        exact[static_cast<std::size_t>(d)]);
+                    if (!(err <= plan->seg_bound_abs[static_cast<std::size_t>(sgi)] *
+                                     (1.0 + 1e-9) + 1e-300))
+                        ++v;
+                }
+            }
+            return v;
+        };
+        for (double tol : {1e-3, 1e-4, 1e-5}) {
+            SemanticRequirements treq = req;
+            treq.fp_error_tolerance_rel = tol;
+            treq.fp_error_tolerance_abs_ulps = 4.0;
+            FpSegmentPlan plan;
+            std::string why;
+            const bool built = build_fp_segment_plan(
+                treq, index, &deltas, initial, 0, N, true, plan, why);
+            if (!built) {
+                std::cout << pattern << "," << tol << ",adaptive,0,0,0,0\n";
+                continue;
+            }
+            std::vector<double> ts_planned, ts_legacy;
+            std::vector<float> Aplan = initial, Alegacy = initial;
+            for (int r = 0; r < 3; ++r) {
+                Aplan = initial;
+                FpExecutionRequest rq;
+                rq.requirements = &treq; rq.index = &index;
+                rq.deltas = &deltas; rq.plan = &plan; rq.output = &Aplan;
+                rq.begin = 0; rq.end = N;
+                CompletionToken tok; std::string w2;
+                auto t0 = Clock::now();
+                backend->submit_fp(rq, tok, w2);
+                ts_planned.push_back(milliseconds(t0, Clock::now()));
+                Alegacy = initial;
+                FpExecutionRequest lq;
+                lq.requirements = &treq; lq.index = &index;
+                lq.output = &Alegacy; lq.begin = 0; lq.end = N;
+                t0 = Clock::now();
+                backend->submit_fp(lq, tok, w2);
+                ts_legacy.push_back(milliseconds(t0, Clock::now()));
+            }
+            const double promo = N > 0
+                ? 100.0 * static_cast<double>(plan.promoted_iterations) /
+                      static_cast<double>(N)
+                : 0.0;
+            std::cout << pattern << "," << tol << ",adaptive,"
+                      << median_of(ts_planned) << ","
+                      << count_viol(Aplan, &plan) << "," << promo << ",1\n";
+            std::cout << pattern << "," << tol << ",legacy_tree,"
+                      << median_of(ts_legacy) << ",0,0,1\n";
+            std::fflush(stdout);
+        }
+    }
+    return 0;
+}
+
+// Plan N evaluation: coverage statistics + modelled RFO savings.
+int run_write_coverage(const std::string& contract_filename, long long N) {
+    SemanticRequirements req = load_requirements(contract_filename);
+    req.window_size = 4096;
+    req.max_inspected_elements = std::max<long long>(N, 4096);
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    std::cout << "pattern,n,covered_pct,modelled_saved_bytes,total_write_bytes\n";
+    for (const char* pattern : {"unique", "mixed", "compact", "wide", "sparse"}) {
+        std::vector<int> index;
+        if (std::string(pattern) == "sparse") {
+            // Sparse-span stress: destinations over 4N range, so
+            // per-window span >> distinct (coverage must drop).
+            index.resize(static_cast<std::size_t>(N));
+            std::uint64_t st = 0x5EEDULL;
+            for (long long i = 0; i < N; ++i) {
+                st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+                index[static_cast<std::size_t>(i)] = static_cast<int>(
+                    (st >> 33) % static_cast<std::uint64_t>(4 * N));
+            }
+        } else {
+            index = generate_workload(N, req.window_size, pattern);
+        }
+        long long covered = 0, total_dest = 0;
+        for (long long s = 0; s < N; s += req.window_size) {
+            const long long e = std::min(s + req.window_size, N);
+            const std::size_t arr_sz =
+                std::string(pattern) == "sparse"
+                    ? static_cast<std::size_t>(4 * N)
+                    : index.size();
+            const Certificate c = evaluate_window(
+                req, index, arr_sz, static_cast<int>(s / req.window_size),
+                s, e, generations);
+            if (c.coverage_status == EvidenceStatus::Proved)
+                covered += c.covered_elements;
+            total_dest += c.distinct_destinations;
+        }
+        const double pct = total_dest > 0
+            ? 100.0 * static_cast<double>(covered) /
+                  static_cast<double>(total_dest)
+            : 0.0;
+        std::cout << pattern << "," << N << "," << pct << ","
+                  << covered * 8 << "," << total_dest * 8 << "\n";
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+// Plan E Phase 1-lite: sparsity-adaptive compaction.
+// Timed shape: elementwise expensive store y[i] = nz ? workf(d) : 0
+// (prototype gate shape; y zero-fill counted in compact timing).
+// Accumulation shape is correctness-checked only (incl. the
+// -0.0 signed-zero rule): measured slower than branch-dense
+// (0.79x) in prototyping, so no timing claim is made for it.
+int run_density(long long N) {
+    if (N <= 0) { std::cout << "FAIL: N must be positive\n"; return 1; }
+    std::uint64_t rs = 0xD3115EEDULL;
+    auto next_u32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    auto workf = [](float x) {
+        float a = x + 1.0f, b = x * 1.0001f;
+        for (int k = 0; k < 20; ++k) { a = a * 1.0001f + b; b = b * 0.9999f + a * 0.001f; }
+        return a + b;
+    };
+    auto median_of = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+
+    // Correctness mini-check: accumulation shape + signed zero.
+    {
+        const long long n2 = 100000, span2 = 4096;
+        std::vector<int> idx2(static_cast<std::size_t>(n2));
+        std::vector<float> d2(static_cast<std::size_t>(n2));
+        for (long long i = 0; i < n2; ++i) {
+            idx2[static_cast<std::size_t>(i)] =
+                static_cast<int>(next_u32() % static_cast<std::uint32_t>(span2));
+            d2[static_cast<std::size_t>(i)] =
+                (next_u32() % 100 < 5)
+                    ? static_cast<float>(next_u32() / 4294967296.0f)
+                    : 0.0f;
+        }
+        std::vector<float> init2(static_cast<std::size_t>(span2), 0.0f);
+        init2[7] = -0.0f;
+        for (long long i = 0; i < n2; ++i)
+            if (idx2[static_cast<std::size_t>(i)] == 7) d2[static_cast<std::size_t>(i)] = 0.0f;
+        std::vector<float> dense_o = init2, compact_o = init2;
+        for (long long i = 0; i < n2; ++i)
+            dense_o[static_cast<std::size_t>(idx2[static_cast<std::size_t>(i)])] +=
+                d2[static_cast<std::size_t>(i)];
+        std::vector<char> seen(static_cast<std::size_t>(span2), 0);
+        for (long long i = 0; i < n2; ++i) {
+            const int dest = idx2[static_cast<std::size_t>(i)];
+            const float d = d2[static_cast<std::size_t>(i)];
+            bool keep = d != 0.0f;
+            if (!keep && std::signbit(init2[static_cast<std::size_t>(dest)]) &&
+                init2[static_cast<std::size_t>(dest)] == 0.0f &&
+                !seen[static_cast<std::size_t>(dest)]) {
+                keep = true;
+                seen[static_cast<std::size_t>(dest)] = 1;
+            }
+            if (keep)
+                compact_o[static_cast<std::size_t>(dest)] += d;
+        }
+        const bool ok =
+            std::memcmp(dense_o.data(), compact_o.data(),
+                        dense_o.size() * sizeof(float)) == 0 &&
+            std::signbit(dense_o[7]) == std::signbit(compact_o[7]);
+        std::cout << "density_accum_correctness=" << (ok ? "yes" : "NO") << "\n";
+        if (!ok) return 1;
+    }
+
+    std::cout << "density_pct,dense_ms,compact_ms,speedup,correct\n";
+    for (long long pct : {1LL, 5LL, 20LL, 50LL}) {
+        std::vector<float> delta(static_cast<std::size_t>(N));
+        for (long long i = 0; i < N; ++i)
+            delta[static_cast<std::size_t>(i)] =
+                (static_cast<long long>(next_u32() % 100) < pct)
+                    ? static_cast<float>(next_u32() / 4294967296.0f)
+                    : 0.0f;
+        std::vector<float> y(static_cast<std::size_t>(N));
+        auto dense_run = [&](std::vector<float>& out) {
+            for (long long i = 0; i < N; ++i) {
+                const float d = delta[static_cast<std::size_t>(i)];
+                out[static_cast<std::size_t>(i)] = d != 0.0f ? workf(d) : 0.0f;
+            }
+        };
+        auto compact_run = [&](std::vector<float>& out) {
+            std::fill(out.begin(), out.end(), 0.0f);
+            std::vector<int> list;
+            list.reserve(static_cast<std::size_t>(N * pct / 100 + 16));
+            for (long long i = 0; i < N; ++i)
+                if (delta[static_cast<std::size_t>(i)] != 0.0f)
+                    list.push_back(static_cast<int>(i));
+            for (int ii : list)
+                out[static_cast<std::size_t>(ii)] =
+                    workf(delta[static_cast<std::size_t>(ii)]);
+        };
+        std::vector<float> ref, got;
+        dense_run(ref = y);
+        compact_run(got = y);
+        const bool correct =
+            std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+        std::vector<double> td, tc;
+        for (int r = 0; r < 3; ++r) {
+            std::vector<float> o(static_cast<std::size_t>(N));
+            auto t0 = Clock::now(); dense_run(o);
+            td.push_back(milliseconds(t0, Clock::now()));
+            t0 = Clock::now(); compact_run(o);
+            tc.push_back(milliseconds(t0, Clock::now()));
+        }
+        const double md = median_of(td), mc = median_of(tc);
+        std::cout << pct << "," << md << "," << mc << ","
+                  << (mc > 0 ? md / mc : 0.0) << ","
+                  << (correct ? "yes" : "NO") << "\n";
+        std::fflush(stdout);
+        if (!correct) return 1;
+    }
+    return 0;
+}
+
+// Plan J Phase 4: memory-class disposition evaluation.
+// Injects classes (index read-only, output streaming, output
+// producer->consumer windows 0->1) and reports per-window
+// dispositions + modelled coherence bytes saved by proved
+// read-only classes (index buffer bytes per window, proxy).
+int run_memory_classes(const std::string& contract_filename, long long N) {
+    SemanticRequirements req = load_requirements(contract_filename);
+    req.window_size = 4096;
+    req.max_inspected_elements = std::max<long long>(N, 4096);
+    req.max_certificate_bytes = 1 << 20;
+    const std::string idx_name =
+        req.inputs.empty() ? "idx" : req.inputs[0];
+    const std::string out_name =
+        req.outputs.empty() ? "A" : req.outputs[0];
+    req.memory_classes = {
+        {idx_name, "read_only_shared", -1, -1},
+        {out_name, "streaming", -1, -1},
+        {out_name, "producer_consumer", 0, 1},
+    };
+    const ObjectGenerations generations{1, 1};
+    std::cout << "pattern,windows,proved_windows,modelled_saved_bytes\n";
+    for (const char* pattern : {"unique", "mixed", "wide"}) {
+        const std::vector<int> index =
+            generate_workload(N, req.window_size, pattern);
+        Data A(index.size(), 0);
+        const auto certs = evaluate_region(req, index, A, generations);
+        long long proved = 0;
+        for (const auto& c : certs) {
+            const bool all_proved =
+                c.memory_summary.find(idx_name + ":read_only_shared=proved") !=
+                std::string::npos;
+            if (all_proved) ++proved;
+        }
+        const long long saved =
+            proved * static_cast<long long>(req.window_size) *
+            static_cast<long long>(sizeof(int));
+        std::cout << pattern << "," << certs.size() << "," << proved
+                  << "," << saved << "\n";
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+// Plan L skeleton: algorithmic segmented-reduce binding.
+// Descriptor families: segmented_reduce with refinement contracts
+// {bitwise, bounded(tol)}. Candidates: sequential reference body,
+// legacy tree submit, certified planned submit. Admissibility:
+//   bitwise  -> only the reference body itself (bitwise-equal);
+//   bounded(tol) -> planned submit iff its certified bound meets
+//                   tol and oracle-verified within bound here.
+// Prints the binding choice per tolerance (skeleton, CPU only).
+int run_ard_reduce(long long N) {
+    if (N <= 0) { std::cout << "FAIL: N must be positive\n"; return 1; }
+    std::uint64_t rs = 0xA8D1234ULL;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    const long long span = 4096;
+    std::vector<int> index(static_cast<std::size_t>(N));
+    std::vector<float> deltas(static_cast<std::size_t>(N));
+    for (long long i = 0; i < N; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>(nu32() % static_cast<std::uint32_t>(span));
+        deltas[static_cast<std::size_t>(i)] = static_cast<float>(
+            (nu32() / 4294967296.0 - 0.5) * 4.0);
+    }
+    std::vector<float> initial(static_cast<std::size_t>(span), 10.0f);
+    SemanticRequirements req = parse_requirements(
+        stage_test::make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.work_scale = 1;
+    auto backend = make_cpu_fp_backend();
+    auto median_of = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    // Double-double oracle per destination.
+    std::vector<double> exact(static_cast<std::size_t>(span));
+    {
+        std::vector<std::vector<float>> segs(static_cast<std::size_t>(span));
+        for (long long i = 0; i < N; ++i)
+            segs[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])]
+                .push_back(deltas[static_cast<std::size_t>(i)]);
+        for (long long d = 0; d < span; ++d) {
+            double hi = initial[static_cast<std::size_t>(d)], lo = 0.0;
+            for (float fv : segs[static_cast<std::size_t>(d)]) {
+                const double t = hi + fv;
+                const double bb = t - hi;
+                lo += (hi - (t - bb)) + (static_cast<double>(fv) - bb);
+                hi = t;
+            }
+            exact[static_cast<std::size_t>(d)] = hi + lo;
+        }
+    }
+    std::cout << "tol,chosen,ms,within_bound,bitwise_vs_reference\n";
+    // Reference body: sequential fold (the descriptor's semantics).
+    auto run_sequential_ref = [&](std::vector<float>& A) {
+        A = initial;
+        for (long long i = 0; i < N; ++i)
+            A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
+                deltas[static_cast<std::size_t>(i)];
+    };
+    std::vector<float> ref;
+    run_sequential_ref(ref);
+    for (double tol : {0.0, 1e-3, 1e-5}) {
+        std::string chosen;
+        std::vector<float> A;
+        double ms = 0.0;
+        bool within = true;
+        if (tol == 0.0) {
+            chosen = "reference_sequential";
+            std::vector<double> ts;
+            for (int r = 0; r < 3; ++r) {
+                auto t0 = Clock::now(); run_sequential_ref(A);
+                ts.push_back(milliseconds(t0, Clock::now()));
+            }
+            ms = median_of(ts);
+        } else {
+            SemanticRequirements treq = req;
+            treq.fp_error_tolerance_rel = tol;
+            treq.fp_error_tolerance_abs_ulps = 4.0;
+            FpSegmentPlan plan;
+            std::string why;
+            const bool built = build_fp_segment_plan(
+                treq, index, &deltas, initial, 0, N, true, plan, why);
+            if (built) {
+                chosen = "certified_plan";
+                std::vector<double> ts;
+                for (int r = 0; r < 3; ++r) {
+                    A = initial;
+                    FpExecutionRequest rq;
+                    rq.requirements = &treq; rq.index = &index;
+                    rq.deltas = &deltas; rq.plan = &plan; rq.output = &A;
+                    rq.begin = 0; rq.end = N;
+                    CompletionToken tok; std::string w2;
+                    auto t0 = Clock::now();
+                    backend->submit_fp(rq, tok, w2);
+                    ts.push_back(milliseconds(t0, Clock::now()));
+                }
+                ms = median_of(ts);
+                long long viol = 0;
+                for (long long sgi = 0; sgi < plan.segment_count; ++sgi) {
+                    const int d = plan.seg_dest[static_cast<std::size_t>(sgi)];
+                    const double err = std::fabs(
+                        static_cast<double>(A[static_cast<std::size_t>(d)]) -
+                        exact[static_cast<std::size_t>(d)]);
+                    if (!(err <= plan.seg_bound_abs[static_cast<std::size_t>(sgi)] *
+                                     (1.0 + 1e-9) + 1e-300))
+                        ++viol;
+                }
+                within = viol == 0;
+            } else {
+                chosen = "reference_sequential";
+                std::vector<double> ts;
+                for (int r = 0; r < 3; ++r) {
+                    auto t0 = Clock::now(); run_sequential_ref(A);
+                    ts.push_back(milliseconds(t0, Clock::now()));
+                }
+                ms = median_of(ts);
+            }
+        }
+        const bool bitwise = A.size() == ref.size() &&
+            std::memcmp(A.data(), ref.data(), A.size() * sizeof(float)) == 0;
+        std::cout << tol << "," << chosen << "," << ms << ","
+                  << (within ? "yes" : "NO") << ","
+                  << (bitwise ? "yes" : "no") << "\n";
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+// Scaling S3: coverage report — % of dynamic iterations in each
+// permission class per pattern (the headline scaling metric).
+int run_coverage_report(const std::string& contract_filename, long long N) {
+    SemanticRequirements req = load_requirements(contract_filename);
+    req.window_size = 4096;
+    req.max_inspected_elements = std::max<long long>(N, 4096);
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    const CostModel model;
+    std::cout << "pattern,n,cf_pct,atomic_pct,nm_pct,seq_pct,certified_pct\n";
+    for (const char* pattern : {"unique", "mixed", "compact", "wide",
+                                "graph_scatter"}) {
+        const std::vector<int> index =
+            generate_workload(N, req.window_size, pattern);
+        Data A(index.size(), 0);
+        V5RunResult pipe = run_v5_pipeline(req, index, A, generations, model);
+        const DecisionAccounting acc =
+            account_decisions(pipe.certs, pipe.schedules, false);
+        auto pct = [&](long long v) {
+            return N > 0 ? 100.0 * static_cast<double>(v) /
+                               static_cast<double>(N)
+                         : 0.0;
+        };
+        const double certified = 100.0 - pct(acc.sequential_iterations -
+                                             (acc.sequential_iterations -
+                                              acc.conflict_free_iterations -
+                                              acc.atomic_iterations -
+                                              acc.near_memory_iterations));
+        std::cout << pattern << "," << N << ","
+                  << pct(acc.conflict_free_iterations) << ","
+                  << pct(acc.atomic_iterations) << ","
+                  << pct(acc.near_memory_iterations) << ","
+                  << pct(acc.sequential_iterations) << ","
+                  << pct(acc.conflict_free_iterations +
+                         acc.atomic_iterations +
+                         acc.near_memory_iterations)
+                  << "\n";
+        (void)certified;
+        std::fflush(stdout);
+    }
+    return 0;
 }

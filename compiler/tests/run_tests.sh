@@ -204,11 +204,79 @@ check_conditional() {
 }
 
 echo "== Positive tests =="
+check_wavefront() {
+  local name="$1" expect_wave="$2"
+  local out="$TMP/$name.json"
+  rm -f "$out"
+  if ! run_pass "$HERE/positive/$(basename $name).cpp" "$out"; then
+    echo "FAIL: $name (IR generation/pass run failed)"; failures=$((failures+1)); return
+  fi
+  if [[ ! -f "$out" ]]; then
+    echo "FAIL: $name (expected wavefront contract, none emitted)"; failures=$((failures+1)); return
+  fi
+  local ok=1
+  grep -q '"kind": "wavefront_direct"' "$out" || ok=0
+  grep -q "$expect_wave" "$out" || ok=0
+  if [[ $ok -eq 1 ]]; then echo "PASS: $name"; else
+    echo "FAIL: $name (wavefront fields incorrect)"; cat "$out"; failures=$((failures+1)); fi
+}
+
+check_wavefront_negative() {
+  local name="$1"
+  local out="$TMP/$name.json"
+  rm -f "$out"
+  if ! run_pass "$HERE/negative/$name.cpp" "$out"; then
+    echo "FAIL: $name (IR generation/pass run failed)"; failures=$((failures+1)); return
+  fi
+  if [[ -f "$out" ]] && grep -q 'wavefront_direct' "$out"; then
+    echo "FAIL: $name (wavefront region emitted despite level-0 dependence)"; cat "$out"; failures=$((failures+1))
+  else echo "PASS: $name (no wavefront region)"; fi
+}
+
+check_fp_positive() {
+  local name="$1" expect_index="$2"
+  local out="$TMP/$name.json"
+  rm -f "$out"
+  if ! run_pass "$HERE/positive/$(basename $name).cpp" "$out"; then
+    echo "FAIL: $name (IR generation/pass run failed)"; failures=$((failures+1)); return
+  fi
+  local ok=1
+  grep -q '"kind": "indirect_update"' "$out" || ok=0
+  grep -q '"semantics": "floating_point_relaxed"' "$out" || ok=0
+  grep -q '"mode": "relaxed"' "$out" || ok=0
+  grep -q '"value_width_bits": 32' "$out" || ok=0
+  grep -q "\"$expect_index\"" "$out" || ok=0
+  if [[ $ok -eq 1 ]]; then echo "PASS: $name"; else
+    echo "FAIL: $name (FP contract fields incorrect)"; cat "$out"; failures=$((failures+1)); fi
+}
+
 check_positive indirect_add index
+check_fp_positive fp_indirect_add idx
+check_wavefront wavefront_gs2 '"width": 64'
+check_wavefront wavefront_gs '"width": 64'
+check_wavefront wavefront_dynflat '"width": "dynamic"'
+check_wavefront wavefront_dyn '"width": "dynamic"'
+check_wavefront wavefront_1d '"min_distance": 4'
+check_wavefront_negative wavefront_bad
+
+# Scaling S0: -O2 pipeline spot checks (EP-registered pass).
+check_o2() {
+  local name="$1" expect="$2"
+  local out="$TMP/o2_$name.json"
+  rm -f "$out"
+  local ll="$TMP/o2_$name.ll"
+  "${CLANGXX:-$LLVM_BIN/clang++}" -O2 -fno-discard-value-names -Xclang -disable-O0-optnone -emit-llvm -S "$HERE/positive/$(basename $name).cpp" -o "$ll" 2>/dev/null
+  INDIRECT_UPDATE_REQUIREMENTS_OUT="$out" \
+    "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" -passes='default<O2>' "$ll" -o /dev/null 2>/dev/null
+  if [[ -f "$out" ]] && grep -q "$expect" "$out"; then echo "PASS: $name (O2 pipeline)"; else
+    echo "FAIL: $name (O2 pipeline)"; cat "$out" 2>/dev/null; failures=$((failures+1)); fi
+}
+check_o2 indirect_add '"kind": "indirect_update"'
+check_o2 sparse_axpy '"kind": "indirect_update"'
 check_positive indirect_add_cast index
 check_positive indirect_add_variable_names idx
 check_positive indirect_add_scaled_index index
-check_positive sparse_axpy col
+check_positive sparse_axpy col '"density"'
 check_positive indirect_add_affine_index index '"kind": "affine"' '"scale": 2'
 check_positive indirect_add_constant_trip index '"trip_count": 1024' '"window_size": 1024'
 check_multi_region multi_region
@@ -230,6 +298,60 @@ if "${CLANGXX:-$LLVM_BIN/clang++}" -O2 -fno-discard-value-names \
 else
   echo "FAIL: indirect_add_noalias (expected proved_disjoint alias)"
   cat "$NOALIAS_JSON" 2>/dev/null
+  failures=$((failures+1))
+fi
+
+echo "== Broadened pattern tests (Stage 15) =="
+check_broadened() {
+  local name="$1" expect_reduction="$2" expect_delta="$3"
+  local out="$TMP/$name.json"
+  rm -f "$out"
+  if run_pass "$HERE/positive/$name.cpp" "$out" \
+    && grep -q "\"reduction\": \"$expect_reduction\"" "$out" \
+    && grep -q "\"kind\": \"$expect_delta\"" "$out"; then
+    echo "PASS: $name (reduction=$expect_reduction delta=$expect_delta)"
+  else
+    echo "FAIL: $name (expected reduction=$expect_reduction delta=$expect_delta)"
+    cat "$out" 2>/dev/null
+    failures=$((failures+1))
+  fi
+}
+check_broadened indirect_sub_constant subtraction constant
+check_broadened indirect_xor_work xor work
+check_broadened indirect_add_gather addition array
+check_broadened indirect_overwrite overwrite array
+check_broadened while_loop addition work
+if run_pass "$HERE/positive/indirect_masked.cpp" "$TMP/indirect_masked.json" \
+  && grep -q '"masked": true' "$TMP/indirect_masked.json"; then
+  echo "PASS: indirect_masked (masked=true)"
+else
+  echo "FAIL: indirect_masked (expected masked=true)"
+  failures=$((failures+1))
+fi
+MIN_LL="$TMP/min_o2.ll"; MIN_JSON="$TMP/min_o2.json"
+if "${CLANGXX:-$LLVM_BIN/clang++}" -O2 -fno-discard-value-names \
+    -Xclang -disable-O0-optnone -emit-llvm -S \
+    "$HERE/positive/indirect_min.cpp" -o "$MIN_LL" 2>/dev/null \
+  && INDIRECT_UPDATE_REQUIREMENTS_OUT="$MIN_JSON" \
+    "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" \
+    -passes=indirect-update "$MIN_LL" -disable-output 2>/dev/null \
+  && grep -q '"reduction": "min"' "$MIN_JSON"; then
+  echo "PASS: indirect_min (reduction=min at -O2)"
+else
+  echo "FAIL: indirect_min (expected reduction=min at -O2)"
+  failures=$((failures+1))
+fi
+OMP_LL="$TMP/omp.ll"; OMP_JSON="$TMP/omp.json"
+if "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -fopenmp -fno-discard-value-names \
+    -Xclang -disable-O0-optnone -emit-llvm -S \
+    "$HERE/positive/omp_parallel_for.cpp" -o "$OMP_LL" 2>/dev/null \
+  && INDIRECT_UPDATE_REQUIREMENTS_OUT="$OMP_JSON" \
+    "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" \
+    -passes=indirect-update "$OMP_LL" -disable-output 2>/dev/null \
+  && grep -q '"index_output_alias"' "$OMP_JSON"; then
+  echo "PASS: omp_parallel_for (outlined loop recognised)"
+else
+  echo "FAIL: omp_parallel_for (outlined loop not recognised)"
   failures=$((failures+1))
 fi
 

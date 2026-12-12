@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
+jobs:
+  macos:
+    name: macOS (Make gate + CMake/CTest + sanitizers + MLIR + full suites)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (Homebrew LLVM, libomp, JSON, Ninja)
+        run: brew install llvm libomp nlohmann-json ninja
+
+      - name: Build LLVM pass plugin
+        run: bash scripts/build_llvm_plugin.sh
+
+      - name: Runtime gate (Make)
+        run: make -C semantic-leases-v5_16 gate
+
+      - name: CMake build + CTest
+        run: |
+          cmake -S semantic-leases-v5_16 -B build-ci \
+            -DCMAKE_BUILD_TYPE=Release -G Ninja
+          cmake --build build-ci -j
+          ctest --test-dir build-ci --output-on-failure
+
+      - name: ASan/UBSan executor + Metal tests
+        run: |
+          make -C semantic-leases-v5_16 sanitize
+          ./semantic-leases-v5_16/contract_test_san --executor-tests
+          ./semantic-leases-v5_16/contract_test_san --metal-tests
+
+      - name: Build MLIR driver
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          cmake -S mlir -B mlir/build \
+            -DMLIR_DIR="$LLVM_PREFIX/lib/cmake/mlir" \
+            -DLLVM_DIR="$LLVM_PREFIX/lib/cmake/llvm"
+          cmake --build mlir/build --target semantic-leases-opt -j
+
+      - name: Full test suites (LLVM + MLIR + equivalence + end-to-end)
+        run: bash tests/run_tests.sh
+
+  linux:
+    name: Linux (Make gate + CMake/CTest, Metal stub)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (apt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm llvm-dev libomp-dev \
+            nlohmann-json3-dev make cmake ninja-build python3
+
+      - name: Build LLVM pass plugin
+        run: bash scripts/build_llvm_plugin.sh
+
+      - name: Runtime gate (Make; Metal tests SKIP via stub)
+        run: make -C semantic-leases-v5_16 gate
+
+      - name: CMake build + CTest
+        run: |
+          cmake -S semantic-leases-v5_16 -B build-ci \
+            -DCMAKE_BUILD_TYPE=Release -G Ninja
+          cmake --build build-ci -j
+          ctest --test-dir build-ci --output-on-failure

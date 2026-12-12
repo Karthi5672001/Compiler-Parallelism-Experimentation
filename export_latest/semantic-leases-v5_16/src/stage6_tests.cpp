@@ -496,6 +496,1076 @@ void test_capability_mismatch_fails_closed() {
           "capability mismatch submits no lease");
 }
 
+void test_broadened_ops() {
+    auto base_req = []() {
+        SemanticRequirements req =
+            parse_requirements(make_entry(1, "0011223344556677"));
+        req.window_size = 1024;
+        return req;
+    };
+    auto dup_index = [](int n) {
+        std::vector<int> index(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) index[static_cast<std::size_t>(i)] = i % 512;
+        return index;
+    };
+    auto run_case = [&](Fixture& fixture, const Data* deltas,
+                        const unsigned char* predicate,
+                        const Data& expected, const std::string& label) {
+        bool started = false;
+        execute_region_v5(fixture.req, fixture.index, fixture.output,
+                          fixture.pipeline.certs, fixture.pipeline.schedules,
+                          fixture.pipeline.leases, fixture.generations,
+                          started, nullptr, nullptr, true, nullptr, nullptr,
+                          nullptr, deltas, predicate);
+        check(started && fixture.output == expected, label);
+    };
+
+    // Subtraction with constant delta.
+    {
+        Fixture f;
+        f.req = base_req();
+        f.req.reduction_op = SemanticRequirements::ReductionOp::Sub;
+        f.req.delta_kind = SemanticRequirements::DeltaKind::Constant;
+        f.req.delta_constant = 1;
+        f.index = dup_index(8192);
+        f.output.assign(8192, 100);
+        f.pipeline = run_v5_pipeline(f.req, f.index, f.output,
+                                     f.generations, CostModel{});
+        Data expected(8192, 100);
+        for (int d = 0; d < 512; ++d) expected[static_cast<std::size_t>(d)] -= 16;
+        run_case(f, nullptr, nullptr, expected, "broadened: subtract constant");
+    }
+    // XOR with array delta.
+    {
+        Fixture f;
+        f.req = base_req();
+        f.req.reduction_op = SemanticRequirements::ReductionOp::Xor;
+        f.req.delta_kind = SemanticRequirements::DeltaKind::Array;
+        f.index = dup_index(8192);
+        f.output.assign(8192, 0);
+        Data deltas(f.index.size());
+        for (std::size_t i = 0; i < deltas.size(); ++i) deltas[i] = i % 7;
+        f.pipeline = run_v5_pipeline(f.req, f.index, f.output,
+                                     f.generations, CostModel{});
+        Data expected(8192, 0);
+        for (std::size_t i = 0; i < f.index.size(); ++i) {
+            expected[static_cast<std::size_t>(f.index[i])] ^= deltas[i];
+        }
+        run_case(f, &deltas, nullptr, expected, "broadened: xor array delta");
+    }
+    // Min with work delta over a nonzero initial output.
+    {
+        Fixture f;
+        f.req = base_req();
+        f.req.reduction_op = SemanticRequirements::ReductionOp::Min;
+        f.index = dup_index(8192);
+        f.output.assign(8192, 500);
+        f.pipeline = run_v5_pipeline(f.req, f.index, f.output,
+                                     f.generations, CostModel{});
+        Data expected(8192, 500);
+        for (std::size_t i = 0; i < f.index.size(); ++i) {
+            auto& slot = expected[static_cast<std::size_t>(f.index[i])];
+            slot = std::min(slot, work(static_cast<long long>(i),
+                                       f.req.work_scale));
+        }
+        run_case(f, nullptr, nullptr, expected, "broadened: min work delta");
+    }
+    // Masked addition: every third iteration skipped.
+    {
+        Fixture f;
+        f.req = base_req();
+        f.req.masked = true;
+        f.index = dup_index(8192);
+        f.output.assign(8192, 0);
+        std::vector<unsigned char> predicate(f.index.size(), 1);
+        for (std::size_t i = 0; i < predicate.size(); i += 3) predicate[i] = 0;
+        f.pipeline = run_v5_pipeline(f.req, f.index, f.output,
+                                     f.generations, CostModel{});
+        Data expected(8192, 0);
+        for (std::size_t i = 0; i < f.index.size(); ++i) {
+            if (!predicate[i]) continue;
+            expected[static_cast<std::size_t>(f.index[i])] +=
+                work(static_cast<long long>(i), f.req.work_scale);
+        }
+        run_case(f, nullptr, predicate.data(), expected,
+                 "broadened: masked addition");
+    }
+    // Saturating 32-bit constant addition (duplicates -> sequential).
+    {
+        Fixture f;
+        f.req = base_req();
+        f.req.value_width_bits = 32;
+        f.req.saturating = true;
+        f.req.delta_kind = SemanticRequirements::DeltaKind::Constant;
+        f.req.delta_constant = 1;
+        f.index = dup_index(8192);
+        f.output.assign(8192, 0xFFFFFFF0ULL);
+        f.pipeline = run_v5_pipeline(f.req, f.index, f.output,
+                                     f.generations, CostModel{});
+        Data expected(8192, 0xFFFFFFF0ULL);
+        for (int d = 0; d < 512; ++d) {
+            expected[static_cast<std::size_t>(d)] = 0xFFFFFFFFULL;
+        }
+        run_case(f, nullptr, nullptr, expected,
+                 "broadened: saturating 32-bit addition");
+    }
+    // Row-vector updates: row_width=2, constant delta per lane.
+    {
+        Fixture f;
+        f.req = base_req();
+        f.req.row_width = 2;
+        f.req.delta_kind = SemanticRequirements::DeltaKind::Constant;
+        f.req.delta_constant = 3;
+        f.index.resize(8192);
+        for (int i = 0; i < 8192; ++i) {
+            f.index[static_cast<std::size_t>(i)] = i % 256;
+        }
+        f.output.assign(512, 10);
+        f.pipeline = run_v5_pipeline(f.req, f.index, f.output,
+                                     f.generations, CostModel{});
+        Data expected(512, 10);
+        for (int i = 0; i < 8192; ++i) {
+            const std::size_t row = static_cast<std::size_t>(f.index[static_cast<std::size_t>(i)]);
+            expected[row * 2] += 3;
+            expected[row * 2 + 1] += 3;
+        }
+        run_case(f, nullptr, nullptr, expected, "broadened: row-vector updates");
+    }
+}
+
+// Recording wrapper: captures the action bits the executor passes down.
+class RecordingBackend final : public ExecutionBackend {
+public:
+    explicit RecordingBackend(std::unique_ptr<ExecutionBackend> inner)
+        : inner_(std::move(inner)) {}
+    const Component& component() const override { return inner_->component(); }
+    bool supports(ScheduleMode mode) const override {
+        return inner_->supports(mode);
+    }
+    bool submit(const ExecutionRequest& request, CompletionToken& token,
+                std::string& why) override {
+        last_actions = request.actions;
+        modes_seen.push_back(request.mode);
+        ++submit_calls;
+        return inner_->submit(request, token, why);
+    }
+    ExecutionCompletion poll(CompletionToken& token,
+                             std::string& why) override {
+        return inner_->poll(token, why);
+    }
+    bool wait(CompletionToken& token, std::string& why) override {
+        return inner_->wait(token, why);
+    }
+    unsigned last_actions = 0;
+    int submit_calls = 0;
+    std::vector<ScheduleMode> modes_seen;
+private:
+    std::unique_ptr<ExecutionBackend> inner_;
+};
+
+// Sleepy wrapper: delays wait() so lease deadlines trip between windows.
+class SleepyBackend final : public ExecutionBackend {
+public:
+    explicit SleepyBackend(std::unique_ptr<ExecutionBackend> inner)
+        : inner_(std::move(inner)) {}
+    const Component& component() const override { return inner_->component(); }
+    bool supports(ScheduleMode mode) const override {
+        return inner_->supports(mode);
+    }
+    bool submit(const ExecutionRequest& request, CompletionToken& token,
+                std::string& why) override {
+        return inner_->submit(request, token, why);
+    }
+    ExecutionCompletion poll(CompletionToken& token,
+                             std::string& why) override {
+        return inner_->poll(token, why);
+    }
+    bool wait(CompletionToken& token, std::string& why) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        return inner_->wait(token, why);
+    }
+private:
+    std::unique_ptr<ExecutionBackend> inner_;
+};
+
+void test_backend_action_hints() {
+    // Prefetch hint reaches the backend as an action bit (CPU path).
+    {
+        Fixture fixture = make_fixture({0, 1, 2, 3});
+        fixture.req.prefetch_hint = true;
+        // Rebuild the pipeline under the hinted requirements.
+        fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                           fixture.output,
+                                           fixture.generations, CostModel{});
+        RecordingBackend recording(make_cpu_execution_backend());
+        ExecutionBackendSet backends;
+        backends.cpu = &recording;
+        backends.sequential = &recording;
+        bool started = false;
+        execute_region_v5(fixture.req, fixture.index, fixture.output,
+                          fixture.pipeline.certs, fixture.pipeline.schedules,
+                          fixture.pipeline.leases, fixture.generations,
+                          started, nullptr, nullptr, true, &backends);
+        check(started && recording.submit_calls >= 1 &&
+                  (recording.last_actions & LeasePrefetch) != 0,
+              "prefetch hint reaches the backend as an action");
+    }
+    // OwnObject hint reaches the near-memory backend as an action.
+    {
+        std::vector<int> index(8192);
+        for (int i = 0; i < 8192; ++i) {
+            index[static_cast<std::size_t>(i)] = i % 512;
+        }
+        Fixture fixture;
+        fixture.req = parse_requirements(make_entry(1, "0011223344556677"));
+        fixture.req.window_size = 1024;
+        fixture.req.own_object_hint = true;
+        fixture.req.near_memory_policy =
+            SemanticRequirements::NearMemoryPolicy::AlwaysWhenEligible;
+        fixture.index = index;
+        fixture.output.assign(index.size(), 0);
+        fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                           fixture.output,
+                                           fixture.generations, CostModel{});
+        RecordingBackend recording(make_near_memory_execution_backend());
+        ExecutionBackendSet backends;
+        backends.near_memory = &recording;
+        bool started = false;
+        execute_region_v5(fixture.req, fixture.index, fixture.output,
+                          fixture.pipeline.certs, fixture.pipeline.schedules,
+                          fixture.pipeline.leases, fixture.generations,
+                          started, nullptr, nullptr, true, &backends);
+        check(started && recording.submit_calls >= 1 &&
+                  (recording.last_actions & LeaseOwnObject) != 0,
+              "own-object hint reaches the backend as an action");
+    }
+}
+
+void test_lease_deadline() {
+    std::vector<int> index(8192);
+    for (int i = 0; i < 8192; ++i) index[static_cast<std::size_t>(i)] = i % 512;
+    Fixture fixture = make_fixture(index);
+    fixture.req.use_near_memory_model = false;
+    fixture.req.lease_deadline_ms = 1;
+    fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                       fixture.output, fixture.generations,
+                                       CostModel{});
+    SleepyBackend slow(
+        std::unique_ptr<ExecutionBackend>(new MockAsyncBackend(
+            &fixture.pipeline.leases, false)));
+    ExecutionBackendSet mock_backends;
+    mock_backends.cpu = &slow;
+    mock_backends.sequential = &slow;
+    bool started = false;
+    execute_region_v5(fixture.req, fixture.index, fixture.output,
+                      fixture.pipeline.certs, fixture.pipeline.schedules,
+                      fixture.pipeline.leases, fixture.generations, started,
+                      nullptr, nullptr, true, &mock_backends);
+    const Data expected = sequential_oracle(fixture);
+    check(started, "deadline run starts before the deadline trips");
+    check(fixture.output != expected,
+          "deadline stops execution before all windows complete");
+    check(fixture.pipeline.leases.completed <
+              static_cast<long long>(fixture.pipeline.certs.size()),
+          "deadline leaves later window leases incomplete");
+}
+
+void test_lease_cancel() {
+    Fixture fixture = make_fixture({0, 1, 2, 3});
+    Lease* lease = fixture.pipeline.leases.find(1, 0, 0);
+    check(lease != nullptr && lease->state == LeaseState::Issued,
+          "cancel test lease starts Issued");
+    check(fixture.pipeline.leases.cancel(1, 0, 0, "operator cancel"),
+          "Issued lease can be cancelled");
+    const bool started = execute(fixture);
+    check(!started &&
+              fixture.output == Data(fixture.index.size(), 0),
+          "cancelled lease blocks execution fail-closed");
+
+    Fixture second = make_fixture({0, 1, 2, 3});
+    check(second.pipeline.leases.submit(1, 0, 0, second.generations),
+          "lease submits for cancel test");
+    check(!second.pipeline.leases.cancel(1, 0, 0),
+          "in-flight lease cannot be cancelled");
+    check(second.pipeline.leases.fail(1, 0, 0, "test cleanup"),
+          "in-flight lease fails terminally after refused cancel");
+}
+
+void test_online_recalibration() {
+    Fixture fixture = make_fixture({0, 1, 2, 3});
+    SleepyBackend slow(std::unique_ptr<ExecutionBackend>(
+        new MockAsyncBackend(&fixture.pipeline.leases, false)));
+    ExecutionBackendSet backends;
+    backends.conflict_free = &slow;
+    backends.online_recalibration = true;
+    CostModel model;
+    // Cheap-Metal model so the accelerator slot is chosen; the
+    // mock's 3 ms waits then drag the adapted estimate far upward.
+    model.metal_launch_overhead_ns = 0.0;
+    model.metal_ns_per_iter = 0.001;
+    model.metal_transfer_ns_per_byte = 0.0;
+    const double initial_ns = model.metal_ns_per_iter;
+    AcceleratorStats stats;
+    bool started = false;
+    execute_region_v5(fixture.req, fixture.index, fixture.output,
+                      fixture.pipeline.certs, fixture.pipeline.schedules,
+                      fixture.pipeline.leases, fixture.generations, started,
+                      nullptr, nullptr, true, &backends, &model, &stats);
+    check(started && stats.recalibration_samples >= 1 &&
+              stats.adapted_metal_ns_per_iter > 1000.0 * initial_ns,
+          "online recalibration adapts Metal estimate from measured waits");
+}
+
+void test_speculative_segments() {
+    // Mostly-distinct window with one late duplicate: schedules
+    // Sequential (conflict_free=required), speculation should try
+    // conflict-free, roll back, and still produce the oracle.
+    std::vector<int> index(8192);
+    for (int i = 0; i < 8192; ++i) index[static_cast<std::size_t>(i)] = i;
+    index[8000] = index[7999];
+    Fixture fixture;
+    fixture.req = parse_requirements(make_entry(1, "0011223344556677"));
+    fixture.req.window_size = 8192;
+    fixture.req.max_inspected_elements = 8192;
+    fixture.req.conflict_free = "required";
+    fixture.index = index;
+    fixture.output.assign(index.size(), 0);
+    fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                       fixture.output, fixture.generations,
+                                       CostModel{});
+    const Data expected = sequential_oracle(fixture);
+    RecordingBackend recording(make_cpu_execution_backend());
+    ExecutionBackendSet backends;
+    backends.cpu = &recording;
+    backends.sequential = &recording;
+    backends.speculative_segments = true;
+    AcceleratorStats stats;
+    bool started = false;
+    execute_region_v5(fixture.req, fixture.index, fixture.output,
+                      fixture.pipeline.certs, fixture.pipeline.schedules,
+                      fixture.pipeline.leases, fixture.generations, started,
+                      nullptr, nullptr, true, &backends, nullptr, &stats);
+    check(started && fixture.output == expected,
+          "speculative segment rollback produces the sequential result");
+    check(stats.speculative_segments >= 1 &&
+              stats.speculative_rollbacks >= 1,
+          "speculation attempted segments and rolled back the duplicate");
+    bool saw_cf = false, saw_seq_after = false;
+    for (std::size_t i = 0; i < recording.modes_seen.size(); ++i) {
+        if (recording.modes_seen[i] ==
+            ScheduleMode::ConflictFreeParallel) {
+            saw_cf = true;
+        } else if (saw_cf && recording.modes_seen[i] ==
+                                 ScheduleMode::Sequential) {
+            saw_seq_after = true;
+        }
+    }
+    check(saw_cf && saw_seq_after,
+          "speculative CF attempt is followed by sequential re-execution");
+}
+
+// Focus-6 substrate (Plan N): write-coverage evidence from the
+// existing fused scan; validator re-derives independently.
+void test_write_coverage() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.window_size = 64;
+    req.max_inspected_elements = 4096;
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+
+    // Full coverage: every position in span [2,6] written.
+    const std::vector<int> full = {2, 3, 4, 5, 6, 3, 4};
+    const Certificate c_full = evaluate_window(req, full, 16, 0, 0,
+                                               static_cast<long long>(full.size()),
+                                               generations);
+    check(c_full.coverage_status == EvidenceStatus::Proved &&
+              c_full.covered_elements == 5,
+          "write coverage proved on full span");
+    std::string why;
+    check(validate_certificate(c_full, req, full, 16, generations, why),
+          "proved coverage certificate validates");
+
+    // One hole (5 missing) -> Disproved, still valid certificate.
+    const std::vector<int> hole = {2, 3, 4, 6, 3};
+    const Certificate c_hole = evaluate_window(req, hole, 16, 0, 0,
+                                               static_cast<long long>(hole.size()),
+                                               generations);
+    check(c_hole.coverage_status == EvidenceStatus::Disproved &&
+              c_hole.covered_elements == 4,
+          "write coverage disproved on span hole");
+    check(validate_certificate(c_hole, req, hole, 16, generations, why),
+          "disproved coverage certificate validates");
+
+    // Forged Proved on a holed stream must be rejected.
+    Certificate forged = c_hole;
+    forged.coverage_status = EvidenceStatus::Proved;
+    forged.covered_elements = 5;
+    forged.claims.push_back("write_coverage_proved");
+    forged.certificate_bytes = measure_certificate_bytes(forged);
+    check(!validate_certificate(forged, req, hole, 16, generations, why),
+          "forged coverage claim rejected");
+
+    // Sector granularity: dests {0,4} cover both 4-element sectors
+    // of span [0,4] while leaving most elements unwritten.
+    const std::vector<int> sect = {0, 4, 0, 4};
+    const Certificate c_sect = evaluate_window(req, sect, 16, 0, 0,
+                                               static_cast<long long>(sect.size()),
+                                               generations);
+    check(c_sect.sector_status == EvidenceStatus::Proved &&
+              c_sect.covered_sectors == 2 && c_sect.total_sectors == 2 &&
+              c_sect.coverage_status == EvidenceStatus::Disproved,
+          "sector coverage proved while element coverage disproved");
+    check(validate_certificate(c_sect, req, sect, 16, generations, why),
+          "sector coverage certificate validates");
+    Certificate forged_sect = c_sect;
+    forged_sect.covered_sectors = 1;
+    forged_sect.certificate_bytes = measure_certificate_bytes(forged_sect);
+    check(!validate_certificate(forged_sect, req, sect, 16, generations, why),
+          "forged sector coverage rejected");
+}
+
+// Plan D Phase 1: segment-plan bound soundness vs a double-double
+// oracle over seeded randomized configurations. The claimed bound
+// must never be violated by the selected mode's true result.
+void test_fp_segment_bounds() {
+    struct Lcg {
+        std::uint64_t s;
+        explicit Lcg(std::uint64_t seed) : s(seed | 1) {}
+        std::uint32_t next() {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            return static_cast<std::uint32_t>(s >> 32);
+        }
+        double uni() { return next() / 4294967296.0; }
+    };
+    // Double-double exact sum of fp32 operands (TwoSum chain).
+    auto dd_exact = [](const std::vector<float>& vals, double x0) {
+        double hi = x0, lo = 0.0;
+        for (float fv : vals) {
+            const double x = static_cast<double>(fv);
+            const double s = hi + x;
+            const double bb = s - hi;
+            lo += (hi - (s - bb)) + (x - bb);
+            hi = s;
+        }
+        return hi + lo;
+    };
+    auto mode_result = [](FpMode mode, const std::vector<float>& vals,
+                          float x0) {
+        if (mode == FpMode::Sequential || mode == FpMode::Tree) {
+            // Tree mirror: pairwise rounds (matches executor kernel).
+            std::vector<float> w = vals;
+            for (std::size_t off = 1; off < w.size(); off <<= 1)
+                for (std::size_t p = 0; p + off < w.size(); p += 2 * off)
+                    w[p] += w[p + off];
+            double t = w.empty() ? 0.0 : static_cast<double>(w[0]);
+            if (mode == FpMode::Sequential) {
+                t = 0.0;
+                for (float v : vals) t = static_cast<double>(
+                    static_cast<float>(t + v));  // accumulate in fp32
+                return static_cast<double>(x0) + t;
+            }
+            return static_cast<double>(static_cast<float>(
+                static_cast<double>(x0) +
+                static_cast<double>(static_cast<float>(t))));
+        }
+        if (mode == FpMode::Partial4) {
+            float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            for (std::size_t k = 0; k < vals.size(); k += 4) {
+                a0 += vals[k];
+                if (k + 1 < vals.size()) a1 += vals[k + 1];
+                if (k + 2 < vals.size()) a2 += vals[k + 2];
+                if (k + 3 < vals.size()) a3 += vals[k + 3];
+            }
+            return static_cast<double>(x0 + ((a0 + a1) + (a2 + a3)));
+        }
+        if (mode == FpMode::Neumaier) {
+            float s = 0, c = 0;
+            for (float v : vals) {
+                const float t = s + v;
+                if (std::fabs(s) >= std::fabs(v)) c += (s - t) + v;
+                else c += (v - t) + s;
+                s = t;
+            }
+            return static_cast<double>(x0 + (s + c));
+        }
+        // Fp64Accum
+        double t = 0;
+        for (float v : vals) t += static_cast<double>(v);
+        return static_cast<double>(static_cast<float>(
+            static_cast<double>(x0) + t));
+    };
+
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.fp_error_tolerance_rel = 1e-4;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.work_scale = 1;
+
+    Lcg rng(0xC0FFEE);
+    long long configs = 0;
+    long long violations = 0;
+    long long promoted = 0;
+    int campaign = 400;
+    if (const char* env = std::getenv("SEG_CERT_CAMPAIGN"))
+        campaign = std::max(1, std::atoi(env));
+    for (int cfg = 0; cfg < campaign; ++cfg) {
+        const long long N = 64 + static_cast<long long>(rng.uni() * 2048);
+        const long long span = 1 + static_cast<long long>(rng.uni() * 64);
+        const int spread = static_cast<int>(rng.uni() * 41) - 20;
+        std::vector<int> index(static_cast<std::size_t>(N));
+        std::vector<float> deltas(static_cast<std::size_t>(N));
+        for (long long i = 0; i < N; ++i) {
+            index[static_cast<std::size_t>(i)] =
+                static_cast<int>(rng.next() %
+                                 static_cast<std::uint32_t>(span));
+            const double e = (static_cast<int>(rng.next() % 5) - 2) *
+                             static_cast<double>(spread);
+            const double sign = rng.uni() < 0.5 ? -1.0 : 1.0;
+            deltas[static_cast<std::size_t>(i)] = static_cast<float>(
+                sign * std::pow(2.0, e) * (0.5 + rng.uni()));
+        }
+        std::vector<float> initial(static_cast<std::size_t>(span));
+        for (auto& v : initial)
+            v = static_cast<float>((rng.uni() - 0.5) * 2000.0);
+
+        FpSegmentPlan plan;
+        std::string why;
+        if (!build_fp_segment_plan(req, index, &deltas, initial, 0, N,
+                                   true, plan, why)) {
+            continue;  // fail-closed is acceptable outcome here
+        }
+        ++configs;
+        promoted += plan.promoted_iterations;
+        for (long long s = 0; s < plan.segment_count; ++s) {
+            const std::uint32_t b = plan.seg_starts[static_cast<std::size_t>(s)];
+            const std::uint32_t e = plan.seg_starts[static_cast<std::size_t>(s) + 1];
+            const int dest = plan.seg_dest[static_cast<std::size_t>(s)];
+            std::vector<float> vals;
+            for (std::uint32_t k = b; k < e; ++k)
+                vals.push_back(deltas[plan.order[k]]);
+            const double exact =
+                dd_exact(vals, initial[static_cast<std::size_t>(dest)]);
+            const double got = mode_result(
+                plan.seg_mode[static_cast<std::size_t>(s)], vals,
+                initial[static_cast<std::size_t>(dest)]);
+            const double err = std::fabs(got - exact);
+            const double bound = plan.seg_bound_abs[static_cast<std::size_t>(s)];
+            if (!(err <= bound * (1.0 + 1e-9) + 1e-300)) ++violations;
+        }
+    }
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "FP segment bounds never violated (%lld configs, %lld promoted iters)",
+                  configs, promoted);
+    check(violations == 0 && configs >= 50 && configs >= campaign / 2, buf);
+
+    // Legacy tolerances => uncertified mirror, still builds.
+    SemanticRequirements legacy = req;
+    legacy.fp_error_tolerance_rel = 0.0;
+    legacy.fp_error_tolerance_abs_ulps = 0.0;
+    FpSegmentPlan lp;
+    std::string why;
+    const std::vector<int> idx2 = {0, 0, 1};
+    const std::vector<float> init2 = {1.0f, 2.0f};
+    check(build_fp_segment_plan(legacy, idx2, nullptr, init2, 0, 3, true,
+                                lp, why) &&
+              !lp.certified && lp.segment_count == 2,
+          "legacy zero tolerances mirror to uncertified tree plan");
+}
+
+// Plan D Phase 2: CPU backend executes a certified segment plan;
+// results stay within claimed bounds vs the double-double oracle.
+// Null plan keeps the legacy tree bitwise (vs run_cpu_fp_reproducible).
+void test_fp_plan_executor() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.fp_error_tolerance_rel = 1e-4;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.work_scale = 1;
+
+    std::uint64_t rs = 0xBADA55ULL;
+    auto next_u32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    const long long N = 5000;
+    const long long span = 97;
+    std::vector<int> index(static_cast<std::size_t>(N));
+    std::vector<float> deltas(static_cast<std::size_t>(N));
+    for (long long i = 0; i < N; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>(next_u32() % static_cast<std::uint32_t>(span));
+        const double e = static_cast<int>(next_u32() % 13) - 6;
+        deltas[static_cast<std::size_t>(i)] = static_cast<float>(
+            (next_u32() & 1 ? -1.0 : 1.0) * std::pow(2.0, e) *
+            (0.5 + (next_u32() / 4294967296.0)));
+    }
+    std::vector<float> initial(static_cast<std::size_t>(span));
+    for (auto& v : initial)
+        v = static_cast<float>((next_u32() / 4294967296.0 - 0.5) * 4000.0);
+
+    FpSegmentPlan plan;
+    std::string why;
+    const bool built = build_fp_segment_plan(req, index, &deltas, initial,
+                                             0, N, true, plan, why);
+    check(built && plan.certified, "segment plan builds for executor test");
+
+    auto backend = make_cpu_fp_backend();
+    FpExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.deltas = &deltas;
+    request.plan = &plan;
+    request.begin = 0;
+    request.end = N;
+    std::vector<float> A = initial;
+    request.output = &A;
+    CompletionToken token;
+    const bool ok = backend->submit_fp(request, token, why) &&
+                    backend->wait_fp(token, why);
+    check(ok, "CPU FP backend executes certified plan");
+
+    // Oracle: double-double exact per destination, bound check.
+    long long violations = 0;
+    for (long long s = 0; s < plan.segment_count; ++s) {
+        const int dest = plan.seg_dest[static_cast<std::size_t>(s)];
+        double hi = initial[static_cast<std::size_t>(dest)], lo = 0.0;
+        const std::uint32_t b = plan.seg_starts[static_cast<std::size_t>(s)];
+        const std::uint32_t e = plan.seg_starts[static_cast<std::size_t>(s) + 1];
+        for (std::uint32_t k = b; k < e; ++k) {
+            const double x = static_cast<double>(
+                deltas[plan.order[k]]);
+            const double t = hi + x;
+            const double bb = t - hi;
+            lo += (hi - (t - bb)) + (x - bb);
+            hi = t;
+        }
+        const double exact = hi + lo;
+        const double err = std::fabs(
+            static_cast<double>(A[static_cast<std::size_t>(dest)]) - exact);
+        if (!(err <= plan.seg_bound_abs[static_cast<std::size_t>(s)] *
+                         (1.0 + 1e-9) + 1e-300))
+            ++violations;
+    }
+    check(violations == 0, "planned CPU execution within claimed bounds");
+
+    // Legacy null-plan path unchanged (bitwise vs free function).
+    std::vector<float> expected, got = initial;
+    std::string why2;
+    check(run_cpu_fp_reproducible(index, initial, expected, 1, why2),
+          "legacy CPU FP oracle computes");
+    FpExecutionRequest legacy_req;
+    legacy_req.requirements = &req;
+    legacy_req.index = &index;
+    legacy_req.output = &got;
+    legacy_req.begin = 0;
+    legacy_req.end = N;
+    CompletionToken token2;
+    check(backend->submit_fp(legacy_req, token2, why2) &&
+              backend->wait_fp(token2, why2) &&
+              got.size() == expected.size() &&
+              std::memcmp(got.data(), expected.data(),
+                          got.size() * sizeof(float)) == 0,
+          "null-plan CPU FP execution matches legacy tree bitwise");
+}
+
+// Plan B Phase 1: wavefront distance evidence + permission.
+void test_wavefront_evidence() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.window_size = 64;
+    req.max_inspected_elements = 4096;
+    req.max_certificate_bytes = 1 << 20;
+    req.wavefront_requested = true;
+    req.wavefront_width = 4;
+    const ObjectGenerations generations{1, 1};
+
+    // Flattened 4x4 grid written column-wise: dest = col repeats
+    // across rows (levels), never within a level.
+    std::vector<int> idx(16);
+    for (int i = 0; i < 16; ++i) idx[static_cast<std::size_t>(i)] = i % 4;
+    const Certificate c = evaluate_wavefront_window(req, idx, 4, 0, 0, 16,
+                                                    generations);
+    check(c.distance_status == EvidenceStatus::Proved &&
+              c.level_count == 7 && c.max_level_width == 4,
+          "wavefront distance proved on column stream");
+    std::string why;
+    check(validate_certificate(c, req, idx, 4, generations, why),
+          "wavefront certificate validates");
+    check(determine_permission(c, req) ==
+              Permission::WavefrontParallel,
+          "wavefront permission granted on proved distance");
+
+    std::vector<int> bad(16);
+    for (int i = 0; i < 16; ++i)
+        bad[static_cast<std::size_t>(i)] = ((i / 4) + (i % 4)) % 2;
+    const Certificate cb = evaluate_wavefront_window(req, bad, 4, 0, 0, 16,
+                                                     generations);
+    check(cb.distance_status == EvidenceStatus::Disproved &&
+              determine_permission(cb, req) !=
+                  Permission::WavefrontParallel,
+          "wavefront distance disproved on intra-level duplicate");
+
+    Certificate forged = c;
+    forged.level_count = 99;
+    forged.certificate_bytes = measure_certificate_bytes(forged);
+    check(!validate_certificate(forged, req, idx, 4, generations, why),
+          "forged wavefront level count rejected");
+}
+
+// Plan D Phase 3: executor preflight certification (fail-closed
+// before any lease) and certified execution through leases.
+void test_fp_executor_preflight() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.fp_error_tolerance_rel = 1e-4;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.work_scale = 1;
+    const ObjectGenerations generations{1, 1};
+
+    const long long n = 2000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    std::vector<float> deltas(static_cast<std::size_t>(n));
+    std::uint64_t rs = 12345;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>(nu32() % 32);
+        deltas[static_cast<std::size_t>(i)] =
+            static_cast<float>((nu32() / 4294967296.0 - 0.5) * 10.0);
+    }
+    std::vector<float> initial(32, 100.0f);
+    req.window_size = static_cast<int>(n);
+    req.max_inspected_elements = n;
+    req.max_certificate_bytes = 1 << 20;
+    std::vector<Certificate> certs{
+        evaluate_window(req, index, initial.size(), 0, 0, n, generations)};
+    std::vector<ScheduleDecision> schedules{
+        {ScheduleMode::AtomicParallel, "fp preflight test"}};
+
+    auto backend = make_cpu_fp_backend();
+    {
+        LeaseManager leases;
+        std::vector<float> A = initial;
+        bool started = false;
+        const bool ok = execute_region_fp(req, index, A, certs, schedules,
+                                          leases, generations, started,
+                                          backend.get(), true, &deltas);
+        check(ok && started && leases.submitted == 1 &&
+                  leases.completed == 1 && leases.failed == 0,
+              "certified FP execution through executor completes leases");
+    }
+    {
+        SemanticRequirements hard = req;
+        hard.fp_error_tolerance_rel = 0.0;
+        hard.fp_error_tolerance_abs_ulps = 0.001;
+        LeaseManager leases;
+        std::vector<float> A = initial;
+        bool started = false;
+        const bool ok = execute_region_fp(hard, index, A, certs, schedules,
+                                          leases, generations, started,
+                                          backend.get(), true, &deltas);
+        check(!ok && !started && A == initial,
+              "unmeetable FP tolerance fails closed before any work");
+    }
+}
+
+// Plan J Phase 2: memory-class disposition verification.
+void test_memory_classes_verification() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.window_size = 4;
+    req.max_inspected_elements = 4096;
+    req.max_certificate_bytes = 1 << 20;
+    req.memory_classes = {
+        {"idx", "read_only_shared", -1, -1},
+        {"A", "streaming", -1, -1},
+        {"A", "producer_consumer", 0, 1},
+    };
+    const ObjectGenerations generations{1, 1};
+    std::vector<int> index = {0, 1, 2, 3, 0, 1, 2, 3};
+    Data A(4, 0);
+    const auto certs = evaluate_region(req, index, A, generations);
+    check(certs.size() == 2, "memory-class region has two windows");
+    std::string why;
+    bool all_valid = true;
+    for (const auto& c : certs)
+        all_valid &= validate_certificate(c, req, index, A.size(),
+                                          generations, why, &A);
+    check(all_valid, "memory-class certificates validate (" + why + ")");
+    const std::string& w0 = certs[0].memory_summary;
+    const std::string& w1 = certs[1].memory_summary;
+    check(w0.find("idx:read_only_shared=proved") != std::string::npos &&
+              w0.find("A:streaming=advisory") != std::string::npos &&
+              w0.find("A:producer_consumer=pending") != std::string::npos,
+          "window0 dispositions: read-only proved, handoff pending");
+    check(w1.find("A:producer_consumer=proved") != std::string::npos,
+          "window1 handoff proved on consumer window");
+    // Forged summary rejected.
+    Certificate forged = certs[0];
+    forged.memory_summary = "idx:read_only_shared=disproved";
+    forged.certificate_bytes = measure_certificate_bytes(forged);
+    check(!validate_certificate(forged, req, index, A.size(),
+                                generations, why, &A),
+          "forged memory disposition rejected");
+    // Garbage classes never change validity (advisory/disproved only).
+    SemanticRequirements garbage = req;
+    garbage.memory_classes = {{"ZZZ", "streaming", -1, -1},
+                              {"QQQ", "thread_private", -1, -1}};
+    garbage.memory_classes[1].klass = "producer_consumer";
+    garbage.memory_classes[1].producer_window = 0;
+    garbage.memory_classes[1].consumer_window = 1;
+    garbage.memory_classes[1].object = "QQQ";
+    const auto gcerts = evaluate_region(garbage, index, A, generations);
+    bool gvalid = true;
+    for (const auto& c : gcerts)
+        gvalid &= validate_certificate(c, garbage, index, A.size(),
+                                       generations, why, &A);
+    check(gvalid, "garbage memory classes degrade safely");
+}
+
+// Plan E: density compaction in the inspector-executor path.
+// Sparse array deltas: compact execution must equal dense bitwise.
+void test_density_executor() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.delta_kind = SemanticRequirements::DeltaKind::Array;
+    req.reduction_op = SemanticRequirements::ReductionOp::Add;
+    req.window_size = 4096;
+    req.max_inspected_elements = 100000;
+    req.max_certificate_bytes = 1 << 20;
+    req.minimum_parallel_iterations = 1 << 30;  // force sequential branch
+
+    const long long n = 50000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    Data deltas(static_cast<std::size_t>(n), 0);
+    std::uint64_t rs = 424242;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>(nu32() % 512);
+        if (nu32() % 100 < 5)
+            deltas[static_cast<std::size_t>(i)] = nu32() % 1000;
+    }
+    Data dense(512, 7), compact(512, 7);
+    SemanticRequirements dre = req;
+    dre.density_requested = true;
+    dre.density_theta = 0.15;
+    const bool okd = run_inspector_executor(req, index, dense, &deltas);
+    const bool okc = run_inspector_executor(dre, index, compact, &deltas);
+    check(okd && okc && dense == compact,
+          "density-compacted execution equals dense (integer RMW)");
+    // Above theta: falls back to dense loop, same result.
+    SemanticRequirements hot = dre;
+    hot.density_theta = 0.001;
+    Data hotA(512, 7);
+    check(run_inspector_executor(hot, index, hotA, &deltas) &&
+              hotA == dense,
+          "density above theta falls back to dense execution");
+}
+
+// Plan D completion: contract-driven FP certification end-to-end
+// (JSON tolerances + array deltas -> parser -> executor preflight).
+void test_fp_contract_e2e() {
+    json doc = make_entry(1, "8899aabbccddeeff");
+    doc["requirements"]["dependence"]["delta"] = {{"kind", "array"}};
+    doc["requirements"]["numerical"]["error_tolerance_rel"] = 1e-4;
+    doc["requirements"]["numerical"]["error_tolerance_abs_ulps"] = 4.0;
+    const SemanticRequirements req = parse_requirements(doc);
+    check(req.fp_error_tolerance_rel == 1e-4 &&
+              req.fp_error_tolerance_abs_ulps == 4.0 &&
+              req.delta_kind == SemanticRequirements::DeltaKind::Array,
+          "FP tolerances parse from contract JSON");
+
+    const ObjectGenerations generations{1, 1};
+    const long long n = 3000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    std::vector<float> deltas(static_cast<std::size_t>(n));
+    std::uint64_t rs = 777;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>(nu32() % 48);
+        deltas[static_cast<std::size_t>(i)] = static_cast<float>(
+            (nu32() / 4294967296.0 - 0.5) * 8.0);
+    }
+    std::vector<float> initial(48, 50.0f);
+    SemanticRequirements ereq = req;
+    // JSON parser forbids relaxed+strict combo (V5 rule); the
+    // runtime experiment pattern overrides post-parse (as in
+    // test_fp_executor_slot). Tolerances above came from JSON.
+    ereq.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    ereq.numerical_mode = "relaxed";
+    ereq.window_size = static_cast<int>(n);
+    ereq.max_inspected_elements = n;
+    ereq.max_certificate_bytes = 1 << 20;
+    std::vector<Certificate> certs{
+        evaluate_window(ereq, index, initial.size(), 0, 0, n, generations)};
+    // Sequential schedule: JSON numerical.mode must be "strict"
+    // (V5 parser rule); certification is schedule-independent.
+    std::vector<ScheduleDecision> schedules{
+        {ScheduleMode::Sequential, "contract e2e"}};
+    auto backend = make_cpu_fp_backend();
+    LeaseManager leases;
+    std::vector<float> A = initial;
+    bool started = false;
+    const bool ok = execute_region_fp(ereq, index, A, certs, schedules,
+                                      leases, generations, started,
+                                      backend.get(), true, &deltas);
+    check(ok && started,
+          "contract-driven certified FP execution completes");
+}
+
+// Plan B completion: window-boundary correctness. Width 64 with
+// window 100 (not a multiple): levels are global, windows are
+// sequential barriers; evidence must still prove + validate.
+void test_wavefront_boundary() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.wavefront_requested = true;
+    req.wavefront_width = 64;
+    req.window_size = 100;
+    req.max_inspected_elements = 4096;
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    std::vector<int> idx(256);
+    for (int i = 0; i < 256; ++i) idx[static_cast<std::size_t>(i)] = i;  // identity cells
+    const Certificate c1 = evaluate_wavefront_window(req, idx, 256, 1, 100,
+                                                     200, generations);
+    std::string why;
+    check(c1.distance_status == EvidenceStatus::Proved &&
+              validate_certificate(c1, req, idx, 256, generations, why),
+          "wavefront evidence proves across window boundary (w=64, win=100)");
+    check(c1.level_count > 0 && c1.max_level_width <= 64,
+          "boundary window level widths bounded by width");
+}
+
+// Plan E completion: density compaction in the main executor
+// (execute_region_v5 Sequential branch) equals dense execution.
+void test_density_main_executor() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.delta_kind = SemanticRequirements::DeltaKind::Array;
+    req.reduction_op = SemanticRequirements::ReductionOp::Add;
+    req.window_size = 4096;
+    req.max_inspected_elements = 100000;
+    req.max_certificate_bytes = 1 << 20;
+    req.minimum_parallel_iterations = 1 << 30;  // Sequential schedules
+
+    const long long n = 50000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    Data deltas(static_cast<std::size_t>(n), 0);
+    std::uint64_t rs = 31337;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>(nu32() % 512);
+        if (nu32() % 100 < 5)
+            deltas[static_cast<std::size_t>(i)] = nu32() % 1000;
+    }
+    const ObjectGenerations generations{1, 1};
+    const CostModel model;
+    auto run_path = [&](bool density_on) {
+        SemanticRequirements r = req;
+        r.density_requested = density_on;
+        r.density_theta = 0.15;
+        Data A(512, 7);
+        V5RunResult pipe = run_v5_pipeline(r, index, A, generations, model);
+        bool started = false;
+        execute_region_v5(r, index, A, pipe.certs, pipe.schedules,
+                          pipe.leases, generations, started, nullptr,
+                          nullptr, true, nullptr, nullptr, nullptr,
+                          &deltas, nullptr);
+        return A;
+    };
+    const Data dense = run_path(false);
+    const Data compact = run_path(true);
+    Data expected(512, 7);
+    for (long long i = 0; i < n; ++i)
+        expected[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
+            deltas[static_cast<std::size_t>(i)];
+    check(dense == expected && compact == expected,
+          "main-executor density compaction equals dense oracle");
+}
+
+// TEST_SUITE_PLAN Sec.5: certificate mutation fuzzing. Every
+// mutation of a checked field (attacker recomputes serialised
+// size) must be rejected by the independent validator.
+void test_cert_mutation_fuzz() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.window_size = 256;
+    req.max_inspected_elements = 4096;
+    req.max_certificate_bytes = 1 << 20;
+    req.wavefront_requested = true;
+    req.wavefront_width = 16;
+    const ObjectGenerations generations{1, 1};
+    const std::vector<int> index = generate_workload(1024, 256, "mixed");
+    Data A(index.size(), 0);
+    const auto certs = evaluate_region(req, index, A, generations);
+    check(!certs.empty(), "mutation fuzz base certificates exist");
+
+    std::uint64_t rs = 0xABCDE5ULL;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    long long accepted = 0;
+    int trials = 5000;
+    if (const char* env = std::getenv("CERT_MUTATION_TRIALS"))
+        trials = std::max(1, std::atoi(env));
+    for (int t = 0; t < trials; ++t) {
+        Certificate mut = certs[nu32() % certs.size()];
+        switch (nu32() % 6) {
+            case 0: mut.covered_elements += 1; break;
+            case 1: mut.level_count += 1; break;
+            case 2: mut.covered_sectors += 1; break;
+            case 3:
+                mut.bounds_status = mut.bounds_status == EvidenceStatus::Proved
+                    ? EvidenceStatus::Disproved : EvidenceStatus::Proved;
+                break;
+            case 4:
+                mut.distinct_status =
+                    mut.distinct_status == EvidenceStatus::Proved
+                        ? EvidenceStatus::Disproved : EvidenceStatus::Proved;
+                break;
+            default:
+                mut.destination_span += 1;
+                break;
+        }
+        mut.certificate_bytes = measure_certificate_bytes(mut);
+        std::string why;
+        if (validate_certificate(mut, req, index, A.size(), generations,
+                                 why, &A))
+            ++accepted;
+    }
+    char buf[128];
+    std::snprintf(buf, sizeof(buf),
+                  "certificate mutations all rejected (%d trials, %lld accepted)",
+                  trials, accepted);
+    check(accepted == 0, buf);
+}
+
 }  // namespace
 
 int run_stage6_tests() {
@@ -507,6 +1577,23 @@ int run_stage6_tests() {
     test_reuse_across_invocations();
     test_atomic_and_near_memory_adapters();
     test_capability_mismatch_fails_closed();
+    test_broadened_ops();
+    test_backend_action_hints();
+    test_lease_deadline();
+    test_lease_cancel();
+    test_online_recalibration();
+    test_speculative_segments();
+    test_write_coverage();
+    test_fp_segment_bounds();
+    test_fp_plan_executor();
+    test_wavefront_evidence();
+    test_fp_executor_preflight();
+    test_memory_classes_verification();
+    test_fp_contract_e2e();
+    test_density_executor();
+    test_wavefront_boundary();
+    test_density_main_executor();
+    test_cert_mutation_fuzz();
 
     if (failures == 0) {
         std::cout << "ALL STAGE 6 EXECUTOR TESTS PASSED\n";

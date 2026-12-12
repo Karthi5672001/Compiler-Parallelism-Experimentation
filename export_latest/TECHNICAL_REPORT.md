@@ -688,7 +688,8 @@ offsets without an affine relation remain refusals).
   cost-model mechanism choice (`--metal` picks per batch by estimated
   cost, `--metal-force` is unconditional) and staged (near-memory)
   execution via a device staging buffer; the Stage 6 asynchronous test
-  backend remains a test double. The NVPTX adapter (Stages 15–16)
+  backend remains a test double. The NVPTX adapter (PC Stages 18–20; Mac Stages 15–17
+  cover CI/hybrid/speculation on the Metal branch)
   executes conflict-free, integer-atomic and staged windows on an
   NVIDIA RTX 5090 (sm_120) via embedded PTX JIT-compiled by the host
   driver, with cost-aware CPU/NVPTX mechanism choice calibrated by
@@ -700,9 +701,9 @@ offsets without an affine relation remain refusals).
   LLVM 18: plugin/runtime/executor/stage5/gate pass, Metal SKIPs).
   Native x86_64 hardware is now run via Docker on a Windows PC
   (Ubuntu 24.04, LLVM 18: full suite passes; NVPTX passes on the
-  host RTX 5090 through GPU passthrough). The WSL2-on-Windows path
-  is documented but not yet exercised on that PC (distro install
-  requires elevation); native MSVC/PE is unsupported.
+  host RTX 5090 through GPU passthrough). The WSL2-on-Windows path is also exercised natively
+  (tarball-imported Ubuntu distro; full suite and NVPTX gate
+  pass); native MSVC/PE is unsupported.
 - Revocation is synchronised in software (ownership mutex);
   hardware-enforced invalidation remains future work.
 - Numerical scope is strict integer-modular addition

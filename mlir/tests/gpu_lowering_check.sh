@@ -7,12 +7,19 @@
 # (including the embedded SEML record) survives the stock lowering
 # stack and reaches PTX.
 #
-# Known limitation this check documents rather than hides: the
-# lowered function is a host .func containing the sequential loop,
-# not a GPU .entry kernel. Turning the recognized scf.for region
-# into a launched kernel (GPU-dialect outlining with an explicit
-# thread mapping) is future work; the executor's embedded-PTX NVPTX
-# backend remains the execution path today.
+# Two lowering proofs:
+#   1. Host-loop form: the semantic-leases pass output lowers to a
+#      host .func PTX function carrying the SEML record.
+#   2. Kernel-only outlined form: a hand-written gpu.launch of the
+#      same loop is outlined by gpu-kernel-outlining into a gpu.func
+#      kernel, lowered through the NVVM dialect (gpu.module-scoped
+#      conversions), extracted kernel-only (mlir-translate skips
+#      gpu.module contents), and reaches a PTX .visible .entry.
+#
+# Remaining limitation: host launch plumbing from MLIR (gpu.module
+# -> cubin via gpu-module-to-binary needs ptxas/a CUDA toolkit) is
+# NOT proven here; the executor's embedded-PTX NVPTX backend remains
+# the execution path today.
 #
 # Prints SKIP and exits 0 when any tool is unavailable.
 
@@ -64,7 +71,7 @@ SEMANTIC_LEASES_MLIR_OUT="$TMP/sidecar.json" "$BIN" \
 # Stock lowering to the LLVM dialect (pass names as registered in
 # MLIR 18; finalize-memref-to-llvm performs the memref conversion).
 "$MLIR_OPT" "$TMP/passed.mlir" \
-  --pass-pipeline='builtin.module(convert-scf-to-cf,convert-index-to-llvm,convert-arith-to-llvm,convert-func-to-llvm,finalize-memref-to-llvm,reconcile-unrealized-casts)' \
+  --pass-pipeline='builtin.module(convert-scf-to-cf,convert-cf-to-llvm,convert-index-to-llvm,convert-arith-to-llvm,convert-func-to-llvm,finalize-memref-to-llvm,reconcile-unrealized-casts)' \
   -o "$TMP/lowered.mlir" 2>"$TMP/lower.log" || {
     echo "FAIL: MLIR->LLVM lowering failed"
     sed -n '1,5p' "$TMP/lower.log"
@@ -88,9 +95,85 @@ SEMANTIC_LEASES_MLIR_OUT="$TMP/sidecar.json" "$BIN" \
 ok=1
 grep -q '__semantic_leases_region_1' "$TMP/lowered.ptx" || ok=0
 grep -q 'indirect_update' "$TMP/lowered.ptx" || ok=0
-if [[ $ok -eq 1 ]]; then
-  echo "PASS: MLIR->NVPTX lowering spike (pass output reaches PTX with SEML record; host-loop .func, GPU outlining future work)"
+if [[ $ok -ne 1 ]]; then
+  echo "FAIL: lowered PTX missing SEML record or function"
+  exit 1
+fi
+echo "PASS: MLIR->NVPTX host-loop lowering (pass output reaches PTX with SEML record)"
+
+# --- Kernel-only outlined lowering (.entry proof) ---------------------------
+# gpu.launch (gpu_kernel_launch.mlir) -> gpu-kernel-outlining ->
+# gpu.module-scoped NVVM lowering -> kernel-only extraction ->
+# mlir-translate -> llc. The extraction is needed because
+# mlir-translate silently drops llvm.func ops nested in gpu.module;
+# the host launch_func plumbing (cubin via ptxas) stays future work.
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "SKIP: kernel-only outlined lowering (no python3 for extraction)"
   exit 0
 fi
-echo "FAIL: lowered PTX missing SEML record or function"
+
+"$MLIR_OPT" "$HERE/gpu_kernel_launch.mlir" -gpu-kernel-outlining \
+  -o "$TMP/outlined.mlir" 2>"$TMP/outline.log" || {
+    echo "FAIL: gpu-kernel-outlining failed"
+    sed -n '1,5p' "$TMP/outline.log"
+    exit 1
+  }
+grep -q 'gpu.func @launch_indirect_update_kernel' "$TMP/outlined.mlir" || {
+  echo "FAIL: outlining did not produce the kernel gpu.func"
+  exit 1
+}
+
+"$MLIR_OPT" "$TMP/outlined.mlir" \
+  --pass-pipeline='builtin.module(gpu.module(convert-scf-to-cf,convert-gpu-to-nvvm,convert-nvvm-to-llvm,convert-index-to-llvm,convert-arith-to-llvm),convert-cf-to-llvm,finalize-memref-to-llvm,reconcile-unrealized-casts)' \
+  -o "$TMP/kernel_lowered.mlir" 2>"$TMP/kernel_lower.log" || {
+    echo "FAIL: GPU kernel NVVM lowering failed"
+    sed -n '1,5p' "$TMP/kernel_lower.log"
+    exit 1
+  }
+
+cat > "$TMP/extract_kernel.py" <<'PYEOF'
+import pathlib
+import sys
+
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+start = next(
+    i for i, ln in enumerate(lines)
+    if ln.strip().startswith("gpu.module ") and ln.rstrip().endswith("{")
+)
+depth = 0
+block = []
+for ln in lines[start:]:
+    depth += ln.count("{") - ln.count("}")
+    block.append(ln)
+    if depth == 0:
+        break
+out = ["module {"] + block[1:-1] + ["}"]
+pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n")
+PYEOF
+
+python3 "$TMP/extract_kernel.py" "$TMP/kernel_lowered.mlir" \
+  "$TMP/kernel_only.mlir" || {
+    echo "FAIL: kernel-only extraction failed"
+    exit 1
+  }
+
+"$MLIR_TRANSLATE" --mlir-to-llvmir "$TMP/kernel_only.mlir" \
+  -o "$TMP/kernel.ll" 2>"$TMP/kernel_translate.log" || {
+    echo "FAIL: kernel mlir-translate failed"
+    sed -n '1,5p' "$TMP/kernel_translate.log"
+    exit 1
+  }
+
+"$LLC" -march=nvptx64 -mcpu=sm_90 "$TMP/kernel.ll" \
+  -o "$TMP/kernel.ptx" 2>"$TMP/kernel_llc.log" || {
+    echo "FAIL: kernel llc NVPTX codegen failed"
+    sed -n '1,5p' "$TMP/kernel_llc.log"
+    exit 1
+  }
+
+if grep -q '.visible .entry launch_indirect_update_kernel(' "$TMP/kernel.ptx"; then
+  echo "PASS: MLIR->NVPTX kernel-only outlined lowering (.visible .entry via gpu-kernel-outlining + NVVM; host launch plumbing future work)"
+  exit 0
+fi
+echo "FAIL: kernel PTX missing .visible .entry launch_indirect_update_kernel"
 exit 1

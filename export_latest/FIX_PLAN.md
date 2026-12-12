@@ -543,6 +543,115 @@ export zip `bec44ca1...`) taken before this stage.
 - Metal checks now 69/69. Checkpoint for this stage:
   _stage12_checkpoints/pre_tier45/ (taken at Stage 13 start).
 
+## Stage 15 — Polish: CI/CTest, fuzz hygiene, VM reuse, energy median, Swift demo
+
+- CI: .github/workflows/ci.yml (macOS + Linux jobs: plugin build,
+  Make gate, CMake+CTest, ASan, MLIR build, full suites).
+  CTest registration in the runtime CMakeLists (executor, stage5,
+  metal[hardware], fuzz_short when metadata exists) and
+  CMakePresets.json (release/debug/relwithdebinfo, Ninja).
+- Fuzz hygiene: `make fuzz-campaign` copies seeds to
+  fuzz_corpus_out/ (gitignored; `make fuzz-clean` removes it and
+  crash artifacts) so the pristine seed corpus is never polluted.
+  Verified: 157k-run campaign, seeds unchanged.
+- VM reuse mode: SL_VM_REUSE=1 keeps a persistent work dir/run.img;
+  the guest apt step is skipped when dpkg sees the toolchain
+  (DEPS_REUSED=1, verified end-to-end twice). Also fixed stale
+  result/seed handling across reuse runs.
+- Energy script: ENERGY_ROUNDS (default 3) idle/loaded rounds with
+  median-of-positive-rounds reporting (median awk verified on
+  synthetic data; full run still needs interactive sudo).
+- Swift demo (demo/macos): SwiftPM executable wrapping
+  contract_test with os_signpost intervals, complementing the C++
+  runtime intervals in Instruments. Built and ran successfully.
+
+## Stage 16 — Broadening + remaining implemented items
+
+Checkpoint: `_stage14_checkpoints/pre_broaden/` (taken before this
+stage; CUDA compatibility constraints in `CUDA_BACKEND_NOTES.md`).
+
+### 16.1 Pattern/type broadening (runtime + frontends)
+- Contracts: reduction ops addition/subtraction/xor/min/max/
+  overwrite; delta kinds work/constant/array; value_width_bits
+  (8/16/32/64) + saturating; masked flag; row_width. Legacy
+  documents default to addition/work/64-bit exactly.
+- Backends: CPU (all ops; atomic min/max via CAS, overwrite/
+  saturating/sub-64 atomic rejected), near-memory model (all ops
+  staged; overwrite staged rejected), Metal (add/sub/xor atomic,
+  all ops conflict-free, staged add/sub/xor; executor guards route
+  unsupported op/mode combos to CPU). Pipeline downgrades
+  overwrite/saturating/sub-64 duplicates to sequential.
+  Row-vector updates execute through pipeline evidence unchanged
+  (bounds/distinctness on row ids) with element-scaled spans.
+- Frontends: LLVM + MLIR recognise sub/xor/min/max (intrinsic/
+  select on LLVM, arith ops on MLIR), constant deltas, gather-add
+  deltas, overwrite gathers, and masked stores (LLVM dominator
+  conditional-region detection, MLIR scf.if ancestry). While- and
+  OpenMP-outlined loops are recognised (tested). Deferred, with
+  reasons recorded: STL parallel algorithms (library calls, no
+  loop shape in IR), MLIR linalg/tensor patterns (no memref RMW
+  shape to match), producer-side masked contracts already emit
+  masked=true but callers must supply the predicate array.
+- FP executor slot: FloatExecutionBackend (CPU tree + Metal
+  segmented kernels) under leased execute_region_fp; CPU and
+  Metal agree bitwise (tree association by construction).
+
+### 16.2 Remaining implemented items
+- Producer-side signing in both passes (env key at compile time;
+  canonical sorted-key dump verified against runtime + Python).
+- semantic-leases-clang driver wrapper (single-TU v1, verified).
+- --autotune, --energy-aware (schedule-derived accounted bytes x
+  measured 67.7 mJ/MB median, budget pick), --hybrid-split,
+  --fused-regions (API-level fusion prototype).
+- C ABI + shared library (Make `shared` / CMake target) and
+  ctypes Python demo (CPU verified; Metal-from-Python hits a
+  GPUCompiler resolution quirk, verified working via native hosts).
+- Online recalibration (EMA of measured submit+wait into the
+  Metal estimate; tested with a delaying mock backend).
+- Lease deadlines (executor region budget; LeaseManager::cancel
+  for Issued leases) + formal deadline/cancel model (9 states,
+  weakened variant rejected with 5 violations).
+- Hybrid CPU+GPU backend (async accelerator half + concurrent CPU
+  half + destination merge; snapshot-buffer correctness argument).
+- Metal residency mode (index/output slice copy-in skipped on
+  sequential repeats; stats-verified; caller precondition).
+- Sampled evidence (sampled duplicates disprove; clean samples
+  stay Unknown -- never a conflict-free proof).
+- Prefetch action implemented in CPU backend; OwnObject forces
+  serial-dense staging in the near-memory model. Both threaded
+  executor -> backend as action bits (recording tests).
+- Buffer-cache growth bug fixed (pow2-of-need allocation; the
+  pipelining-era doubling overflowed at window 20 in fusion).
+
+## Stage 17 — Inspector caching, speculation, reordering, static proofs
+
+In your requested order: (3) caching → (4) speculation →
+(5) reordering/guided → (2) static proofs.
+
+- Inspector caching completed: the existing RegionCache hit path
+  returned no leases (unusable for execution); it now stores
+  permissions/eligibility counts and re-issues fresh leases from
+  cached plans on every hit. --schedule-cache experiment: ~33%
+  faster repeated pipeline+execute (2.25ms -> 1.51ms at N=200k).
+- LRPD-style speculation for sequentially-scheduled windows:
+  pre-validated distinct-prefix commit (scan for first duplicate,
+  CF-execute the prefix, sequential single iteration, continue).
+  Measured on M4/work(): slower than plain sequential in both
+  duplicate regimes (~1.1x rare, ~1.7x frequent) because pooled
+  NEON CF is only break-even vs scalar (no u64x64 NEON multiply)
+  and scan/submit overhead dominates. Mechanism correct and
+  bounded; win condition is heavy parallelisable per-iteration
+  work, not present here. Reported as measured (--speculative).
+- Reordering/guided hints: destination-sorted iteration order for
+  CF/atomic ranges (opt-in req hints, JSON scheduling_policy),
+  guided OpenMP scheduling for unpooled atomic loops.
+- Static proofs: runtime shortcut for caller-asserted affine
+  injectivity (scale != 0). NOTE: subscript scale proves load
+  injectivity, NOT destination distinctness for indirect patterns,
+  so frontends deliberately do not emit static_conflict_free for
+  indirect regions (an initial emission was caught and reverted);
+  the runtime shortcut remains for direct-affine contracts.
+
 ## Stage 18 (PC branch) — NVPTX phase 1: narrow conflict-free backend
 
 Goal: execute the authorised conflict-free mechanism on NVIDIA GPUs

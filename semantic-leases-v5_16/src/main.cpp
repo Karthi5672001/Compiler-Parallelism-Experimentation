@@ -91,13 +91,13 @@ int main(int argc, char* argv[]) {
             }
             argc = write;
         }
-        if (region_index < 0) {
-            std::cerr << "--region must be >= 0.\n";
-            return 1;
-        }
         if (use_metal && use_nvptx) {
             std::cerr << "--metal and --nvptx are mutually exclusive "
                          "accelerator mechanisms.\n";
+            return 1;
+        }
+        if (region_index < 0) {
+            std::cerr << "--region must be >= 0.\n";
             return 1;
         }
 
@@ -115,6 +115,49 @@ int main(int argc, char* argv[]) {
 
         if (argc > 1 && std::string(argv[1]) == "--nvptx-tests") {
             return run_nvptx_tests();
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--fp-certified") {
+            const long long fc_N = argc > 2 ? std::stoll(argv[2]) : 1000000;
+            const std::string fc_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_fp_certified(fc_contract, fc_N);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--write-coverage") {
+            const long long wc_N = argc > 2 ? std::stoll(argv[2]) : 1000000;
+            const std::string wc_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_write_coverage(wc_contract, wc_N);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--ard-reduce") {
+            const long long ard_N = argc > 2 ? std::stoll(argv[2]) : 1000000;
+            return run_ard_reduce(ard_N);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--memory-classes") {
+            const long long mc_N = argc > 2 ? std::stoll(argv[2]) : 1000000;
+            const std::string mc_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_memory_classes(mc_contract, mc_N);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--coverage-report") {
+            const long long cr_N = argc > 2 ? std::stoll(argv[2]) : 1000000;
+            const std::string cr_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_coverage_report(cr_contract, cr_N);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--density") {
+            const long long d_N = argc > 2 ? std::stoll(argv[2]) : 8000000;
+            return run_density(d_N);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--wavefront") {
+            const long long wf_N = argc > 2 ? std::stoll(argv[2]) : 2048;
+            return run_wavefront(wf_N);
         }
 
         if (argc > 1 && std::string(argv[1]) == "--metal-sweep") {
@@ -135,6 +178,50 @@ int main(int argc, char* argv[]) {
 
         if (argc > 1 && std::string(argv[1]) == "--nvptx-energy") {
             return run_nvptx_energy();
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--autotune") {
+            const long long at_N = argc > 2 ? std::stoll(argv[2]) : N;
+            const std::string at_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_autotune(at_contract, at_N, cost_model);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--energy-aware") {
+            const long long ea_N = argc > 2 ? std::stoll(argv[2]) : N;
+            const std::string ea_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_energy_aware(ea_contract, ea_N, cost_model);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--hybrid-split") {
+            const long long hs_N = argc > 2 ? std::stoll(argv[2]) : N;
+            const std::string hs_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_hybrid_split(hs_contract, hs_N, cost_model);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--fused-regions") {
+            const long long fr_N = argc > 2 ? std::stoll(argv[2]) : N;
+            const std::string fr_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_fused_regions(fr_contract, fr_N, cost_model);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--schedule-cache") {
+            const long long sc_N = argc > 2 ? std::stoll(argv[2]) : N;
+            const long long sc_iters = argc > 3 ? std::stoll(argv[3]) : 5;
+            const std::string sc_contract =
+                argc > 4 ? argv[4] : contract_filename;
+            return run_schedule_cache(sc_contract, sc_N, sc_iters,
+                                      cost_model);
+        }
+
+        if (argc > 1 && std::string(argv[1]) == "--speculative") {
+            const long long sp_N = argc > 2 ? std::stoll(argv[2]) : N;
+            const std::string sp_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            return run_speculative(sp_contract, sp_N, cost_model);
         }
 
         if (argc > 1 && std::string(argv[1]) == "--metal-fp-repro") {
@@ -437,6 +524,7 @@ int main(int argc, char* argv[]) {
                       << ")\n";
         }
 
+
         // Phase 1+2+3+4: evidence, certificates, validation, leases, schedule.
         const auto validation_start = Clock::now();
         V5RunResult pipeline =
@@ -529,11 +617,33 @@ int main(int argc, char* argv[]) {
         if (!rejected_region) {
             if (!malformed_input) {
                 const auto s0 = Clock::now();
-                run_sequential(index, sequential_result, req.work_scale);
+                if (req.delta_kind ==
+                    SemanticRequirements::DeltaKind::Array) {
+                    throw std::runtime_error(
+                        "array-delta contracts need a delta array input "
+                        "(not available in CLI run mode; use the C API "
+                        "or experiments)");
+                }
+                // Sequential oracle honours the contract's delta
+                // source and reduction op (Stage-15 generalization;
+                // legacy work/add contracts are unchanged).
+                for (std::size_t i = 0; i < index.size(); ++i) {
+                    auto& slot =
+                        sequential_result[static_cast<std::size_t>(index[i])];
+                    slot = sl_apply_op(
+                        slot, sl_iteration_delta(req, nullptr,
+                                                 static_cast<long long>(i), 0),
+                        req.reduction_op, req.saturating,
+                        sl_width_mask(req.value_width_bits));
+                }
                 const auto s1 = Clock::now();
                 sequential_ms = milliseconds(s0, s1);
 
-                if (pattern == "unique") {
+                if (pattern == "unique" &&
+                    req.delta_kind ==
+                        SemanticRequirements::DeltaKind::Work &&
+                    req.reduction_op ==
+                        SemanticRequirements::ReductionOp::Add) {
                     const auto p0 = Clock::now();
                     run_parallel_conflictfree_baseline(index, parallel_result,
                                                  req.work_scale);

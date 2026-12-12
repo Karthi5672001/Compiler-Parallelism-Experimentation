@@ -1,0 +1,120 @@
+// Semantic Leases C ABI implementation (see semantic_leases_c.h).
+
+#include "semantic_leases_c.h"
+#include "semantic_leases.hpp"
+
+#include <cstring>
+#include <string>
+
+#if defined(SL_SHARED_LIB_NO_METADATA)
+// Shared-library builds exclude src/metadata.cpp (its Mach-O reader
+// references the executable header); embedded records simply do not
+// exist inside a .dylib/.so, matching the PE/COFF behaviour.
+std::vector<std::string> read_embedded_requirements_records() {
+    return {};
+}
+#endif
+
+struct SlContext {
+    SemanticRequirements req;
+    CostModel model;
+    NearMemoryStats last_stats;
+};
+
+namespace {
+thread_local std::string sl_error_storage;
+int set_error(const std::string& message) {
+    sl_error_storage = message;
+    return -1;
+}
+}  // namespace
+
+extern "C" {
+
+SlContext* sl_create_context(const char* contract_path) {
+    if (!contract_path) {
+        sl_error_storage = "contract_path is null";
+        return nullptr;
+    }
+    try {
+        SlContext* ctx = new SlContext();
+        ctx->req = load_requirements(contract_path);
+        sl_error_storage.clear();
+        return ctx;
+    } catch (const std::exception& e) {
+        sl_error_storage = e.what();
+        return nullptr;
+    }
+}
+
+int sl_run_workload(SlContext* ctx, const int* index, size_t n,
+                    uint64_t* output, size_t output_capacity,
+                    int use_metal) {
+    if (!ctx || !index || !output) {
+        return set_error("sl_run_workload: null argument");
+    }
+    try {
+        std::vector<int> idx(index, index + n);
+        long long max_dest = -1;
+        for (int dest : idx) {
+            if (dest < 0) {
+                return set_error("sl_run_workload: negative index");
+            }
+            max_dest = std::max(max_dest, static_cast<long long>(dest));
+        }
+        const std::size_t needed =
+            n == 0 ? 0 : static_cast<std::size_t>(max_dest + 1);
+        if (needed > output_capacity) {
+            return set_error("sl_run_workload: output buffer too small");
+        }
+        Data A(needed, 0);
+        const ObjectGenerations generations{1, 1};
+        V5RunResult pipeline = run_v5_pipeline(ctx->req, idx, A, generations,
+                                               ctx->model);
+        if (pipeline.rejected_region) {
+            sl_error_storage = "region rejected by contract evidence";
+            return -2;
+        }
+
+        std::unique_ptr<ExecutionBackend> metal;
+        std::unique_ptr<ExecutionBackend> metal_staged;
+        ExecutionBackendSet backends;
+        if (use_metal > 0) {
+            std::string why;
+            metal = make_metal_backend(why);
+            metal_staged = make_metal_staged_backend(why);
+            if (!metal || !metal_staged) {
+                return set_error("Metal unavailable: " + why);
+            }
+            backends.conflict_free = metal.get();
+            backends.atomic = metal.get();
+            backends.staged = metal_staged.get();
+        }
+
+        ctx->last_stats = NearMemoryStats{};
+        bool started = false;
+        execute_region_v5(ctx->req, idx, A, pipeline.certs,
+                          pipeline.schedules, pipeline.leases, generations,
+                          started, nullptr, &ctx->last_stats, true,
+                          use_metal > 0 ? &backends : nullptr,
+                          use_metal == 2 ? &ctx->model : nullptr);
+        if (!started) {
+            return set_error("execution did not start (lease/backend check)");
+        }
+        std::memcpy(output, A.data(), needed * sizeof(std::uint64_t));
+        sl_error_storage.clear();
+        return 0;
+    } catch (const std::exception& e) {
+        return set_error(e.what());
+    }
+}
+
+const char* sl_last_error(void) {
+    return sl_error_storage.c_str();
+}
+
+void sl_destroy_context(SlContext* ctx) {
+    delete ctx;
+}
+
+}  // extern "C"

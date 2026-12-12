@@ -116,7 +116,10 @@ V5RunResult run_v5_pipeline(const SemanticRequirements& req,
 
             // Capability matching first; cost compares only plans that
             // already passed verify_plan().
+            // Stage-15: the near-memory models operate on scalar
+            // elements; row-vector regions are never staged.
             const bool nm_eligible =
+                req.row_width == 1 &&
                 component_eligible(near_memory, perm, iters, req);
             if (nm_eligible) {
                 ++out.near_memory_eligible_windows;
@@ -307,8 +310,37 @@ V5RunResult run_v5_pipeline_cached(
         out.certs = cache.certs;
         out.schedules = cache.schedules;
         out.plans = cache.plans;
+        out.permissions = cache.permissions;
+        out.near_memory_eligible_windows =
+            cache.near_memory_eligible_windows;
         out.certificates_valid = true;
         out.rejected_region = false;
+        // Stage-15: leases are per-execution state and are never
+        // cached -- re-issue them from the cached plans so a cache
+        // hit is fully executable (the previous hit path returned
+        // an empty LeaseManager, which the executor rightfully
+        // rejected at preflight).
+        {
+            const Component cpu = make_cpu_component();
+            const Component near_memory = make_near_memory_component();
+            for (std::size_t w = 0; w < out.plans.size(); ++w) {
+                const ExecutionPlan& plan = out.plans[w];
+                const Component& component =
+                    plan.component_id == 1 ? near_memory : cpu;
+                const unsigned actions =
+                    plan.mode == ScheduleMode::NearMemoryStaged
+                        ? (LeaseCompute | LeaseStageData)
+                        : LeaseCompute;
+                if (!out.leases.issue(out.certs[w], component,
+                                      plan.permission, generations, req,
+                                      LeaseScope::Window, actions,
+                                      plan.mode)) {
+                    out.rejected_region = true;
+                    out.certificates_valid = false;
+                    break;
+                }
+            }
+        }
         return out;
     }
 
@@ -325,6 +357,8 @@ V5RunResult run_v5_pipeline_cached(
     cache.certs = out.certs;
     cache.schedules = out.schedules;
     cache.plans = out.plans;
+    cache.permissions = out.permissions;
+    cache.near_memory_eligible_windows = out.near_memory_eligible_windows;
 
     return out;
 }

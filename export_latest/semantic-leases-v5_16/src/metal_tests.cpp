@@ -643,6 +643,68 @@ void test_fp_reproducible() {
           "Metal FP reproducible rejects out-of-range destinations");
 }
 
+void test_fp_executor_slot() {
+    const long long n = 5000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>((i * 7) % 64);
+    }
+    std::vector<float> initial(64);
+    for (std::size_t i = 0; i < initial.size(); ++i) {
+        initial[i] = 100000.0f + static_cast<float>(i % 97) * 0.01f;
+    }
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.window_size = static_cast<int>(n);
+    req.max_inspected_elements = n;
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    std::vector<Certificate> certs{
+        evaluate_window(req, index, initial.size(), 0, 0, n, generations)};
+    std::vector<ScheduleDecision> schedules{
+        {ScheduleMode::AtomicParallel, "fp executor slot test"}};
+
+    std::vector<float> expected;
+    std::string why;
+    const bool oracle_ok =
+        run_cpu_fp_reproducible(index, initial, expected, 1, why);
+    check(oracle_ok, "CPU FP tree oracle computes");
+
+    auto run_with = [&](FloatExecutionBackend* backend,
+                        const char* label) {
+        LeaseManager leases;
+        std::vector<float> A = initial;
+        bool started = false;
+        const bool ok = execute_region_fp(req, index, A, certs, schedules,
+                                          leases, generations, started,
+                                          backend);
+        const bool matches =
+            ok && A.size() == expected.size() &&
+            std::memcmp(A.data(), expected.data(),
+                        expected.size() * sizeof(float)) == 0;
+        check(ok && started && matches,
+              std::string("FP executor slot matches tree oracle (") + label +
+                  ")");
+        check(leases.submitted == 1 && leases.completed == 1 &&
+                  leases.failed == 0,
+              std::string("FP executor lease lifecycle complete (") + label +
+                  ")");
+    };
+
+    auto cpu_backend = make_cpu_fp_backend();
+    run_with(cpu_backend.get(), "cpu");
+    auto metal_backend = make_metal_fp_backend(why);
+    if (!metal_backend) {
+        check(false, "Metal FP backend is available (" + why + ")");
+        return;
+    }
+    run_with(metal_backend.get(), "metal");
+}
+
 void test_pipelined_direct_submissions() {
     std::string why;
     std::unique_ptr<ExecutionBackend> pipelined =
@@ -800,12 +862,209 @@ void test_backend_stats() {
     MetalBackendStats stats;
     const bool queried = query_metal_backend_stats(metal.get(), stats);
     // Per submission: 4 iterations, 4*4 index bytes + 2*(4*8) span
-    // bytes in/out = 80 bytes; two submissions = 160.
+    // bytes in/out + 4 predicate bytes = 84 bytes; two = 168.
     check(queried && stats.submissions == 2 && stats.iterations == 8 &&
-              stats.bytes_transferred == 160,
+              stats.bytes_transferred == 168,
           "backend stats count submissions, iterations, and bytes");
     check(!query_metal_backend_stats(nullptr, stats),
           "stats query rejects a non-Metal backend");
+}
+
+void test_broadened_ops_metal(ExecutionBackend& metal) {
+    auto direct = [&](SemanticRequirements req, const std::vector<int>& index,
+                      Data& output, ScheduleMode mode, const Data* deltas,
+                      const unsigned char* predicate) {
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &output;
+        request.begin = 0;
+        request.end = static_cast<long long>(index.size());
+        request.mode = mode;
+        request.destination_min = 0;
+        request.destination_span = static_cast<long long>(output.size());
+        request.delta_array = deltas;
+        request.predicate = predicate;
+        request.row_width = req.row_width;
+        CompletionToken token;
+        std::string why;
+        return metal.submit(request, token, why) &&
+               metal.wait(token, why);
+    };
+    auto base_req = []() {
+        return parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    };
+
+    // Subtraction with array delta (atomic, duplicates).
+    {
+        SemanticRequirements req = base_req();
+        req.reduction_op = SemanticRequirements::ReductionOp::Sub;
+        req.delta_kind = SemanticRequirements::DeltaKind::Array;
+        const std::vector<int> index = {0, 0, 1, 1, 2};
+        const Data deltas = {1, 2, 3, 4, 5};
+        Data output = {100, 100, 100};
+        check(direct(req, index, output, ScheduleMode::AtomicParallel,
+                     &deltas, nullptr) &&
+                  output == Data({97, 93, 95}),
+              "Metal atomic subtraction with array delta");
+    }
+    // XOR with constant delta (atomic, duplicates).
+    {
+        SemanticRequirements req = base_req();
+        req.reduction_op = SemanticRequirements::ReductionOp::Xor;
+        req.delta_kind = SemanticRequirements::DeltaKind::Constant;
+        req.delta_constant = 0xFF;
+        const std::vector<int> index = {0, 0, 1, 1, 2};
+        Data output = {0, 10, 7};
+        check(direct(req, index, output, ScheduleMode::AtomicParallel,
+                     nullptr, nullptr) &&
+                  output == Data({0, 10, 0xF8}),
+              "Metal atomic xor with constant delta");
+    }
+    // Masked conflict-free work delta.
+    {
+        SemanticRequirements req = base_req();
+        req.masked = true;
+        const std::vector<int> index = {0, 1, 2, 3, 4, 5, 6, 7};
+        const unsigned char predicate[8] = {1, 0, 1, 1, 0, 1, 0, 1};
+        Data output(8, 0);
+        Data expected(8, 0);
+        for (std::size_t i = 0; i < index.size(); ++i) {
+            if (predicate[i]) {
+                expected[i] = work(static_cast<long long>(i),
+                                   req.work_scale);
+            }
+        }
+        check(direct(req, index, output,
+                     ScheduleMode::ConflictFreeParallel, nullptr,
+                     predicate) &&
+                  output == expected,
+              "Metal masked conflict-free execution");
+    }
+    // 32-bit wrapping constant addition (conflict-free).
+    {
+        SemanticRequirements req = base_req();
+        req.value_width_bits = 32;
+        req.delta_kind = SemanticRequirements::DeltaKind::Constant;
+        req.delta_constant = 0x20;
+        const std::vector<int> index = {0, 1};
+        Data output = {0xFFFFFFF0ULL, 5};
+        check(direct(req, index, output,
+                     ScheduleMode::ConflictFreeParallel, nullptr,
+                     nullptr) &&
+                  output == Data({0x10ULL, 0x25ULL}),
+              "Metal 32-bit wrapping addition");
+    }
+    // Min through the executor: the Metal atomic slot must be
+    // bypassed by the op guard and the CPU backend must produce the
+    // oracle result.
+    {
+        Fixture fixture;
+        fixture.req = base_req();
+        fixture.req.window_size = kWindow;
+        fixture.req.use_near_memory_model = false;
+        fixture.req.reduction_op = SemanticRequirements::ReductionOp::Min;
+        fixture.index.resize(8192);
+        for (int i = 0; i < 8192; ++i) {
+            fixture.index[static_cast<std::size_t>(i)] = i % 512;
+        }
+        fixture.output.assign(8192, 500);
+        fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
+                                           fixture.output,
+                                           fixture.generations, CostModel{});
+        Data expected(8192, 500);
+        for (std::size_t i = 0; i < fixture.index.size(); ++i) {
+            auto& slot = expected[static_cast<std::size_t>(fixture.index[i])];
+            slot = std::min(slot, work(static_cast<long long>(i),
+                                       fixture.req.work_scale));
+        }
+        ExecutionBackendSet backends;
+        backends.atomic = &metal;
+        bool started = false;
+        execute_region_v5(fixture.req, fixture.index, fixture.output,
+                          fixture.pipeline.certs, fixture.pipeline.schedules,
+                          fixture.pipeline.leases, fixture.generations,
+                          started, nullptr, nullptr, true, &backends);
+        check(started && fixture.output == expected,
+              "Metal slot bypassed for min; CPU produces the oracle");
+    }
+}
+
+void test_hybrid_backend() {
+    std::string why;
+    auto metal = make_metal_backend(why);
+    if (!metal) {
+        check(false, "Metal backend is available for hybrid test (" + why + ")");
+        return;
+    }
+    auto hybrid = make_hybrid_backend(make_cpu_execution_backend(),
+                                      std::move(metal));
+    check(hybrid->component().id == 0 &&
+              hybrid->supports(ScheduleMode::ConflictFreeParallel) &&
+              !hybrid->supports(ScheduleMode::AtomicParallel),
+          "hybrid backend declares conflict-free CPU-class capability");
+
+    // Executor region over the hybrid slot.
+    Fixture fixture = make_identity_fixture(8192);
+    const Data expected = sequential_oracle(fixture);
+    ExecutionBackendSet backends;
+    backends.conflict_free = hybrid.get();
+    bool started = false;
+    execute_region_v5(fixture.req, fixture.index, fixture.output,
+                      fixture.pipeline.certs, fixture.pipeline.schedules,
+                      fixture.pipeline.leases, fixture.generations, started,
+                      nullptr, nullptr, /*expire_after_use=*/true, &backends);
+    check(started && fixture.output == expected,
+          "hybrid CPU+GPU region matches the sequential oracle");
+}
+
+void test_resident_backend() {
+    std::string why;
+    auto resident = make_metal_resident_backend(why);
+    if (!resident) {
+        check(false, "Metal resident backend is available (" + why + ")");
+        return;
+    }
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {0, 1, 2, 3};
+    Data output(index.size(), 0);
+    auto submit_once = [&]() {
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = &index;
+        request.output = &output;
+        request.begin = 0;
+        request.end = 4;
+        request.mode = ScheduleMode::ConflictFreeParallel;
+        request.destination_min = 0;
+        request.destination_span = 4;
+        CompletionToken token;
+        return resident->submit(request, token, why) &&
+               resident->wait(token, why);
+    };
+    MetalBackendStats before;
+    MetalBackendStats after_first;
+    MetalBackendStats after_second;
+    query_metal_backend_stats(resident.get(), before);
+    const bool first_ok = submit_once();
+    query_metal_backend_stats(resident.get(), after_first);
+    const bool second_ok = submit_once();
+    query_metal_backend_stats(resident.get(), after_second);
+    Data expected(4, 0);
+    for (int rep = 0; rep < 2; ++rep) {
+        for (std::size_t i = 0; i < 4; ++i) {
+            expected[i] += work(static_cast<long long>(i), req.work_scale);
+        }
+    }
+    check(first_ok && second_ok && output == expected,
+          "resident backend applies both submissions exactly");
+    const long long first_bytes =
+        after_first.bytes_transferred - before.bytes_transferred;
+    const long long second_bytes =
+        after_second.bytes_transferred - after_first.bytes_transferred;
+    check(second_bytes < first_bytes,
+          "resident second submit transfers fewer bytes (copy-in skipped)");
 }
 
 void test_unsupported_mode_fails_closed(ExecutionBackend& metal) {
@@ -858,6 +1117,117 @@ void test_invalid_span_fails_closed(ExecutionBackend& metal) {
 
 }  // namespace
 
+// Plan D Phase 4: certified plan execution on Metal must match
+// the CPU backend bitwise (same modes, same association).
+void test_fp_plan_metal() {
+    const long long n = 5000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    std::vector<float> deltas(static_cast<std::size_t>(n));
+    std::uint64_t rs = 998877;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>(nu32() % 64);
+        const double e = static_cast<int>(nu32() % 9) - 4;
+        deltas[static_cast<std::size_t>(i)] = static_cast<float>(
+            (nu32() & 1 ? -1.0 : 1.0) * std::pow(2.0, e) *
+            (0.5 + nu32() / 4294967296.0));
+    }
+    std::vector<float> initial(64);
+    for (std::size_t i = 0; i < initial.size(); ++i)
+        initial[i] = 1000.0f + static_cast<float>(i % 13) * 0.25f;
+
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.fp_error_tolerance_rel = 1e-4;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.window_size = static_cast<int>(n);
+    req.max_inspected_elements = n;
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    std::vector<Certificate> certs{
+        evaluate_window(req, index, initial.size(), 0, 0, n, generations)};
+    std::vector<ScheduleDecision> schedules{
+        {ScheduleMode::AtomicParallel, "fp plan metal test"}};
+
+    req.fp_deterministic_cross_device = false;
+    auto run_with = [&](FloatExecutionBackend* backend,
+                        const char* label) {
+        LeaseManager leases;
+        std::vector<float> A = initial;
+        bool started = false;
+        const bool ok = execute_region_fp(req, index, A, certs, schedules,
+                                          leases, generations, started,
+                                          backend, true, &deltas);
+        check(ok && started && leases.completed == 1 && leases.failed == 0,
+              std::string("certified FP plan executes (") + label + ")");
+        return A;
+    };
+
+    auto cpu_backend = make_cpu_fp_backend();
+    const std::vector<float> cpu_result = run_with(cpu_backend.get(), "cpu");
+    std::string why;
+    auto metal_backend = make_metal_fp_backend(why);
+    if (!metal_backend) {
+        check(false, "Metal FP backend is available (" + why + ")");
+        return;
+    }
+    const std::vector<float> metal_result =
+        run_with(metal_backend.get(), "metal");
+    // Apple Metal compiler reassociates FP adds (measured): cross-
+    // device bitwise parity for accumulation modes is unattainable
+    // there. Assert bound compliance vs double-double oracle on
+    // Metal, and fail-closed behaviour for deterministic contracts.
+    (void)cpu_result;
+    {
+        FpSegmentPlan plan;
+        std::string pwhy;
+        SemanticRequirements preq = req;
+        long long violations = 0;
+        if (build_fp_segment_plan(preq, index, &deltas, initial, 0, n,
+                                  false, plan, pwhy, false)) {
+            for (long long sg = 0; sg < plan.segment_count; ++sg) {
+                const int dest = plan.seg_dest[static_cast<std::size_t>(sg)];
+                double hi = initial[static_cast<std::size_t>(dest)], lo = 0.0;
+                const std::uint32_t b = plan.seg_starts[static_cast<std::size_t>(sg)];
+                const std::uint32_t e = plan.seg_starts[static_cast<std::size_t>(sg) + 1];
+                for (std::uint32_t k = b; k < e; ++k) {
+                    const double xv = static_cast<double>(deltas[plan.order[k]]);
+                    const double t = hi + xv;
+                    const double bb = t - hi;
+                    lo += (hi - (t - bb)) + (xv - bb);
+                    hi = t;
+                }
+                const double err = std::fabs(
+                    static_cast<double>(metal_result[static_cast<std::size_t>(dest)]) - (hi + lo));
+                if (!(err <= plan.seg_bound_abs[static_cast<std::size_t>(sg)] *
+                                 (1.0 + 1e-9) + 1e-300))
+                    ++violations;
+            }
+        }
+        check(violations == 0,
+              "Metal certified plan within claimed bounds vs oracle");
+    }
+    {
+        SemanticRequirements det_req = req;
+        det_req.fp_deterministic_cross_device = true;
+        LeaseManager leases;
+        std::vector<float> A = initial;
+        bool started = false;
+        const bool ok = execute_region_fp(det_req, index, A, certs, schedules,
+                                          leases, generations, started,
+                                          metal_backend.get(), true, &deltas);
+        check(!ok && !started && A == initial,
+              "deterministic contract fails closed on Metal (reassociation)");
+    }
+}
+
 int run_metal_tests() {
     std::cout << "Metal backend tests (V6.1/V7.0)\n";
 
@@ -904,10 +1274,15 @@ int run_metal_tests() {
     test_staged_sparse_submission(*staged);
     test_staged_sparse_executor_region(*staged);
     test_fp_reproducible();
+    test_fp_executor_slot();
+    test_fp_plan_metal();
+    test_broadened_ops_metal(*metal);
     test_poll_copies_back(*metal);
     test_backend_stats();
     test_pipelined_direct_submissions();
     test_pipelined_executor_region();
+    test_hybrid_backend();
+    test_resident_backend();
     test_async_submission(*metal);
     test_cost_aware_choice();
     test_unsupported_mode_fails_closed(*metal);

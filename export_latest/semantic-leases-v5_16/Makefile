@@ -165,6 +165,10 @@ sync-contract: $(METADATA_OPT_LL)
 	cp $(METADATA_DIR)/contract_from_llvm.json ../contract_from_llvm.json
 
 gate: contract_test sync-contract stage5 executor $(METAL_TARGET)
+
+# Nightly tier: 100k-config SEG-CERT bound campaign (~5 s).
+campaign: contract_test
+	SEG_CERT_CAMPAIGN=100000 ./contract_test --executor-tests
 	cd .. && ./semantic-leases-v5_16/contract_test 200000 mixed contract_from_llvm.json
 
 # V5.17 focused runtime tests: parsing/selection, digest-first
@@ -198,8 +202,9 @@ tsan:
 
 # Tier-3 libFuzzer harness for the v2 contract parser. Requires
 # clang++ (GCC has no libFuzzer runtime); CLANGXX resolution above
-# already prefers clang. Run a campaign with:
-#   ./fuzz_parser fuzz_corpus -max_total_time=60
+# already prefers clang. Run a campaign with `make fuzz-campaign`
+# (seeds are copied to fuzz_corpus_out/ so libFuzzer's generated
+# corpus entries never pollute the pristine fuzz_corpus/ seeds).
 fuzz-parser: $(SRC) fuzz_parser.cpp include/semantic_leases.hpp
 	$(CLANGXX) -std=c++17 -O1 -g -fopenmp \
 	  -fsanitize=fuzzer,address -fno-omit-frame-pointer \
@@ -207,8 +212,29 @@ fuzz-parser: $(SRC) fuzz_parser.cpp include/semantic_leases.hpp
 	  $(filter-out src/main.cpp,$(SRC)) $(METAL_OBJ) \
 	  -o fuzz_parser $(LDFLAGS) $(METAL_LDFLAGS)
 
+# Campaign with hygiene: generated corpus/output stays in
+# fuzz_corpus_out/ (gitignored, removed by fuzz-clean); the seed
+# corpus in fuzz_corpus/ is never written to.
+fuzz-campaign: fuzz-parser
+	rm -rf fuzz_corpus_out
+	mkdir fuzz_corpus_out
+	cp fuzz_corpus/seed_* fuzz_corpus_out/
+	./fuzz_parser fuzz_corpus_out -max_total_time=$${FUZZ_SECONDS:-60}
+
+fuzz-clean:
+	rm -rf fuzz_corpus_out crash-* leak-* timeout-*
+
+# Stage-15 C ABI shared library (libsemantic_leases.dylib/.so):
+# runtime sources minus the CLI entry and test drivers, plus the
+# C ABI shim in src/c_api.cpp.
+shared: $(SRC) $(METAL_OBJ) include/semantic_leases_c.h
+	$(CXX) -std=c++17 -O2 -fPIC -shared -DSL_SHARED_LIB_NO_METADATA $(CXXFLAGS) $(INCLUDES) \
+	  $(filter-out src/main.cpp src/metal_tests.cpp src/stage5_tests.cpp src/stage6_tests.cpp src/metadata.cpp,$(SRC)) \
+	  $(METAL_OBJ) -o libsemantic_leases.$(PLUGIN_SUFFIX) \
+	  $(LDFLAGS) $(METAL_LDFLAGS)
+
 clean:
-	rm -f $(OBJ) contract_test contract_test_san contract_test_tsan fuzz_parser
+	rm -f $(OBJ) contract_test contract_test_san contract_test_tsan fuzz_parser libsemantic_leases.*
 	rm -rf $(METADATA_DIR) *.dSYM
 
-.PHONY: sanitize tsan clean sync-contract gate stage5 executor metal check-llvm fuzz-parser
+.PHONY: sanitize tsan clean sync-contract gate stage5 executor metal check-llvm fuzz-parser fuzz-campaign fuzz-clean shared campaign

@@ -10,9 +10,10 @@ int permission_rank(Permission permission) {
     switch (permission) {
         case Permission::None: return 0;
         case Permission::SequentialConventional: return 1;
-        case Permission::AtomicReduction: return 2;
-        case Permission::ReproducibleReduction: return 3;
-        case Permission::ConflictFreeParallel: return 4;
+        case Permission::WavefrontParallel: return 2;
+        case Permission::AtomicReduction: return 3;
+        case Permission::ReproducibleReduction: return 4;
+        case Permission::ConflictFreeParallel: return 5;
     }
     return 0;
 }
@@ -146,8 +147,8 @@ bool component_eligible(const Component& component,
     // integer modular addition is not eligible for floating-point
     // strict/relaxed reductions.
     if (permission == Permission::AtomicReduction &&
-        requirements.reduction != "addition") {
-        return false;
+        requirements.reduction_op == SemanticRequirements::ReductionOp::Overwrite) {
+        return false;  // overwrite is never atomic/staged
     }
     return guarantees_match(required_mask(requirements, permission), component);
 }
@@ -156,6 +157,11 @@ namespace {
 
 const std::set<std::string> kSemanticTokens = {
     "preserve_integer_modular_addition",
+    "preserve_integer_modular_subtraction",
+    "preserve_xor",
+    "preserve_min",
+    "preserve_max",
+    "preserve_overwrite",
     "preserve_observable_memory_behaviour",
 };
 
@@ -252,7 +258,8 @@ SemanticRequirements parse_requirements(const json& data) {
     req.inputs = region.at("inputs").get<std::vector<std::string>>();
     req.outputs = region.at("outputs").get<std::vector<std::string>>();
 
-    if (req.region_kind != "indirect_update") {
+    if (req.region_kind != "indirect_update" &&
+        req.region_kind != "wavefront_direct") {
         throw std::runtime_error("Unsupported region kind: " + req.region_kind);
     }
 
@@ -281,6 +288,7 @@ SemanticRequirements parse_requirements(const json& data) {
                     : (expr.contains("scale")
                            ? expr.at("scale").get<long long>()
                            : 1);
+            req.index_expr_scale = scale;
             const long long offset =
                 expr.contains("offset")
                     ? expr.at("offset").get<long long>()
@@ -314,6 +322,48 @@ SemanticRequirements parse_requirements(const json& data) {
             "proved_disjoint or required");
     }
 
+    // Plan J Phase 1: optional per-object memory classes.
+    // Absent = legacy (empty). Closed grammar, fail-closed.
+    if (memory.contains("memory_classes")) {
+        static const std::set<std::string> kClasses = {
+            "read_only_shared", "thread_private", "producer_consumer",
+            "streaming", "persistent", "index_stream"};
+        std::set<std::string> seen_objects;
+        for (const auto& entry : memory.at("memory_classes")) {
+            MemoryClassClaim claim;
+            claim.object = entry.at("object").get<std::string>();
+            claim.klass = entry.at("class").get<std::string>();
+            if (claim.object.empty() ||
+                !kClasses.count(claim.klass) ||
+                !seen_objects.insert(claim.object).second) {
+                throw std::runtime_error(
+                    "requirements.memory.memory_classes: bad/duplicate entry");
+            }
+            if (claim.klass == "read_only_shared") {
+                for (const auto& out : req.outputs)
+                    if (out == claim.object)
+                        throw std::runtime_error(
+                            "read_only_shared class on a region output");
+            }
+            if (claim.klass == "producer_consumer") {
+                claim.producer_window =
+                    entry.at("producer_window").get<long long>();
+                claim.consumer_window =
+                    entry.at("consumer_window").get<long long>();
+                if (claim.producer_window < 0 ||
+                    claim.consumer_window <= claim.producer_window) {
+                    throw std::runtime_error(
+                        "producer_consumer requires 0 <= producer < consumer");
+                }
+            } else if (entry.contains("producer_window") ||
+                       entry.contains("consumer_window")) {
+                throw std::runtime_error(
+                    "window fields only allowed for producer_consumer");
+            }
+            req.memory_classes.push_back(claim);
+        }
+    }
+
     if (data.contains("semantic_requirements")) {
         check_token_list(data.at("semantic_requirements"), kSemanticTokens,
                          "semantic_requirements");
@@ -336,6 +386,86 @@ SemanticRequirements parse_requirements(const json& data) {
     const json dependence = requirements.at("dependence");
     req.conflict_free = dependence.at("conflict_free").get<std::string>();
     req.reduction = dependence.at("reduction").get<std::string>();
+    // Stage-15 broadening: map the reduction string to the op enum
+    // (validation of the allowed set happens below, fail-closed).
+    if (req.reduction == "addition") {
+        req.reduction_op = SemanticRequirements::ReductionOp::Add;
+    } else if (req.reduction == "subtraction") {
+        req.reduction_op = SemanticRequirements::ReductionOp::Sub;
+    } else if (req.reduction == "xor") {
+        req.reduction_op = SemanticRequirements::ReductionOp::Xor;
+    } else if (req.reduction == "min") {
+        req.reduction_op = SemanticRequirements::ReductionOp::Min;
+    } else if (req.reduction == "max") {
+        req.reduction_op = SemanticRequirements::ReductionOp::Max;
+    } else if (req.reduction == "overwrite") {
+        req.reduction_op = SemanticRequirements::ReductionOp::Overwrite;
+    }
+    if (dependence.contains("delta")) {
+        const json delta = dependence.at("delta");
+        const std::string delta_kind =
+            delta.at("kind").get<std::string>();
+        if (delta_kind == "work") {
+            req.delta_kind = SemanticRequirements::DeltaKind::Work;
+        } else if (delta_kind == "constant") {
+            req.delta_kind = SemanticRequirements::DeltaKind::Constant;
+            req.delta_constant = static_cast<std::uint64_t>(
+                delta.at("constant").get<std::int64_t>());
+        } else if (delta_kind == "array") {
+            req.delta_kind = SemanticRequirements::DeltaKind::Array;
+        } else {
+            throw std::runtime_error(
+                "Unknown requirements.dependence.delta.kind: " + delta_kind);
+        }
+    }
+    if (dependence.contains("value_width_bits")) {
+        req.value_width_bits =
+            dependence.at("value_width_bits").get<int>();
+    }
+    if (dependence.contains("saturating")) {
+        req.saturating = dependence.at("saturating").get<bool>();
+    }
+    if (dependence.contains("masked")) {
+        req.masked = dependence.at("masked").get<bool>();
+    }
+    // Plan E: optional density compaction request.
+    if (dependence.contains("density")) {
+        const json dens = dependence.at("density");
+        req.density_requested = dens.value("requested", false);
+        req.density_theta = dens.value("theta", 0.15);
+        if (!std::isfinite(req.density_theta) ||
+            req.density_theta < 0.0 || req.density_theta > 1.0)
+            throw std::runtime_error(
+                "requirements.dependence.density.theta must be in [0,1]");
+    }
+    // Plan B: optional wavefront request. Absent = legacy.
+    if (dependence.contains("wavefront")) {
+        const json wf = dependence.at("wavefront");
+        req.wavefront_requested = wf.value("requested", false);
+        if (wf.contains("width") && wf.at("width").is_string() &&
+            wf.at("width").get<std::string>() == "dynamic") {
+            req.wavefront_dynamic_width = true;
+            req.wavefront_width = 0;
+        } else {
+            req.wavefront_width = wf.value("width", 0LL);
+        }
+        req.wavefront_min_distance = wf.value("min_distance", 0LL);
+        if (req.wavefront_width < 0 || req.wavefront_min_distance < 0)
+            throw std::runtime_error(
+                "requirements.dependence.wavefront values must be >= 0");
+        if (req.wavefront_requested && !req.wavefront_dynamic_width &&
+            req.wavefront_width == 0 &&
+            req.wavefront_min_distance == 0)
+            throw std::runtime_error(
+                "wavefront requested but neither width nor min_distance set");
+    }
+    if (dependence.contains("static_conflict_free")) {
+        req.static_conflict_free =
+            dependence.at("static_conflict_free").get<bool>();
+    }
+    if (dependence.contains("row_width")) {
+        req.row_width = dependence.at("row_width").get<int>();
+    }
 
     const std::string semantics =
         dependence.at("semantics").get<std::string>();
@@ -358,6 +488,26 @@ SemanticRequirements parse_requirements(const json& data) {
 
     req.numerical_mode =
         requirements.at("numerical").at("mode").get<std::string>();
+    // Plan D (SEG-CERT): optional FP error tolerances. Absent =
+    // legacy uncertified semantics (both zero). Fail-closed on
+    // negative/non-finite values, same style as other fields.
+    {
+        const json& numerical = requirements.at("numerical");
+        auto read_tol = [&](const char* key, double& dst) {
+            if (!numerical.contains(key)) return;
+            dst = numerical.at(key).get<double>();
+            if (!std::isfinite(dst) || dst < 0.0)
+                throw std::runtime_error(
+                    std::string("requirements.numerical.") + key +
+                    " must be finite and >= 0");
+        };
+        read_tol("error_tolerance_rel", req.fp_error_tolerance_rel);
+        read_tol("error_tolerance_abs_ulps",
+                 req.fp_error_tolerance_abs_ulps);
+        if (numerical.contains("deterministic_cross_device"))
+            req.fp_deterministic_cross_device =
+                numerical.at("deterministic_cross_device").get<bool>();
+    }
     req.unknown_calls_allowed =
         requirements.at("effects").at("unknown_calls").get<bool>();
 
@@ -397,6 +547,18 @@ SemanticRequirements parse_requirements(const json& data) {
         req.near_memory_margin =
             policy.at("near_memory_margin").get<double>();
     }
+    if (policy.contains("prefetch_hint")) {
+        req.prefetch_hint = policy.at("prefetch_hint").get<bool>();
+    }
+    if (policy.contains("own_object_hint")) {
+        req.own_object_hint = policy.at("own_object_hint").get<bool>();
+    }
+    if (policy.contains("reorder_hint")) {
+        req.reorder_hint = policy.at("reorder_hint").get<bool>();
+    }
+    if (policy.contains("guided_hint")) {
+        req.guided_hint = policy.at("guided_hint").get<bool>();
+    }
 
     const std::string fallback = policy.at("fallback").get<std::string>();
     if (fallback == "sequential") {
@@ -409,23 +571,46 @@ SemanticRequirements parse_requirements(const json& data) {
     if (req.bounds != "required") {
         throw std::runtime_error("requirements.memory.bounds must be required");
     }
-    if (req.access_mode != "read_write") {
+    if (req.reduction_op == SemanticRequirements::ReductionOp::Overwrite) {
+        if (req.access_mode != "write_only") {
+            throw std::runtime_error(
+                "overwrite reduction requires write_only access_mode");
+        }
+    } else if (req.access_mode != "read_write") {
         throw std::runtime_error("requirements.memory.access_mode must be read_write");
     }
     if (req.conflict_free != "preferred" && req.conflict_free != "required") {
         throw std::runtime_error("requirements.dependence.conflict_free must be preferred or required");
     }
-    if (req.reduction != "addition") {
-        throw std::runtime_error("requirements.dependence.reduction must be addition");
+    if (req.reduction != "addition" && req.reduction != "subtraction" &&
+        req.reduction != "xor" && req.reduction != "min" &&
+        req.reduction != "max" && req.reduction != "overwrite") {
+        throw std::runtime_error("requirements.dependence.reduction is unsupported");
     }
-    if (req.numerical_mode != "strict") {
-        throw std::runtime_error("requirements.numerical.mode must be strict in V5");
+    if (req.value_width_bits != 8 && req.value_width_bits != 16 &&
+        req.value_width_bits != 32 && req.value_width_bits != 64) {
+        throw std::runtime_error(
+            "requirements.dependence.value_width_bits must be 8, 16, 32 or 64");
+    }
+    if (req.row_width < 1) {
+        throw std::runtime_error("requirements.dependence.row_width must be >= 1");
+    }
+    if (req.numerical_mode != "strict" &&
+        req.numerical_mode != "relaxed") {
+        throw std::runtime_error(
+            "requirements.numerical.mode must be strict or relaxed");
     }
     if (req.reduction_semantics ==
             SemanticRequirements::ReductionSemantics::FloatingPointRelaxed &&
-        req.numerical_mode == "strict") {
+        req.numerical_mode != "relaxed") {
         throw std::runtime_error(
-            "Relaxed floating-point reduction is incompatible with strict numerical mode");
+            "Relaxed floating-point reduction requires relaxed numerical mode");
+    }
+    if (req.reduction_semantics ==
+            SemanticRequirements::ReductionSemantics::IntegerModularAddition &&
+        req.numerical_mode == "relaxed") {
+        throw std::runtime_error(
+            "Relaxed numerical mode requires floating-point semantics");
     }
     if (req.unknown_calls_allowed) {
         throw std::runtime_error("requirements.effects.unknown_calls must be false in V5");
@@ -652,6 +837,10 @@ std::string contract_hmac_sha256_hex(const std::string& data,
 
 json sign_contract_document(json doc, const std::string& key) {
     doc.erase("hmac_sha256");
+    // Scaling S6: kid is part of the signed payload. Env selects
+    // the signing key id; absent kid env = legacy "default".
+    const char* kid_env = std::getenv("SEMANTIC_LEASES_CONTRACT_KID");
+    doc["kid"] = (kid_env && kid_env[0] != '\0') ? kid_env : "default";
     doc["hmac_sha256"] = contract_hmac_sha256_hex(doc.dump(), key);
     return doc;
 }
@@ -673,17 +862,39 @@ void verify_contract_signature(const json& doc) {
         }
         return;
     }
-    if (!key_env || key_env[0] == '\0') {
+    // Scaling S6: per-kid key resolution. Legacy docs (no kid
+    // field) use the default env key. Unknown kid = fail closed
+    // (rotation must provision the key before deploying docs).
+    const std::string kid =
+        doc.contains("kid") && doc.at("kid").is_string()
+            ? doc.at("kid").get<std::string>()
+            : "default";
+    std::string resolved_key;
+    if (kid == "default") {
+        if (key_env && key_env[0] != '\0') resolved_key = key_env;
+    } else {
+        bool kid_ok = !kid.empty();
+        for (char ch : kid)
+            kid_ok &= (std::isalnum(static_cast<unsigned char>(ch)) ||
+                       ch == '_' || ch == '-');
+        if (kid_ok) {
+            const std::string env_name =
+                "SEMANTIC_LEASES_CONTRACT_KEY_" + kid;
+            if (const char* k = std::getenv(env_name.c_str()))
+                resolved_key = k;
+        }
+    }
+    if (resolved_key.empty()) {
         throw std::runtime_error(
-            "contract carries hmac_sha256 but "
-            "SEMANTIC_LEASES_CONTRACT_KEY is not set");
+            "contract signature kid '" + kid +
+            "' has no configured key (unknown kid)");
     }
     json raw = doc;
     const std::string presented =
         to_lower_ascii(raw.at("hmac_sha256").get<std::string>());
     raw.erase("hmac_sha256");
     const std::string expected =
-        contract_hmac_sha256_hex(raw.dump(), key_env);
+        contract_hmac_sha256_hex(raw.dump(), resolved_key);
     if (expected != presented) {
         throw std::runtime_error("contract signature mismatch");
     }
@@ -701,6 +912,19 @@ SemanticRequirements load_requirements(const std::string& filename,
 
     json data;
     file >> data;
+
+    // Scaling S2 (ABI freeze): schemaVersion negotiation.
+    // Absent = legacy v1 document shape (accepted). Version > 2
+    // is from a newer toolchain: fail closed with a clear error
+    // rather than misinterpreting unknown fields.
+    if (data.contains("schemaVersion")) {
+        const long long v = data.at("schemaVersion").get<long long>();
+        if (v > 2) {
+            throw std::runtime_error(
+                "contract schemaVersion " + std::to_string(v) +
+                " is newer than this runtime supports (2)");
+        }
+    }
 
     // Tier-3: fail closed on signed-contract problems (see
     // verify_contract_signature). Unsigned documents load normally
@@ -766,6 +990,18 @@ bool verify_plan(const ExecutionPlan& plan, const Certificate& cert,
     }
     else if (plan.mode == ScheduleMode::ConflictFreeParallel) {
         mode_required = Permission::ConflictFreeParallel;
+    }
+    else if (plan.mode == ScheduleMode::WavefrontParallel) {
+        mode_required = Permission::WavefrontParallel;
+    }
+    // Wavefront is incomparable with Atomic/Reproducible in the
+    // true permission order; the total-order rank must not let an
+    // Atomic certificate support a Wavefront plan (or vice versa).
+    if ((plan.permission == Permission::WavefrontParallel ||
+         cert_permission == Permission::WavefrontParallel) &&
+        plan.permission != cert_permission) {
+        why = "wavefront permission requires exact wavefront evidence";
+        return false;
     }
     if (!permission_allows(plan.permission, mode_required)) {
         why = "plan permission below mode requirement";
@@ -836,6 +1072,14 @@ bool verify_plan(const ExecutionPlan& plan, const Certificate& cert,
 ScheduleDecision schedule_window(Permission permission,
                                  long long window_iterations,
                                  const SemanticRequirements& req) {
+    if (permission == Permission::WavefrontParallel) {
+        if (window_iterations >= req.minimum_parallel_iterations) {
+            return {ScheduleMode::WavefrontParallel,
+                    "Wavefront lease granted; profitability threshold met"};
+        }
+        return {ScheduleMode::Sequential,
+                "Wavefront legal but below profitability threshold; sequential scheduled"};
+    }
     if (permission == Permission::ConflictFreeParallel ||
         permission == Permission::AtomicReduction) {
         if (window_iterations >= req.minimum_parallel_iterations) {
@@ -997,7 +1241,6 @@ double estimate_metal_ms(long long iterations, long long transfer_bytes,
                           model.metal_transfer_ns_per_byte;
     return ns / 1e6;
 }
-
 // NVPTX mechanism estimate: same shape as estimate_metal_ms with the
 // NVPTX terms (driver launch + device time + transfers). Calibrated
 // by --nvptx-sweep; like the Metal estimate this is profitability
@@ -1014,6 +1257,7 @@ double estimate_nvptx_ms(long long iterations, long long transfer_bytes,
                           model.nvptx_transfer_ns_per_byte;
     return ns / 1e6;
 }
+
 
 bool near_memory_profitable(const Certificate& cert,
                             const SemanticRequirements& req,

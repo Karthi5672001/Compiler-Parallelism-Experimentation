@@ -92,12 +92,13 @@ if(APPLE)
   list(APPEND PLATFORM_LIBS "-framework Metal" "-framework Foundation")
 endif()
 
-add_executable(contract_test
-  src/main.cpp
+set(SL_RUNTIME_SOURCES
   src/evidence.cpp
   src/leases.cpp
   src/execution.cpp
   src/backends.cpp
+  src/fp_segment.cpp
+  src/nvptx_backend.cpp
   src/pipeline.cpp
   src/metadata.cpp
   src/experiments.cpp
@@ -105,27 +106,39 @@ add_executable(contract_test
   src/fuzz.cpp
   src/numerical.cpp
   src/formal_model.cpp
+  src/c_api.cpp
+)
+
+add_executable(contract_test
+  src/main.cpp
   src/stage5_tests.cpp
   src/stage6_tests.cpp
   src/metal_tests.cpp
-  src/nvptx_backend.cpp
   src/nvptx_tests.cpp
+  ${SL_RUNTIME_SOURCES}
   ${PLATFORM_SOURCES}
   ${METADATA_OBJ}
 )
 
+# Stage-15 C ABI shared library (no CLI entry, no test drivers, no
+# embedded-metadata object -- getsectiondata would target the host
+# executable header, which is meaningless inside a shared library).
+set(SL_SHARED_SOURCES ${SL_RUNTIME_SOURCES})
+list(REMOVE_ITEM SL_SHARED_SOURCES src/metadata.cpp)
+add_library(semantic_leases_shared SHARED
+  ${SL_SHARED_SOURCES}
+  ${PLATFORM_SOURCES}
+)
+target_compile_definitions(semantic_leases_shared PRIVATE
+  SL_SHARED_LIB_NO_METADATA)
+set_target_properties(semantic_leases_shared PROPERTIES
+  OUTPUT_NAME semantic_leases)
+
 target_include_directories(contract_test PRIVATE include)
+target_include_directories(semantic_leases_shared PRIVATE include)
 if(PLATFORM_LIBS)
   target_link_libraries(contract_test PRIVATE ${PLATFORM_LIBS})
-endif()
-
-# The NVPTX adapter resolves libcuda at runtime with dlopen (no CUDA
-# toolkit link); link libdl where it exists as a separate library.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_library(DL_LIBRARY NAMES dl)
-  if(DL_LIBRARY)
-    target_link_libraries(contract_test PRIVATE ${DL_LIBRARY})
-  endif()
+  target_link_libraries(semantic_leases_shared PRIVATE ${PLATFORM_LIBS})
 endif()
 
 # ---- OpenMP ------------------------------------------------------------
@@ -134,12 +147,17 @@ endif()
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(contract_test PRIVATE OpenMP::OpenMP_CXX)
+  target_link_libraries(semantic_leases_shared PRIVATE OpenMP::OpenMP_CXX)
 elseif(APPLE)
   # Homebrew libomp fallback (macOS toolchains ship no OpenMP runtime).
   target_compile_options(contract_test PRIVATE -Xpreprocessor -fopenmp
     -I/opt/homebrew/opt/libomp/include -I/opt/homebrew/include)
   target_link_directories(contract_test PRIVATE /opt/homebrew/opt/libomp/lib)
   target_link_libraries(contract_test PRIVATE omp)
+  target_compile_options(semantic_leases_shared PRIVATE -Xpreprocessor -fopenmp
+    -I/opt/homebrew/opt/libomp/include -I/opt/homebrew/include)
+  target_link_directories(semantic_leases_shared PRIVATE /opt/homebrew/opt/libomp/lib)
+  target_link_libraries(semantic_leases_shared PRIVATE omp)
 else()
   message(FATAL_ERROR
     "OpenMP not found. Install libomp (clang) or libgomp (gcc), e.g. "
@@ -151,15 +169,49 @@ endif()
 find_package(nlohmann_json QUIET)
 if(nlohmann_json_FOUND)
   target_link_libraries(contract_test PRIVATE nlohmann_json::nlohmann_json)
+  target_link_libraries(semantic_leases_shared PRIVATE nlohmann_json::nlohmann_json)
 else()
   find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp
     HINTS /opt/homebrew/include /usr/local/include /usr/include)
   if(NLOHMANN_JSON_INCLUDE_DIR)
     target_include_directories(contract_test PRIVATE
       ${NLOHMANN_JSON_INCLUDE_DIR})
+    target_include_directories(semantic_leases_shared PRIVATE
+      ${NLOHMANN_JSON_INCLUDE_DIR})
   else()
     message(FATAL_ERROR
       "nlohmann/json.hpp not found. Install nlohmann-json3-dev (Debian/Ubuntu), "
       "nlohmann-json (Homebrew), or set -DNLOHMANN_JSON_INCLUDE_DIR=...")
+  endif()
+endif()
+
+# ---- Tests (CTest) -----------------------------------------------------
+# `ctest --test-dir <build>` runs the gates that need no extra setup:
+# executor/stage5 are pure CPU; metal is the hardware gate (SKIP ==
+# pass on non-Apple via the stub's exit 0). The differential fuzz
+# case is short and only registered when embedded metadata was
+# generated (its contract path must exist at test time).
+include(CTest)
+if(BUILD_TESTING)
+  # The NVPTX adapter resolves libcuda at runtime with dlopen (no CUDA
+# toolkit link); link libdl where it exists as a separate library.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_library(DL_LIBRARY NAMES dl)
+  if(DL_LIBRARY)
+    target_link_libraries(contract_test PRIVATE ${DL_LIBRARY})
+    target_link_libraries(semantic_leases_shared PRIVATE ${DL_LIBRARY})
+  endif()
+endif()
+  add_test(NAME nvptx COMMAND contract_test --nvptx-tests)
+  set_tests_properties(nvptx PROPERTIES LABELS hardware)
+add_test(NAME executor COMMAND contract_test --executor-tests)
+  add_test(NAME stage5 COMMAND contract_test --stage5-tests)
+  add_test(NAME metal COMMAND contract_test --metal-tests)
+  set_tests_properties(metal PROPERTIES LABELS hardware)
+  if(METADATA_OBJ)
+    add_test(NAME fuzz_short
+      COMMAND contract_test --fuzz 50
+              ${METADATA_DIR}/contract_from_llvm.json 12345)
+    set_tests_properties(fuzz_short PROPERTIES TIMEOUT 120)
   endif()
 endif()

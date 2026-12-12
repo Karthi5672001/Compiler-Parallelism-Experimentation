@@ -38,6 +38,17 @@ bool query_metal_backend_stats(ExecutionBackend*, MetalBackendStats&) {
     return false;
 }
 
+std::unique_ptr<ExecutionBackend> make_metal_resident_backend(
+    std::string& why) {
+    return make_metal_backend(why);
+}
+
+std::unique_ptr<FloatExecutionBackend> make_metal_fp_backend(
+    std::string& why) {
+    why = "Metal is only available on Apple platforms";
+    return nullptr;
+}
+
 std::string metal_backend_description() {
     return std::string();
 }

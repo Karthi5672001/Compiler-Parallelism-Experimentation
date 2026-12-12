@@ -4,7 +4,7 @@
   "regions": [
 {
   "region_id": 1,
-  "requirements_hash": "963909062ddb075d",
+  "requirements_hash": "99c57991d6cbf4d3",
   "region": {
     "kind": "indirect_update",
     "function": "indirect_update_demo",
@@ -31,7 +31,11 @@
       "overflow": {
         "no_signed_wrap": false,
         "no_unsigned_wrap": false
-      }
+      },
+      "delta": {"kind": "work"},
+      "value_width_bits": 64,
+      "saturating": false,
+      "masked": false
     },
     "numerical": {
       "mode": "strict"
@@ -62,7 +66,7 @@
 
   ],
   "region_id": 1,
-  "requirements_hash": "963909062ddb075d",
+  "requirements_hash": "99c57991d6cbf4d3",
   "region": {
     "kind": "indirect_update",
     "function": "indirect_update_demo",
@@ -89,7 +93,11 @@
       "overflow": {
         "no_signed_wrap": false,
         "no_unsigned_wrap": false
-      }
+      },
+      "delta": {"kind": "work"},
+      "value_width_bits": 64,
+      "saturating": false,
+      "masked": false
     },
     "numerical": {
       "mode": "strict"

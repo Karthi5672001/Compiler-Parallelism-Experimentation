@@ -37,6 +37,43 @@ At runtime, a bounded evaluator inspects each window without performing applicat
 - `TECHNICAL_REPORT.md` and `README_semantic_leases.md` — detailed methodology, results and per-version design notes.
 - `v5_6_*.txt`, `v5_6_span_sweep.csv`, `v5_7_validation_profile.txt`, `v5_8_validation_profile.txt`, `v5_8_estimator_holdout.txt`, `v5_8_benchmark.csv`, `v5_8_conflict_sweep.csv`, `v5_9_validation_profile.txt`, `v5_9_estimator_holdout.txt`, `v5_9_lease_reuse.txt`, `v5_9_benchmark.csv`, `v5_9_span_sweep.csv`, `cost_model_fitted.json` — saved experimental outputs.
 
+## Focus-6 additions (post-Stage-17, 2026-12-12)
+
+The artefact has since gained a **certv3 substrate**: certificates additionally carry write-coverage evidence (Plan N), dependence-distance evidence (Plan B) and FP-certification summaries (Plan D), all re-derived by the independent validator and serialised in the certificate digest format. Legacy contracts remain byte-compatible (new fields default off). On top of that substrate:
+
+- **SEG-CERT (Plan D)** — error-certified scattered FP reduction. `src/fp_segment.cpp` builds one-sort segment plans and selects per-segment modes (Partial4/Fp64Accum/Neumaier) whose Higham gamma bounds meet a contract tolerance (`error_tolerance_rel`, `error_tolerance_abs_ulps`); the executor preflight certifies every window before any lease is issued and fails closed. Measured: 0 bound violations over randomized campaigns; promotion exceeds the 25% gate only at rel_tol=1e-5 (44% zipf). **Finding:** Apple's Metal compiler reassociates FP adds, so cross-device bitwise determinism for accumulation modes is unattainable there — deterministic contracts fail closed on Metal; certified Metal execution remains within claimed bounds. Try `--fp-certified N contract.json`.
+- **DISTANCE (Plan B)** — runtime-verified dependence-distance contracts for loop-carried loops. New `WavefrontParallel` permission (rank-guarded in plan verification), `evaluate_wavefront_window` evidence, leased level-ordered execution, and an LLVM recognizer for constant-width stencil nests and 1-D constant-distance recurrences (`wavefront_direct` regions; a (1,-1)-dependence corpus case is correctly refused). Measured in-tree: tiled wavefront DP 2.13x sequential at 4096^2, bitwise-correct (`--wavefront N`).
+- **Certified Write Streams (Plan N)** — coverage-proved windows record modelled read-for-ownership bytes elided (`--write-coverage N contract.json`; 100% modelled elision on current generators).
+
+A separate ML experiment branch (`semantic-leases-ml/`, shadow mode only) explored learned fact prediction under the same verification invariant; its pre-registered gate failed on fact recall (dispatch ranking passed) and it was **not merged** — see `ml-work/RESULTS.md`. A PC transfer bundle (`pc_transfer/`, with `MANIFEST`/`AGENT_MESSAGE` notes) carries this tree to the Windows/WSL2 machine; NVPTX work remains PC-only. Full measured results for this state are in `RESULTS_2026-12-12.md`.
+
+## Performance (measured)
+
+Numbers are per platform and method; correctness is asserted
+before timing in every mode (a faster wrong answer is recorded
+as a failure, not a result). Full Mac-side methodology and raw
+outputs: `PERFORMANCE_ANALYSIS.md` and `RESULTS_2026-12-12.md`.
+
+| Workload | Apple M4 (macOS) | x86_64 (these runs) |
+|---|---|---|
+| Standard path substrate tax (certv3 evidence+validation+lease, 1M mixed, median of 3) | +10% validation, ~3–4% end-to-end vs Stage-17 checkpoint — the measured price of carrying coverage/distance/FP evidence in every certificate | `make gate` green end-to-end (executor/stage5/adversarial suites pass) |
+| Wavefront tiled DP, 4096² (`--wavefront`, bitwise vs sequential) | 2.10× sequential (17.18 ms → 8.18 ms) | 4.5× in Docker (34.5 ms → 7.7 ms, single run); 1.30× native Windows. Per-diagonal scheduling is catastrophic everywhere and rejected by design |
+| SEG-CERT adaptive FP, 1M (`--fp-certified`, plan build excluded) | ≈2.5 ms vs ≈69 ms legacy tree submit; 0 bound violations | ≈1.5 ms vs ≈73 ms legacy; 0 violations at all tolerances (promotion 21% uniform / 41% zipf at rel_tol=1e-5) |
+| Density compaction, elementwise (`--density`) | 3.30× at 1% density, 1.98× at 5%, loses at ≥20% (fallback by threshold) | experiments-mode only on PC so far |
+| NVPTX on RTX 5090 (PC only) | — | Cost terms calibrated by `--nvptx-sweep`: launch ≈59.5 µs, 0.64 ns/iter, 0.036 ns/B. Cost-aware dispatch keeps 200k mixed on CPU and runs 1M-unique (244 windows / 999,424 iterations) on GPU. Energy (NVML): Docker idle 56.6 W → active 101.7 W, 4.34 mJ/MB; native WSL2 4.70 mJ/MB. Managed allocations are the primary path on driver 621.40 (explicit allocation is rejected there) |
+
+Verification scale at this snapshot: runtime gate suites
+(staging/executor/adversarial, 198 checks in the Docker gate),
+LLVM pass tests incl. wavefront/FP corpora, MLIR suite (27 tests)
+green on both LLVM 18 and LLVM 20.1.8, NVPTX hardware suite
+(54 checks) green in Docker, native WSL2 and native Windows, and
+a fresh-extraction build of `export_latest.zip` passing plugin +
+gate + LLVM + MLIR suites in a clean container. Documented
+negatives kept on record: executor speculation slower than
+sequential on M4, STREAMPAIR prefetching closed at 1.06×, and
+Metal FP reassociation (deterministic FP contracts fail closed
+on Metal by design).
+
 ## Scope and limitations
 
 The near-memory component is a software model rather than hardware; revocation is synchronised in software; numerical semantics are restricted to strict integer-modular addition; and the LLVM analysis covers a narrow family of indirect-update IR patterns (now across multiple regions per function, with loop-membership and trip-count evidence). The V6.0 executor interface is exercised by CPU/near-memory adapters and an asynchronous test double. V6.1 adds one real accelerator path: a narrow Metal conflict-free adapter (one `A[index[i]] += work(i)` per thread) verified on the available Apple M4. It supports integer atomics (exact for integer-modular addition) and participates in mechanism choice through the cost model (`--metal` cost-aware, `--metal-force` unconditional); NVPTX is not claimed. Hardware evaluation (gem5 or a broader accelerator study) is identified as the next stage, contingent on the current software semantics remaining stable.
@@ -47,7 +84,7 @@ The near-memory component is a software model rather than hardware; revocation i
 
 ## Reproduction
 
-Build instructions, CLI modes (`--benchmark`, `--conflict-sweep`, `--estimator-holdout`, `--span-sweep`, `--validation-profile`, `--adversarial-tests`, `--stage5-tests`, `--executor-tests`, `--metal-tests`, `--metal`, `--region N`) and LLVM test-suite commands are given in `README.md` and `TECHNICAL_REPORT.md`. The LLVM plugin is built with `scripts/build_llvm_plugin.sh`; the script and the test/CMake/Makefile paths accept both the `compiler/` and `llvm/` layouts.
+Build instructions, CLI modes (`--benchmark`, `--conflict-sweep`, `--estimator-holdout`, `--span-sweep`, `--validation-profile`, `--adversarial-tests`, `--stage5-tests`, `--executor-tests`, `--metal-tests`, `--metal`, `--region N`, `--wavefront N`, `--fp-certified N contract`, `--write-coverage N contract`, `--nvptx-tests`, `--nvptx-sweep`, `--nvptx`, `--nvptx-force`) and LLVM test-suite commands are given in `README.md` and `TECHNICAL_REPORT.md`. The LLVM plugin is built with `scripts/build_llvm_plugin.sh`; the script and the test/CMake/Makefile paths accept both the `compiler/` and `llvm/` layouts.
 
 ## Platform support
 

@@ -387,6 +387,189 @@ void test_direct_vec2_contiguous(ExecutionBackend& nvptx) {
               "matches the oracle");
 }
 
+void test_direct_delta_array_cf(ExecutionBackend& nvptx) {
+    // DeltaKind::Array: per-iteration deltas come from the delta
+    // buffer, not work(). Expected via the shared sl_apply_op.
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.delta_kind = SemanticRequirements::DeltaKind::Array;
+    const std::vector<int> index = {2, 0, 3, 1};
+    Data delta_array = {10, 20, 30, 40};
+    Data output(4, 100);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.delta_array = &delta_array;
+    request.output = &output;
+    request.begin = 0;
+    request.end = static_cast<long long>(index.size());
+    request.mode = ScheduleMode::ConflictFreeParallel;
+    request.destination_min = 0;
+    request.destination_span = 4;
+
+    Data expected(4, 100);
+    for (long long i = 0; i < 4; ++i) {
+        auto& slot = expected[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])];
+        slot = sl_apply_op(slot, delta_array[static_cast<std::size_t>(i)],
+                           req.reduction_op, req.saturating,
+                           sl_width_mask(req.value_width_bits));
+    }
+    CompletionToken token;
+    std::string why;
+    const bool ok = nvptx.submit(request, token, why) &&
+                    nvptx.wait(token, why) && output == expected;
+    check(ok, "NVPTX delta-array CF direct submission matches "
+              "sl_apply_op oracle");
+}
+
+void test_direct_constant_sub_atomic(ExecutionBackend& nvptx) {
+    // DeltaKind::Constant + Sub on the atomic path: dest -= 5 twice.
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.delta_kind = SemanticRequirements::DeltaKind::Constant;
+    req.delta_constant = 5;
+    req.reduction_op = SemanticRequirements::ReductionOp::Sub;
+    const std::vector<int> index = {0, 0, 1, 1};
+    Data output = {20, 20};
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 0;
+    request.end = 4;
+    request.mode = ScheduleMode::AtomicParallel;
+    request.destination_min = 0;
+    request.destination_span = 2;
+
+    CompletionToken token;
+    std::string why;
+    const bool ok = nvptx.submit(request, token, why) &&
+                    nvptx.wait(token, why) && output == Data({10, 10});
+    check(ok, "NVPTX constant-delta sub atomic submission matches oracle");
+}
+
+void test_atomic_xor_delta(ExecutionBackend& nvptx) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.delta_kind = SemanticRequirements::DeltaKind::Array;
+    req.reduction_op = SemanticRequirements::ReductionOp::Xor;
+    const std::vector<int> index = {0, 0, 1, 1};
+    Data delta_array = {0xF0, 0x0F, 0xFF, 0x00};
+    Data output = {0x12, 0x34};
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.delta_array = &delta_array;
+    request.output = &output;
+    request.begin = 0;
+    request.end = 4;
+    request.mode = ScheduleMode::AtomicParallel;
+    request.destination_min = 0;
+    request.destination_span = 2;
+
+    Data expected = {0x12, 0x34};
+    for (long long i = 0; i < 4; ++i) {
+        auto& slot = expected[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])];
+        slot = sl_apply_op(slot, delta_array[static_cast<std::size_t>(i)],
+                           req.reduction_op, req.saturating,
+                           sl_width_mask(req.value_width_bits));
+    }
+    CompletionToken token;
+    std::string why;
+    const bool ok = nvptx.submit(request, token, why) &&
+                    nvptx.wait(token, why) && output == expected;
+    check(ok, "NVPTX xor-array atomic submission matches oracle");
+}
+
+void test_masked_cf(ExecutionBackend& nvptx) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.masked = true;
+    const std::vector<int> index = {0, 1, 2, 3};
+    const std::vector<unsigned char> predicate = {1, 0, 1, 0};
+    Data output(4, 7);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.predicate = predicate.data();
+    request.output = &output;
+    request.begin = 0;
+    request.end = 4;
+    request.mode = ScheduleMode::ConflictFreeParallel;
+    request.destination_min = 0;
+    request.destination_span = 4;
+
+    Data expected = {7, 7, 7, 7};
+    expected[0] += work(0, req.work_scale);
+    expected[2] += work(2, req.work_scale);
+    CompletionToken token;
+    std::string why;
+    const bool ok = nvptx.submit(request, token, why) &&
+                    nvptx.wait(token, why) && output == expected;
+    check(ok, "NVPTX masked CF submission skips predicate-zero iterations");
+}
+
+void test_staged_delta_array(ExecutionBackend& staged) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.delta_kind = SemanticRequirements::DeltaKind::Array;
+    const std::vector<int> index = {2, 0, 2, 1};
+    Data delta_array = {10, 20, 30, 40};
+    Data output(4, 100);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.delta_array = &delta_array;
+    request.output = &output;
+    request.begin = 0;
+    request.end = 4;
+    request.mode = ScheduleMode::NearMemoryStaged;
+    request.destination_min = 0;
+    request.destination_span = 4;
+
+    Data expected(4, 100);
+    for (long long i = 0; i < 4; ++i) {
+        auto& slot = expected[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])];
+        slot = sl_apply_op(slot, delta_array[static_cast<std::size_t>(i)],
+                           req.reduction_op, req.saturating,
+                           sl_width_mask(req.value_width_bits));
+    }
+    CompletionToken token;
+    std::string why;
+    const bool ok = staged.submit(request, token, why) &&
+                    staged.wait(token, why) && output == expected;
+    check(ok, "NVPTX staged delta-array direct submission matches oracle");
+}
+
+void test_atomic_min_rejected(ExecutionBackend& nvptx) {
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.reduction_op = SemanticRequirements::ReductionOp::Min;
+    const std::vector<int> index = {0, 1};
+    Data output = {5, 9};
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = &index;
+    request.output = &output;
+    request.begin = 0;
+    request.end = 2;
+    request.mode = ScheduleMode::AtomicParallel;
+    request.destination_min = 0;
+    request.destination_span = 2;
+
+    CompletionToken token;
+    std::string why;
+    const bool submitted = nvptx.submit(request, token, why);
+    check(!submitted && output == Data({5, 9}),
+          "NVPTX atomic rejects min semantics fail-closed");
+}
+
 void test_pipelined_direct_submissions(ExecutionBackend& pipelined) {
     SemanticRequirements req =
         parse_requirements(make_entry(1, "8899aabbccddeeff"));
@@ -626,6 +809,62 @@ void test_fp_reproducible() {
           "NVPTX FP result is bitwise reproducible across runs");
 }
 
+void test_fp_executor_slot() {
+    // Stage-15 FP slot on NVPTX: execute_region_fp leases against the
+    // nvptx_fp component and the synchronous submit must reproduce
+    // the CPU tree oracle bitwise (mirrors metal_tests.cpp).
+    const long long n = 5000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>((i * 7) % 64);
+    }
+    std::vector<float> initial(64);
+    for (std::size_t i = 0; i < initial.size(); ++i) {
+        initial[i] = 100000.0f + static_cast<float>(i % 97) * 0.01f;
+    }
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.window_size = static_cast<int>(n);
+    req.max_inspected_elements = n;
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    std::vector<Certificate> certs{
+        evaluate_window(req, index, initial.size(), 0, 0, n, generations)};
+    std::vector<ScheduleDecision> schedules{
+        {ScheduleMode::AtomicParallel, "nvptx fp executor slot test"}};
+
+    std::vector<float> expected;
+    std::string why;
+    const bool oracle_ok =
+        run_cpu_fp_reproducible(index, initial, expected, 1, why);
+    check(oracle_ok, "CPU FP tree oracle computes (nvptx slot test)");
+
+    auto backend = make_nvptx_fp_backend(why);
+    check(backend != nullptr,
+          "NVPTX FP backend factory succeeds (" + why + ")");
+    if (!backend) return;
+
+    LeaseManager leases;
+    std::vector<float> A = initial;
+    bool started = false;
+    const bool ok = execute_region_fp(req, index, A, certs, schedules,
+                                      leases, generations, started,
+                                      backend.get());
+    const bool matches =
+        ok && A.size() == expected.size() &&
+        std::memcmp(A.data(), expected.data(),
+                    expected.size() * sizeof(float)) == 0;
+    check(ok && started && matches,
+          "NVPTX FP executor slot matches tree oracle");
+    check(leases.submitted == 1 && leases.completed == 1 &&
+              leases.failed == 0,
+          "NVPTX FP executor lease lifecycle complete");
+}
+
 void test_invalid_span_fails_closed(ExecutionBackend& nvptx) {
     const std::vector<int> index = {0, 1};
     Data output(index.size(), 0);
@@ -691,12 +930,19 @@ int run_nvptx_tests() {
     }
     test_direct_subspan_and_poll(*nvptx);
     test_direct_vec2_contiguous(*nvptx);
+    test_direct_delta_array_cf(*nvptx);
+    test_direct_constant_sub_atomic(*nvptx);
+    test_atomic_xor_delta(*nvptx);
+    test_masked_cf(*nvptx);
+    test_atomic_min_rejected(*nvptx);
+    if (staged) test_staged_delta_array(*staged);
     if (pipelined) {
         test_pipelined_direct_submissions(*pipelined);
         test_pipelined_executor_region(*pipelined);
     }
     test_cost_aware_choice(*nvptx);
     test_fp_reproducible();
+    test_fp_executor_slot();
     test_backend_stats();
     test_unsupported_modes_fail_closed(*nvptx);
     test_invalid_span_fails_closed(*nvptx);

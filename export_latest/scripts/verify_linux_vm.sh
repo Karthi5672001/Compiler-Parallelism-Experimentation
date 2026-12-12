@@ -8,6 +8,10 @@
 # Env:   SL_VM_IMAGE  cached ubuntu cloud image (downloaded if unset
 #                     or missing; ~200 MB into ${TMPDIR:-/tmp})
 #        SL_VM_KEEP=1 keep the work directory for debugging
+#        SL_VM_REUSE=1 reuse a persistent work dir + run.img across
+#                     runs (guest packages persist; the apt step is
+#                     skipped when dpkg sees the toolchain installed)
+#        SL_VM_WORK_DIR reuse directory (default: <cache>/reuse-work)
 #
 # Requires: macOS, qemu-system-aarch64 (brew install qemu), python3.
 # The guest fetches the archive over QEMU user networking from a
@@ -42,10 +46,18 @@ if [[ ! -f "$IMAGE" ]]; then
   }
 fi
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/sl-vm-run.XXXXXX")
-echo "VM work directory: $WORK"
+REUSE=${SL_VM_REUSE:-0}
+if [[ "$REUSE" == "1" ]]; then
+  WORK=${SL_VM_WORK_DIR:-"$CACHE_DIR/reuse-work"}
+  mkdir -p "$WORK"
+else
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/sl-vm-run.XXXXXX")
+fi
+echo "VM work directory: $WORK (reuse=$REUSE)"
 cleanup() {
-  if [[ "${SL_VM_KEEP:-0}" != "1" ]]; then
+  if [[ "$REUSE" == "1" ]]; then
+    echo "reuse work dir kept: $WORK (run.img + guest state persist)"
+  elif [[ "${SL_VM_KEEP:-0}" != "1" ]]; then
     rm -rf "$WORK"
   else
     echo "kept: $WORK"
@@ -53,8 +65,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp -c "$IMAGE" "$WORK/run.img" 2>/dev/null || cp "$IMAGE" "$WORK/run.img"
-qemu-img resize "$WORK/run.img" 8G >/dev/null
+if [[ -f "$WORK/run.img" ]]; then
+  echo "Reusing existing guest image: $WORK/run.img"
+else
+  cp -c "$IMAGE" "$WORK/run.img" 2>/dev/null || cp "$IMAGE" "$WORK/run.img"
+  qemu-img resize "$WORK/run.img" 8G >/dev/null
+fi
 tar -czf "$WORK/export.tar.gz" -C "$ROOT/export_latest" .
 
 mkdir -p "$WORK/seed"
@@ -66,12 +82,13 @@ users:
     sudo: ALL=(ALL) NOPASSWD:ALL
     shell: /bin/bash
 runcmd:
-  - [bash, -c, "export DEBIAN_FRONTEND=noninteractive; systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null; while ! flock -n /var/lib/dpkg/lock-frontend true 2>/dev/null; do sleep 5; done; apt-get update && apt-get install -y clang llvm-dev libomp-dev nlohmann-json3-dev make curl file > /tmp/diag.log 2>&1; curl -s http://10.0.2.2:18765/export.tar.gz -o /tmp/export.tar.gz && mkdir -p /tmp/export_latest && tar -xzf /tmp/export.tar.gz -C /tmp/export_latest 2>>/tmp/diag.log && cd /tmp/export_latest && bash scripts/build_llvm_plugin.sh >> /tmp/diag.log 2>&1; echo PLUGIN_EXIT=\$? >> /tmp/diag.log; make -C semantic-leases-v5_16 -j4 >> /tmp/diag.log 2>&1; echo MAKE_EXIT=\$? >> /tmp/diag.log; ./semantic-leases-v5_16/contract_test --executor-tests >> /tmp/diag.log 2>&1; echo EXECUTOR_EXIT=\$? >> /tmp/diag.log; ./semantic-leases-v5_16/contract_test --stage5-tests >> /tmp/diag.log 2>&1; echo STAGE5_EXIT=\$? >> /tmp/diag.log; make -C semantic-leases-v5_16 gate >> /tmp/diag.log 2>&1; echo GATE_EXIT=\$? >> /tmp/diag.log; ./semantic-leases-v5_16/contract_test --metal-tests >> /tmp/diag.log 2>&1; echo METAL_EXIT=\$? >> /tmp/diag.log; cp /tmp/diag.log /tmp/result.txt; curl -s --data-binary @/tmp/result.txt http://10.0.2.2:18765/result || true"]
+  - [bash, -c, "export DEBIAN_FRONTEND=noninteractive; if dpkg -s clang llvm-dev libomp-dev nlohmann-json3-dev >/dev/null 2>&1; then echo DEPS_REUSED=1 >> /tmp/diag.log; else systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null; while ! flock -n /var/lib/dpkg/lock-frontend true 2>/dev/null; do sleep 5; done; apt-get update && apt-get install -y clang llvm-dev libomp-dev nlohmann-json3-dev make curl file > /tmp/diag.log 2>&1; echo DEPS_INSTALLED=1 >> /tmp/diag.log; fi; curl -s http://10.0.2.2:18765/export.tar.gz -o /tmp/export.tar.gz && mkdir -p /tmp/export_latest && tar -xzf /tmp/export.tar.gz -C /tmp/export_latest 2>>/tmp/diag.log && cd /tmp/export_latest && bash scripts/build_llvm_plugin.sh >> /tmp/diag.log 2>&1; echo PLUGIN_EXIT=\$? >> /tmp/diag.log; make -C semantic-leases-v5_16 -j4 >> /tmp/diag.log 2>&1; echo MAKE_EXIT=\$? >> /tmp/diag.log; ./semantic-leases-v5_16/contract_test --executor-tests >> /tmp/diag.log 2>&1; echo EXECUTOR_EXIT=\$? >> /tmp/diag.log; ./semantic-leases-v5_16/contract_test --stage5-tests >> /tmp/diag.log 2>&1; echo STAGE5_EXIT=\$? >> /tmp/diag.log; make -C semantic-leases-v5_16 gate >> /tmp/diag.log 2>&1; echo GATE_EXIT=\$? >> /tmp/diag.log; ./semantic-leases-v5_16/contract_test --metal-tests >> /tmp/diag.log 2>&1; echo METAL_EXIT=\$? >> /tmp/diag.log; cp /tmp/diag.log /tmp/result.txt; curl -s --data-binary @/tmp/result.txt http://10.0.2.2:18765/result || true"]
 EOF
 cat > "$WORK/seed/meta-data" <<EOF
 instance-id: $INSTANCE_ID
 local-hostname: sl-verify
 EOF
+rm -f "$WORK/seed.iso"
 hdiutil makehybrid -o "$WORK/seed.iso" -iso -joliet \
   -iso-volume-name CIDATA -joliet-volume-name CIDATA \
   "$WORK/seed" >/dev/null 2>&1 || {
@@ -134,6 +151,7 @@ if os.path.exists(RESULT):
 sys.exit(0 if outcome == "result-received" else 1)
 PYEOF
 
+rm -f "$WORK/result.txt" "$WORK/serial.log"
 if ! python3 "$WORK/driver.py" "$WORK" "$QEMU"; then
   echo "FAIL: VM verification did not complete (see $WORK/serial.log with SL_VM_KEEP=1)"
   exit 1
