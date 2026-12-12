@@ -3,11 +3,20 @@
 Project root: `/Users/karthi/Documents/Compiler test`
 (Do NOT use `/Users/karthi/Documents/Compiler test copy` — stale duplicate.)
 
-PC copy (2026-12-11): the same tree lives at
+PC copy (2026-12-11): the same tree also lives at
 `C:\Users\Karthi\Compiler work` on a Windows PC and is verified
-there via Docker Ubuntu 24.04 x86_64 (LLVM 18.1.3) — see the
-PC-cleanup bullet in the verification snapshot and `WINDOWS.md`
-Path B. The macOS results below remain the reference for Metal.
+there via Docker Ubuntu 24.04 x86_64, native WSL2, and a native
+Windows (MSYS2/MinGW) build — see the PC/Stage 18-20 bullets in the
+verification snapshot and `WINDOWS.md`. The macOS results below
+remain the reference for Metal.
+
+Merge note (2026-12-12): the Mac branch (Stages 15-17: CI/CTest,
+broadening incl. deltas, cache/speculation) and the PC branch were
+developed in parallel with colliding stage numbers. PC-branch
+stages are renumbered 18-20 below (formerly 15-17 in FIX_PLAN.md);
+Mac stages keep their numbers. The roadmap docs `FEATURE_LIST.md`,
+`SEG_CERT_PROPOSAL.md`, `DISTANCE_PROPOSAL.md` and
+`SEMANTIC_HINTS_SURVEY.md` live at the PC tree root.
 
 ## Overall goal (completed)
 
@@ -310,6 +319,41 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   atomic-mode thread pool at scale, FP tree-round parallel
   reduction (fixed association, oracle-mirrored). `--metal-tests`
   now 69/69; full gates + ASan pass.
+- Stage 15 (polish): GitHub Actions CI (macOS+Linux) added;
+  CTest suite registered (4/4 pass locally incl. hardware metal);
+  CMakePresets for the runtime; fuzz campaigns isolated to
+  fuzz_corpus_out/ (seeds pristine, 157k runs clean); VM reuse
+  mode verified (DEPS_REUSED=1, all guest exits 0, stale-result
+  and seed-ISO reuse bugs found+fixed); energy median-of-3 built
+  in (ENERGY_ROUNDS, awk-verified; sudo run still operator-side);
+  Swift demo builds+runs (executor PASSED, workload correct).
+- Stage 16 (broadening + remainder, checkpoint
+  `_stage14_checkpoints/pre_broaden/`): ops/deltas/mask/width/
+  saturating/row-width end-to-end (contracts, CPU/NM/Metal
+  backends, pipeline guards); LLVM+MLIR recognition for sub/xor/
+  min/max/constant/gather/overwrite/masked (+while/OpenMP-outlined
+  tested; STL-parallel and linalg/tensor deferred with reasons);
+  FP executor slot (CPU==Metal bitwise, leased); producer signing
+  in both passes (verified vs runtime and Python canonical HMAC);
+  driver wrapper, --autotune, --energy-aware, --hybrid-split,
+  --fused-regions modes; C ABI shared lib + Python demo (CPU OK;
+  Metal-from-Python GPUCompiler quirk documented); online
+  recalibration EMA (tested); deadline/cancel formal model
+  (9 states/0 violations, weakened 5 rejected) + LeaseManager::
+  cancel; hybrid backend + Metal residency (stats-verified);
+  sampled evidence (clean sample = Unknown); prefetch (CPU) +
+  OwnObject (NM serial-dense) actions threaded end-to-end.
+  Full gates + ASan pass; Linux VM re-verification of the final
+  export passed (LLVM 18 compat incl. starts_with).
+- Stage 17 (cache/speculation/reorder/static): RegionCache hit
+  path now re-issues leases (was landing no leases); --schedule-cache
+  ~33% faster on repeats. Selective speculation implemented
+  (pre-validated prefix commit) and measured SLOWER than sequential
+  on M4/work() in both regimes -- reported honestly in
+  --speculative output and FIX_PLAN Stage 17. Reorder/guided hints
+  in CPU backend. Static affine shortcut kept runtime-side only
+  (frontend emission for indirect patterns would be unsound --
+  caught and reverted). Full gates pass.
 - PC cleanup (2026-12-11, Windows PC via Docker Ubuntu 24.04 x86_64,
   LLVM 18.1.3): restored `mlir/` at the root from `export_latest/mlir`
   (missing in the PC transfer; `tests/run_tests.sh` needs it);
@@ -324,91 +368,94 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   `tests/run_tests.sh`, fuzz 0/500, adversarial/formal-model pass,
   `--metal-tests` SKIP exit 0. `.gitignore`/`.gitattributes` added;
   `export_latest.zip` regenerated.
-- NVPTX Phase 1 (2026-12-11, RTX 5090 sm_120 via Docker `--gpus all`,
-  driver 621.40 / CUDA 13.5 UMD, LLVM 18.1.3): conflict-free NVPTX
-  backend (`src/nvptx_backend.cpp`) — driver API via dlopen (no CUDA
-  toolkit build dependency), embedded PTX (`.target sm_90`,
-  driver-JITted to sm_120; CC >= 9.0 required), managed-allocation
-  fallback where `cuMemAlloc` is rejected (Docker/WSL DXG shim),
-  single-stream submit/poll/wait with exactly-once copy-back.
-  `--nvptx-tests` 20/20 on the 5090 (capability, executor oracle at
-  8192, sub-span poll copy-back, stats, fail-closed modes/spans);
-  200k mixed with `--nvptx`: 36 conflict-free windows (147456
-  iterations) on GPU, 13 atomic on CPU, `Result correct: YES`.
-  CPU-only builds SKIP cleanly (dlopen failure, exit 0) with
-  gate/executor/Stage-5 re-verified green. Atomic/staged/
-  cost-model/pipelined NVPTX increments remain future work.
-- NVPTX Stage 16 (2026-12-11, RTX 5090): integer atomics via native
-  `atom.global.add.u64` (no lo/hi pair needed), staged execution
-  (dense + sparse host-sorted staging, near-memory component class),
-  cost-model participation (`nvptx_launch_overhead_ns=59472.4`,
-  `nvptx_ns_per_iter=0.64366`, `nvptx_transfer_ns_per_byte=0.0362065`
-  from `--nvptx-sweep`; `--nvptx` cost-aware, `--nvptx-force`
-  unconditional), and 2-stream pipelining (`--nvptx-pipeline`).
-  Managed-memory caveat found and handled: host-touching managed
-  pages while a kernel is in flight segfaults the Docker/WSL DXG
-  shim (reproduced standalone), and async copies into managed are
-  rejected there — the adapter quiesces streams before managed
-  host accesses and defers poll() copy-back while other streams run.
-  `--nvptx-tests` now 38 checks, all passing on the 5090. Measured:
-  cost-aware 200k mixed stays on the 16-thread CPU (0 GPU windows);
-  cost-aware 1M unique runs 244 windows / 999424 iterations on GPU;
-  forced and pipelined 200k mixed run all 49 windows on GPU. All
-  `Result correct: YES`; CPU-only gate/full suite re-verified green
-  with NVPTX tests SKIPPING.
-- Tier 1-4 extensions (2026-12-11): NVPTX FP-reproducible kernels
-  (`--nvptx-fp-repro`, bitwise + tree-oracle equal, `--nvptx-tests`
-  now 41 checks); CC 8.x PTX retargeting (sm_80 variant, untested on
-  hardware here) and device-adaptive block size/SM count via
+- Stage 18 (PC) NVPTX Phase 1 (2026-12-11, RTX 5090 sm_120 via Docker
+  `--gpus all`, driver 621.40 / CUDA 13.5 UMD, LLVM 18.1.3):
+  conflict-free NVPTX backend (`src/nvptx_backend.cpp`) -- driver API
+  via dlopen (no CUDA toolkit build dependency), embedded PTX
+  (`.target sm_90`, driver-JITted to sm_120; CC >= 9.0 required),
+  managed-allocation fallback where `cuMemAlloc` is rejected
+  (Docker/WSL DXG shim), single-stream submit/poll/wait with
+  exactly-once copy-back. `--nvptx-tests` 20/20 on the 5090
+  (capability, executor oracle at 8192, sub-span poll copy-back,
+  stats, fail-closed modes/spans); 200k mixed with `--nvptx`: 36
+  conflict-free windows (147456 iterations) on GPU, 13 atomic on CPU,
+  `Result correct: YES`. CPU-only builds SKIP cleanly (dlopen
+  failure, exit 0) with gate/executor/Stage-5 re-verified green.
+- Stage 19 (PC) NVPTX atomics/staged/cost/pipelining (2026-12-11,
+  RTX 5090): integer atomics via native `atom.global.add.u64` (no
+  lo/hi pair needed), staged execution (dense + sparse host-sorted
+  staging, near-memory component class), cost-model participation
+  (`nvptx_launch_overhead_ns=59472.4`, `nvptx_ns_per_iter=0.64366`,
+  `nvptx_transfer_ns_per_byte=0.0362065` from `--nvptx-sweep`;
+  `--nvptx` cost-aware, `--nvptx-force` unconditional), and 2-stream
+  pipelining (`--nvptx-pipeline`). Managed-memory caveat found and
+  handled: host-touching managed pages while a kernel is in flight
+  segfaults the Docker/WSL DXG shim (reproduced standalone), and
+  async copies into managed are rejected there -- the adapter
+  quiesces streams before managed host accesses and defers poll()
+  copy-back while other streams run. `--nvptx-tests` then 38 checks,
+  all passing on the 5090. Measured: cost-aware 200k mixed stays on
+  the 16-thread CPU (0 GPU windows); cost-aware 1M unique runs 244
+  windows / 999424 iterations on GPU; forced and pipelined 200k mixed
+  run all 49 windows on GPU. All `Result correct: YES`; CPU-only
+  gate/full suite re-verified green with NVPTX tests SKIPPING.
+- Stage 20 (PC) Tier 1-4 extensions (2026-12-11): NVPTX
+  FP-reproducible kernels (`--nvptx-fp-repro`, bitwise +
+  tree-oracle equal, `--nvptx-tests` then 41 checks); CC 8.x PTX
+  retargeting (sm_80 variant, JIT-verified on the 5090 via standalone
+  probe) and device-adaptive block size/SM count via
   `cuDeviceGetAttribute`; MLIR dynamic-gap alias proofs for
   non-negative size atoms (`dynamic_gap_views.mlir`), MLIR suite
   green; MLIR->PTX lowering spike scripted (`gpu_lowering_check.sh`
-  — PTX reached with SEML embedded, host-loop `.func`; GPU-dialect
+  -- PTX reached with SEML embedded, host-loop `.func`; GPU-dialect
   outlining remains future work); `--nvptx-holdout` implemented but
-  its refit rejected on held-out shapes (reproducible shim outliers;
+  its refit rejected on held-out shapes (reproducible outliers;
   sweep defaults retained); `--nvptx-energy` NVML probe (RTX 5090
-  in Docker: idle 56.6 W, active 101.7 W, 4.34 mJ/MB, 86.9 mJ/Miter).
-  Repo initialized (`.gitignore` covers artifacts/checkpoints),
-  dev Dockerfile + CI workflow added. Still pending a user action:
-  WSL2 Ubuntu install on the PC requires elevation (`wsl --install`
-  returned Access denied from the agent shell), so the native-WSL
-  run and the explicit-`cuMemAlloc` device path remain unexercised;
-  delta-buffer frontends, gem5, and cross-process leases are
-  designed/documented (`scripts/gem5/README.md`, FIX_PLAN Stage 17)
-  but not implemented.
-- NVPTX CUDA graphs (Tier-2 completion, 2026-12-11): launch
+  in Docker: idle 56.6 W, active 101.7 W, 4.34 mJ/MB, 86.9 mJ/Miter;
+  native WSL: idle 69.2 W, active 109.7 W, 4.70 mJ/MB). Repo
+  initialized (`.gitignore` covers artifacts/checkpoints), dev
+  Dockerfile (image built and validated end-to-end) + CI workflow
+  added (execution on a remote still pending a git remote).
+  Delta-buffer frontends on this PC tree (implemented on the Mac
+  branch, its Stage 16 -- transplant pending Mac sources), gem5,
+  and cross-process leases are designed/documented
+  (`scripts/gem5/README.md`, FIX_PLAN Stage 20) but not implemented
+  here.
+- NVPTX CUDA graphs + PDL (Tier-2 completion, 2026-12-11): launch
   sequences are captured per (kernel, buffers, parameters) shape
   after a factory probe (capture/instantiate/launch of a count=0
   kernel); `SL_NVPTX_GRAPHS=0` disables, capture failures fall back
   permanently to direct launches. Backend description reports
-  `, graphs`. PDL is implemented (see correction below): primary
-  kernels trigger dependents with `griddepcontrol.launch_dependents`,
-  disjoint same-stream successors launch early via
-  `cuLaunchKernelEx` (config-first, attribute 6), staged merges
-  `griddepcontrol.wait` before reading staging; TMA deferred
-  (symbol present, marginal for 1D span copies on the managed path).
-  `--nvptx-tests` now 43 checks; forced 200k mixed still all-GPU
-  correct.
-- Vec2 kernel + image validation (2026-12-11): NVPTX conflict-free
-  submissions with host-verified contiguous slices use a vec2
-  kernel (`ld.global.v2.u64`, scalar tail; v4.u64 needs PTX ISA 8.8
-  / sm_100 and is rejected by ptxas on sm_90). The sm_80 PTX variant
-  was additionally JIT-verified on the 5090 via a standalone probe
-  (correct results). The built `semantic-leases-dev` image was
-  validated end-to-end (plugin, gate, MLIR build, full suite,
-  NVPTX SKIP) — the same recipe as CI. Note: the PC disk filled
-  during a toolkit install (Temp had grown to 10 GB; Docker VM
-  crashed with SIGBUS and needed a desktop restart); 12 GB was
-  reclaimed from old temp files and the corrupted GPU container
-  was recreated from the dev image. compute-sanitizer was attempted
-  (toolkit unpacks in-container despite the libnvidia-compute dpkg
-  postinst failure; frontend needs its libs beside the executable),
-  but injection fails under DXG passthrough ("terminated before
-  first instrumented API call", even for a trivial direct-linked
-  probe) — a known WSL/DXG platform limitation; run memcheck/
-  racecheck on native Linux. The managed-allocation declaration was
-  widened to the trailing-stream 5-arg form for cross-CUDA ABI
-  safety.
+  `, graphs`. PDL is implemented (see WSL bullet correction below):
+  primary kernels trigger dependents with
+  `griddepcontrol.launch_dependents`, disjoint same-stream
+  successors launch early via `cuLaunchKernelEx` (config-first,
+  attribute 6), staged merges `griddepcontrol.wait` before reading
+  staging; TMA deferred (symbol present, marginal for 1D span copies
+  on the managed path). `--nvptx-tests` then 43 checks; forced 200k
+  mixed still all-GPU correct.
+- Vec2/vec4 kernels + image validation (2026-12-11): NVPTX
+  conflict-free submissions with host-verified contiguous slices use
+  a vec2 kernel (`ld.global.v2.u64`, scalar tail; v4.u64 needs PTX
+  ISA 8.8 / sm_100 and is rejected by ptxas on sm_90) and, on CC >=
+  10 devices, a vec4 kernel from a second embedded module (ISA 8.8 /
+  sm_100, JIT-verified on the 5090; description reports `, vec4`).
+  The sm_80 PTX variant was additionally JIT-verified on the 5090
+  via a standalone probe (correct results). The built
+  `semantic-leases-dev` image was validated end-to-end (plugin, gate,
+  MLIR build, full suite, NVPTX SKIP) -- the same recipe as CI.
+  Note: the PC disk filled during a toolkit install (Temp had grown
+  to 10 GB; Docker VM crashed with SIGBUS and needed a desktop
+  restart); 12 GB was reclaimed from old temp files and the corrupted
+  GPU container was recreated from the dev image. compute-sanitizer
+  was attempted (toolkit unpacks in-container despite the
+  libnvidia-compute dpkg postinst failure; frontend needs its libs
+  beside the executable), but injection fails under DXG passthrough
+  ("terminated before first instrumented API call", even for a
+  trivial direct-linked probe) -- a known WSL/DXG platform
+  limitation; run memcheck/racecheck on native Linux. The
+  managed-allocation declaration was widened to the trailing-stream
+  5-arg form for cross-CUDA ABI safety.
 - WSL2 native validation (2026-12-11): Ubuntu installed via rootfs
   tarball import (`wsl --install` download returns E_ACCESSDENIED
   on this PC elevated and non-elevated; cloud-images tarball +
@@ -418,17 +465,17 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   WSL/DXG driver natively as in Docker; the native Windows driver
   (nvcuda.dll direct) rejects it identically, and `cuMemCreate`
   returns invalid-argument with header-correct parameters despite
-  the VMM-supported device attribute — explicit allocations are
+  the VMM-supported device attribute -- explicit allocations are
   unavailable on driver 621.40 in all three environments and the
-  managed path is primary on this PC. Native
-  sweep: launch 66.4 us, ~0.96 ns/iter, 0.0304 ns/B — same ballpark
-  as the Docker fits (defaults unchanged). Holdout outliers
-  reproduce natively (managed-memory shape effect), refit remains
-  rejected. CUDA graphs verified natively. Correction (2026-12-11
-  later): earlier PDL probes were wrong — the driver prototype is
-  `cuLaunchKernelEx(&config, f, …)` (config first) with attribute ID
-  6; with the correct protocol PDL passes in Docker, native WSL and
-  native Windows alike and is now implemented in the backend
+  managed path is primary on this PC. Native sweep: launch 66.4 us,
+  ~0.96 ns/iter, 0.0304 ns/B -- same ballpark as the Docker fits
+  (defaults unchanged). Holdout outliers reproduce natively
+  (managed-memory shape effect), refit remains rejected. CUDA graphs
+  verified natively. Correction (2026-12-11 later): earlier PDL
+  probes were wrong -- the driver prototype is
+  `cuLaunchKernelEx(&config, f, ...)` (config first) with attribute
+  ID 6; with the correct protocol PDL passes in Docker, native WSL
+  and native Windows alike and is now implemented in the backend
   (description reports `, pdl`).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
@@ -478,6 +525,35 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
 
 ## Remaining/future work (not part of this fix plan)
 
+The prioritised feature roadmap (arithmetic-efficiency goal,
+phased F1-F6 backlog with acceptance criteria) lives in
+`FEATURE_LIST.md`. Highlights: roofline-grounded cost model +
+CPU kernel auto-selection, executor fusion + cache blocking,
+FP association modes + Blelloch scan, speculative prefix-commit
+v2, inspector persistence, mechanised semantics.
+
+A second, independent proposal (software-only, no hardware
+changes) is in `SEG_CERT_PROPOSAL.md`: error-certified
+deterministic scattered FP reduction — per-segment
+association/precision selection against a contract error
+bound, with phased implementation plan (Phases 0-6), bound
+formulas, pre-registered success/kill criteria, and venue
+targets (CGO/CC 2027).
+
+A literature survey for the hardware-channel proposal
+(augmenting binaries with semantic hints for the processor)
+is in `SEMANTIC_HINTS_SURVEY.md`: 15 candidate optimisations
+mapped to prior art (Prodigy DIG, ATP metadata instructions,
+LoopFrog, Themis, Magellan, PG-MDP), transfer mechanisms
+(NOP-space hint instructions, sidecar sections, PTE bits,
+MPAM/CAT), and the defensible novelty core (verified
+ descriptors licensing speculation/energy gating).
+
+A third proposal, `DISTANCE_PROPOSAL.md`, is a different
+pass family: runtime-verified dependence-distance contracts
+for loop-carried loops (wavefront/DOACROSS scheduling),
+with phased implementation plan and pre-registered criteria.
+
 - Alias analysis: MLIR proves disjoint static, strided, and
   dynamic-adjacent view ranges (disjoint/strided/dynamic tests);
   LLVM relies on AA NoAlias (restrict test). General dynamic
@@ -485,14 +561,16 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
 - Real accelerator backends exist: the V7.0 Metal adapter executes
   conflict-free, integer-atomic and staged windows on the Apple M4
   with cost-aware CPU/Metal mechanism choice, and the NVPTX adapter
-  executes conflict-free, integer-atomic and staged windows on an
-  RTX 5090 with cost-aware CPU/NVPTX choice and 2-stream pipelining.
-  Remaining NVPTX refinements: hardware-test the CC 8.x (sm_80) PTX
-  variant, bare-metal (non-container) cost calibration (holdout
-  refit currently rejected on held-out outliers), and an
-  explicit-allocation path on a driver that accepts it (621.40
-  rejects both cuMemAlloc and cuMemCreate in every environment
-  probed here; the probe-gated fallback handles this correctly).
+  (PC Stages 18-20) executes conflict-free, integer-atomic and
+  staged windows on an RTX 5090 with cost-aware CPU/NVPTX choice,
+  CUDA graphs, PDL and 2-stream pipelining. Remaining NVPTX
+  refinements: hardware-test the CC 8.x (sm_80) PTX variant,
+  bare-metal (non-container) cost calibration (holdout refit
+  currently rejected on held-out outliers), an explicit-allocation
+  path on a driver that accepts it (621.40 rejects both cuMemAlloc
+  and cuMemCreate in every environment probed; the probe-gated
+  fallback handles this correctly), and TMA bulk-tensor copies
+  (encode verified; copy path deferred).
 - Energy correlation is measured at N=1M (median ~68 mJ/MB mixed
   activity, range 63-89 across three runs, user-run powermetrics
   under sudo); N=200k samples are noise-dominated. Re-measure on

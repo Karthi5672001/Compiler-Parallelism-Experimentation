@@ -543,12 +543,12 @@ export zip `bec44ca1...`) taken before this stage.
 - Metal checks now 69/69. Checkpoint for this stage:
   _stage12_checkpoints/pre_tier45/ (taken at Stage 13 start).
 
-## Stage 15 — NVPTX phase 1: narrow conflict-free backend
+## Stage 18 (PC branch) — NVPTX phase 1: narrow conflict-free backend
 
 Goal: execute the authorised conflict-free mechanism on NVIDIA GPUs
 without widening the policy model, mirroring the Stage 7 Metal path.
 
-### 15.1 Adapter
+### 18.1 Adapter
 
 - `src/nvptx_backend.cpp` implements `ExecutionBackend` over the CUDA
   driver API, resolved at runtime with `dlopen("libcuda.so.1")` from a
@@ -572,7 +572,7 @@ without widening the policy model, mirroring the Stage 7 Metal path.
   exactly-once span copy-back on completion and `wait()` stays
   idempotent; failures never copy back.
 
-### 15.2 CLI and gates
+### 18.2 CLI and gates
 
 - `--nvptx-tests` is the hardware gate (20 checks: capability,
   executor oracle at 8192 iterations, sub-span poll copy-back,
@@ -587,7 +587,7 @@ without widening the policy model, mirroring the Stage 7 Metal path.
   executor and Stage-5 suites remain green with the NVPTX tests
   SKIPPING.
 
-### 15.3 Deliberate limits
+### 18.3 Deliberate limits
 
 - Conflict-free only: no NVPTX atomics yet (native 64-bit atomics
   make that the natural next increment, without Metal's lo/hi pair),
@@ -595,13 +595,13 @@ without widening the policy model, mirroring the Stage 7 Metal path.
 - sm_90 PTX floor (CC >= 9.0); single stream; managed-allocation
   performance in GPU-passthrough containers is uncalibrated.
 
-## Stage 16 — NVPTX: atomics, staged execution, cost model, multi-streaming
+## Stage 19 (PC branch) — NVPTX: atomics, staged execution, cost model, multi-streaming
 
 Goal: bring the NVPTX adapter to parity with the Metal mechanism
-surface (Stage 15 was conflict-free only), keeping every widening
+surface (Stage 18 was conflict-free only), keeping every widening
 behind the same hardware gates.
 
-### 16.1 Integer atomics
+### 19.1 Integer atomics
 
 - `sl_indirect_add_atomic` PTX kernel: identical addressing and
   `work()` replication to the conflict-free kernel, with a single
@@ -611,7 +611,7 @@ behind the same hardware gates.
   now advertises ConflictFreeParallel + AtomicParallel and fills
   both accelerator slots.
 
-### 16.2 Staged execution
+### 19.2 Staged execution
 
 - `make_nvptx_staged_backend()` reports the near-memory component
   and executes NearMemoryStaged plans only: dense staging (zeroed
@@ -622,7 +622,7 @@ behind the same hardware gates.
   and distinct keys — the Metal Stage 10/11 design. Spans above
   2^26 are refused fail-closed.
 
-### 16.3 Cost model
+### 19.3 Cost model
 
 - `CostModel` gained NVPTX terms; `--nvptx-sweep` calibrates them
   (compact/wide shape fits; transfer term from the slope
@@ -634,7 +634,7 @@ behind the same hardware gates.
   Measured: cost-aware 200k mixed stays on the 16-thread CPU;
   cost-aware 1M unique runs 244 windows on the GPU.
 
-### 16.4 Multi-stream pipelining
+### 19.4 Multi-stream pipelining
 
 - Submissions round-robin over a stream pool (2 streams for
   `make_nvptx_pipelined_backend()`); `poll()`/`wait()` act on the
@@ -647,7 +647,7 @@ behind the same hardware gates.
   managed host accesses and defers `poll()` copy-back while other
   streams run (explicit-allocation path is unaffected).
 
-### 16.5 Gates and limits
+### 19.5 Gates and limits
 
 - `--nvptx-tests` covers all of the above (38 checks). CPU-only
   builds SKIP; gate/executor/Stage-5 and the full suite stay green.
@@ -655,7 +655,7 @@ behind the same hardware gates.
   (no FP-reproducible port yet), cost terms calibrated in-container
   (bare-metal recalibration advisable), pipeline depth fixed at 2.
 
-### 16.6 CUDA graphs; PDL/TMA findings
+### 19.6 CUDA graphs; PDL/TMA findings
 
 - Launch sequences (direct, staged dense/sparse pairs) are captured
   into CUDA graphs keyed by (mode, buffer pointers, scalar params)
@@ -681,9 +681,9 @@ behind the same hardware gates.
   copies buy little for 1-D span copies on the managed path;
   deferred to a bare-metal revisit.
 
-## Stage 17 — Tier-3/4 extensions: FP parity, MLIR proofs, lowering spike, energy
+## Stage 20 (PC branch) — Tier-3/4 extensions: FP parity, MLIR proofs, lowering spike, energy
 
-### 17.1 NVPTX FP-reproducible kernels (Tier-2 completion)
+### 20.1 NVPTX FP-reproducible kernels (Tier-2 completion)
 
 - PTX ports of the Metal segmented FP design (`sl_fp_partial`,
   `sl_fp_gather`, `sl_fp_tree_round`, `sl_fp_segment_finish`):
@@ -696,7 +696,7 @@ behind the same hardware gates.
   register; partner index must be `gid+offset` in sorted layout).
   `cvt.rn.f32.u64` rounding modifier is required by ptxas.
 
-### 17.2 PTX target floor and adaptive launch
+### 20.2 PTX target floor and adaptive launch
 
 - Devices with CC 8.x load the same PTX text retargeted to
   `sm_80` (all instructions used exist there); CC < 8.0 refused.
@@ -705,7 +705,7 @@ behind the same hardware gates.
   `cuDeviceGetAttribute` (attr 1; attr 16 = SM count, recorded in
   the backend description; both values verified empirically).
 
-### 17.3 MLIR dynamic alias proofs (Tier-3)
+### 20.3 MLIR dynamic alias proofs (Tier-3)
 
 - `affineRangesDisjoint` now also proves gaps that are
   non-negative combinations of atoms known non-negative in valid
@@ -714,7 +714,7 @@ behind the same hardware gates.
   (`dynamic_gap_views.mlir`). Unrelated dynamic offsets still
   refuse (`dynamic_unknown_views.mlir`).
 
-### 17.4 MLIR -> NVPTX lowering spike (Tier-3)
+### 20.4 MLIR -> NVPTX lowering spike (Tier-3)
 
 - `mlir/tests/gpu_lowering_check.sh`: pass output -> stock MLIR
   lowering (convert-scf-to-cf, convert-index/arith/func-to-llvm,
@@ -725,7 +725,7 @@ behind the same hardware gates.
   remaining compiler step. The executor's embedded-PTX backend
   remains the execution path.
 
-### 17.5 Energy (Tier-4, partial)
+### 20.5 Energy (Tier-4, partial)
 
 - `--nvptx-energy`: NVML board-power probe (idle-baseline
   subtracted) over a sustained conflict-free workload. RTX 5090 in
@@ -736,7 +736,7 @@ behind the same hardware gates.
   at iters=262144/span=1M and 16384/16384 in the shim environment),
   so the sweep-calibrated defaults stand pending bare-metal data.
 
-### 17.6 Deferred, with designs recorded
+### 20.6 Deferred, with designs recorded
 
 - **Delta-buffer pattern** (`A[idx[i]] += B[i]`): needs the delta
   load recognised in both passes, a delta input in the contract,
