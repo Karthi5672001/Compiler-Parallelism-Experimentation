@@ -1827,6 +1827,34 @@ std::unique_ptr<ExecutionBackend> make_metal_conflict_free_backend(
 
 namespace {
 
+// ASan container annotations poison the capacity tail of libc++
+// vectors; the Metal driver then memcpys the valid [data, data+size)
+// range from uninstrumented code and ASan reports a container
+// overflow on the (valid) read. Unpoison exactly the valid range
+// before handing it to the driver. No-op without ASan.
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    include <sanitizer/asan_interface.h>
+#  endif
+#endif
+inline void sl_asan_unpoison_container(const void* ptr, std::size_t bytes) {
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+    if (ptr && bytes) {
+        const char* begin = static_cast<const char*>(ptr);
+        __sanitizer_annotate_contiguous_container(begin, begin + bytes,
+                                                  begin + bytes, true);
+    }
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
 // Plan D Phase 4: execute a certified segment plan on Metal.
 // sorted_deltas are already in plan order; keys are absolute
 // destinations; seg_modes use kernel codes (2=Partial4, 3=Neumaier).
@@ -1851,6 +1879,7 @@ bool run_metal_fp_plan(const std::vector<float>& sorted_deltas,
             return false;
         }
         auto make_buf = [&](const void* data, std::size_t bytes) {
+            if (data) sl_asan_unpoison_container(data, bytes);
             return data
                 ? [pipelines.device newBufferWithBytes:data length:bytes
                         options:MTLResourceStorageModeShared]
