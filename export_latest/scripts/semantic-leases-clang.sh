@@ -25,22 +25,57 @@
 # Limitations: C++ sources only; one module link per invocation;
 # runtime archive rebuilt only when its sources change (hash-keyed
 # cache under ${TMPDIR:-/tmp}/semantic-leases-runtime).
+# Response files (@file) are expanded (whitespace-separated words,
+# no quoting). Depfiles: -MD/-MMD/-MF are honoured; per-TU .d rules
+# are concatenated into ${OUT}.d (or the -MF path) with the
+# intermediate .ll targets.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 source "$HERE/llvm_env.sh"
 
+usage() {
+  echo "usage: semantic-leases-clang.sh [flags] -o <prog> <src1.cpp> [src2.cpp ...]"
+  echo "  --semantic-leases-out=<contract.json>  contract sidecar path"
+  echo "  --semantic-leases-no-link              emit annotated bitcode to -o"
+  echo "  --semantic-leases-link-runtime         link the runtime archive"
+  echo "  -I/-D/-std=...                         forwarded to IR generation"
+  echo "  -MD/-MMD/-MF <file>                    depfile generation"
+  echo "  @file                                  response file (whitespace-split)"
+  echo "  other flags                            forwarded to the final link"
+}
+
+# Expand response files (@file: whitespace-separated words).
+EXPANDED=()
+for arg in "$@"; do
+  if [[ "$arg" == @* && -f "${arg:1}" ]]; then
+    while IFS= read -r word; do
+      [[ -n "$word" ]] && EXPANDED+=("$word")
+    done < <(tr ' \t\r' '\n' < "${arg:1}")
+  else
+    EXPANDED+=("$arg")
+  fi
+done
+set -- ${EXPANDED[@]+"${EXPANDED[@]}"}
+
 OUT=""
 CONTRACT=""
 NO_LINK=0
 LINK_RUNTIME=0
+DEP_MODE=""
+DEP_FILE=""
 SOURCES=()
 PASSTHROUGH=()
 IRFLAGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --help|-h) usage; exit 0 ;;
+    -MD) DEP_MODE="-MD" ;;
+    -MMD) DEP_MODE="-MMD" ;;
+    -MF) shift; DEP_FILE="${1:?}" ;;
+    -MF*) DEP_FILE="${1#-MF}" ;;
     --semantic-leases-out=*) CONTRACT="${1#*=}" ;;
     --semantic-leases-out) shift; CONTRACT="${1:?--semantic-leases-out needs a value}" ;;
     --semantic-leases-no-link) NO_LINK=1 ;;
@@ -79,12 +114,22 @@ BC_FILES=()
 i=0
 for SRC in "${SOURCES[@]}"; do
   BC="$TMP/tu$i.bc"
+  DEP_FLAGS=()
+  if [[ -n "$DEP_MODE" ]]; then
+    DEP_FLAGS=("$DEP_MODE" -MF "$TMP/tu$i.d")
+  fi
   "$CLANGXX_BIN" -O0 -fno-discard-value-names -Xclang -disable-O0-optnone \
-    ${IRFLAGS[@]+"${IRFLAGS[@]}"} -emit-llvm -S "$SRC" -o "$TMP/tu$i.ll"
+    ${IRFLAGS[@]+"${IRFLAGS[@]}"} ${DEP_FLAGS[@]+"${DEP_FLAGS[@]}"} \
+    -emit-llvm -S "$SRC" -o "$TMP/tu$i.ll"
   "$OPT_BIN" "$TMP/tu$i.ll" -o "$BC"
   BC_FILES+=("$BC")
   i=$((i+1))
 done
+
+if [[ -n "$DEP_MODE" ]]; then
+  DEP_OUT="${DEP_FILE:-${OUT}.d}"
+  cat "$TMP"/tu*.d > "$DEP_OUT"
+fi
 
 # 2. Link modules, run pass once over the linked module.
 "$LLVMLINK_BIN" "${BC_FILES[@]}" -o "$TMP/linked.bc"
@@ -113,11 +158,12 @@ if [[ "$LINK_RUNTIME" == "1" ]]; then
         "$RT_DIR"/src/evidence.cpp "$RT_DIR"/src/execution.cpp \
         "$RT_DIR"/src/leases.cpp "$RT_DIR"/src/metadata.cpp \
         "$RT_DIR"/src/pipeline.cpp "$RT_DIR"/src/fp_segment.cpp \
+        "$RT_DIR"/src/nvptx_backend.cpp \
         "$RT_DIR"/src/c_api.cpp 2>/dev/null | shasum -a 256 | cut -c1-16)
   RUNTIME_LIB="$CACHE_BASE/libsl-$HASH.a"
   if [[ ! -f "$RUNTIME_LIB" ]]; then
     RT_TMP=$(mktemp -d)
-    for tu in backends evidence execution leases metadata pipeline fp_segment c_api; do
+    for tu in backends evidence execution leases metadata pipeline fp_segment nvptx_backend c_api; do
       "$CLANGXX_BIN" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
         -I"${LLVM_BIN:-/opt/homebrew/opt/llvm}/include" \
         -c "$RT_DIR/src/$tu.cpp" -o "$RT_TMP/$tu.o"
@@ -139,6 +185,9 @@ fi
 LINK_FLAGS=()
 if [[ -n "$RUNTIME_LIB" ]]; then
   LINK_FLAGS+=("$RUNTIME_LIB")
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    LINK_FLAGS+=(-ldl)
+  fi
   if [[ "$(uname -s)" == "Darwin" ]]; then
     LINK_FLAGS+=(-framework Metal -framework Foundation
                  -L/opt/homebrew/opt/libomp/lib)
