@@ -1,0 +1,36 @@
+{
+  "region_id": 1,
+  "region": {
+    "kind": "indirect_update",
+    "inputs": ["index", "A"],
+    "outputs": ["A"]
+  },
+  "requirements": {
+    "memory": {
+      "bounds": "required",
+      "access_mode": "read_write"
+    },
+    "dependence": {
+      "conflict_free": "preferred",
+      "reduction": "addition",
+      "semantics": "integer_modular"
+    },
+    "numerical": {
+      "mode": "strict"
+    },
+    "effects": {
+      "unknown_calls": false
+    }
+  },
+  "evidence": {
+    "window_size": 4096,
+    "max_inspected_elements": 4096,
+    "max_certificate_bytes": 4096
+  },
+  "scheduling_policy": {
+    "minimum_parallel_iterations": 1024,
+    "fallback": "sequential",
+    "near_memory_policy": "cost_aware",
+    "near_memory_margin": 0.9
+  }
+}
