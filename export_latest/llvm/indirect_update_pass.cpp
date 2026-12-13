@@ -2045,8 +2045,41 @@ void collectFunctionRegions(llvm::Function &F,
                           "nameable\n";
           continue;
         }
+        if (deltaLoad->getType() != storeVal->getType()) {
+          // Cast gather (e.g. fpext of an i64 load into a double
+          // output): deltaBase would name a buffer whose element
+          // type differs from the contract value width, and the
+          // schema has no delta-cast field. Not exactly nameable.
+          llvm::errs() << "indirect-update: skipping region: "
+                          "delta element type differs from output "
+                          "type (cast gather)\n";
+          continue;
+        }
         deltaKind = "array";
         deltaBase = baseName(gep->getOperand(0), "B", F);
+      }
+
+      if (fpRelaxed && deltaKind == "work") {
+        if (auto *fc = llvm::dyn_cast<llvm::ConstantFP>(
+                stripCasts(deltaOperand))) {
+          // FP constant delta: encode the IEEE bit pattern as
+          // the integer constant. The runtime parser recovers it
+          // via int64 -> uint64 and reinterprets at value width,
+          // so sl_iteration_delta yields the exact constant.
+          deltaKind = "constant";
+          deltaConstant = static_cast<long long>(
+              fc->getValueAPF().bitcastToAPInt().getZExtValue());
+        }
+      }
+      if (fpRelaxed && deltaKind == "work") {
+        // Remaining FP work-shaped deltas (IV casts, FP arithmetic
+        // on loads) cannot be reproduced by the runtime: its work
+        // delta is integer (i+1)*scale bits, reinterpreted FP
+        // would be denormal garbage. Refuse rather than emit a
+        // contract the executor would silently misexecute.
+        llvm::errs() << "indirect-update: skipping region: "
+                        "FP work-shaped delta not representable\n";
+        continue;
       }
 
       // Masked detection: the store's block is dominated by a

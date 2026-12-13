@@ -79,9 +79,13 @@ and recognise patterns after upstream transforms.
 ## S4. Coverage expansion (per family, corpus-gated)
 
 Order by expected real-code prevalence:
-1. **FP recognition** (F2.4): `fadd`/`fmul` RMW patterns emit
+1. **FP recognition** (F2.4): `fadd` RMW patterns emit
    relaxed-FP contracts → SEG-CERT executor reachable from
-   real code (today: hand-built requests only).
+   real code. Status 2026-12-13: float/double array+constant
+   deltas exact (`fp_indirect_add`, `fp_gather_double`,
+   `fp_const`); work-shaped/cast/sub/mul/overwrite FP shapes
+   measured and refused (see FULL_COMPILER_PLAN P3.1).
+   MLIR-side FP remains future work.
 2. **Stencil generality**: distance vectors beyond ±1 cells
    (general affine offsets), dynamic-width flattened form.
 3. **MLIR linalg/tensor patterns** (F3.6).

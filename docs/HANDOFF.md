@@ -609,6 +609,19 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   scf/affine loops left to the loop walkers). Corpus
   `mlir/tests/linalg_indirect.mlir`; MLIR suites green on LLVM
   18 and 20.1.8.
+- FP generality increment (2026-12-13): probes of 9 shapes.
+  Recognised exactly now: double gather (`fp_gather_double`)
+  and FP constant delta (`fp_const`, IEEE bits encoded as the
+  integer delta constant; runtime parser `get<int64_t>` ->
+  uint64 recovers the bits). Fixed two false emissions: FP
+  constants were emitted as work deltas and cast gathers
+  (fpext/fptoui) as wrong-typed array deltas — both now
+  refused (`fp_work`, `fp_mixed_in`, `fp_mixed_out` negatives),
+  as are FP sub/mul/overwrite (`fp_sub`, `fp_mul`,
+  `fp_overwrite`; no certified segment semantics, no
+  multiplication in the schema enum). Compiler suite green
+  (55 PASS), indirect parity 100%. MLIR FP side still refused
+  (matcher is i64-only) — future work.
 - Container-indirect assessment (2026-12-13): probes measured —
   field-pointer and fixed member-array forms refused by the
   alias policy (both bases resolve to the container root);

@@ -94,8 +94,18 @@ Tasks:
 
 ### P3 — Coverage expansion (S4, corpus-gated per family)
 Order by prevalence × evidence tractability:
-1. FP recognition generality (fadd/fmul RMW — largely done; add
-   mixed int/fp and gather-double shapes).
+1. FP recognition generality. Status 2026-12-13: FAdd RMW at
+   float/double with array and constant deltas recognised
+   exactly (corpora `fp_indirect_add`, `fp_gather_double`,
+   `fp_const` — FP constant encoded as IEEE bits in the integer
+   delta constant, recovered by the runtime parser). Measured
+   and refused as not exactly representable: FP work-shaped
+   deltas (`fp_work`, runtime work delta is integer bits),
+   cast gathers int<->fp (`fp_mixed_in/out`, no delta-cast
+   schema field), FP subtraction/multiplication/overwrite
+   (`fp_sub/mul/overwrite`, no certified segment semantics;
+   schema reduction enum has no multiplication). MLIR-side FP
+   recognition remains future work.
 2. Stencil generality: distance vectors beyond ±1 cells (general
    affine offsets), flattened-dynamic width (runtime sqrt inference
    exists for nested-GEP form). Status 2026-12-13: 1-D uniform-

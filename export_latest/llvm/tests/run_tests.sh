@@ -234,7 +234,7 @@ check_wavefront_negative() {
 }
 
 check_fp_positive() {
-  local name="$1" expect_index="$2"
+  local name="$1" expect_index="$2" expect_bits="${3:-32}" expect_extra="${4:-}"
   local out="$TMP/$name.json"
   rm -f "$out"
   if ! run_pass "$HERE/positive/$(basename $name).cpp" "$out"; then
@@ -244,7 +244,8 @@ check_fp_positive() {
   grep -q '"kind": "indirect_update"' "$out" || ok=0
   grep -q '"semantics": "floating_point_relaxed"' "$out" || ok=0
   grep -q '"mode": "relaxed"' "$out" || ok=0
-  grep -q '"value_width_bits": 32' "$out" || ok=0
+  grep -q "\"value_width_bits\": $expect_bits" "$out" || ok=0
+  if [[ -n "$expect_extra" ]]; then grep -q "$expect_extra" "$out" || ok=0; fi
   grep -q "\"$expect_index\"" "$out" || ok=0
   if [[ $ok -eq 1 ]]; then echo "PASS: $name"; else
     echo "FAIL: $name (FP contract fields incorrect)"; cat "$out"; failures=$((failures+1)); fi
@@ -252,6 +253,8 @@ check_fp_positive() {
 
 check_positive indirect_add index
 check_fp_positive fp_indirect_add idx
+check_fp_positive fp_gather_double idx 64
+check_fp_positive fp_const idx 64 '"constant": 4609434218613702656'
 check_wavefront wavefront_gs2 '"width": 64'
 check_wavefront wavefront_gs '"width": 64'
 check_wavefront wavefront_dynflat '"width": "dynamic"'
@@ -375,6 +378,12 @@ check_negative_none container_field_ptr
 check_negative_none container_member_array
 check_negative_none container_vector_op
 check_negative_none container_two_fields
+check_negative_none fp_work
+check_negative_none fp_mixed_in
+check_negative_none fp_mixed_out
+check_negative_none fp_sub
+check_negative_none fp_mul
+check_negative_none fp_overwrite
 
 # V7.0 embedded-metadata parity (LLVM side): the pass output module
 # (not -disable-output) must carry the __semantic_leases_region_1
