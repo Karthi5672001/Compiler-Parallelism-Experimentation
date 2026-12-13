@@ -1276,9 +1276,9 @@ std::string nvptx_backend_description();
 // run_metal_fp_reproducible): fixed association via segmented tree
 // rounds, bitwise reproducible and oracle-equal. Availability
 // failures prefix `why` with "NVPTX backend unavailable".
-bool run_nvptx_fp_reproducible(const std::vector<int>& index,
-                               const std::vector<float>& initial,
-                               std::vector<float>& result,
+bool run_nvptx_fp_reproducible(const int* index_data,
+                               std::size_t index_count,
+                               float* output_data, std::size_t output_size,
                                int work_scale, std::string& why);
 // Stage-15 FP executor slot on NVPTX (parity with
 // make_metal_fp_backend): synchronous wrapper over

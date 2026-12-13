@@ -2707,10 +2707,11 @@ int run_nvptx_fp_repro(long long N) {
                            a.size() * sizeof(float)) == 0;
     };
 
-    std::vector<float> repro_result;
+    std::vector<float> repro_result = initial;
     std::string why;
-    const bool repro_ok =
-        run_nvptx_fp_reproducible(index, initial, repro_result, 1, why);
+    const bool repro_ok = run_nvptx_fp_reproducible(
+        index.data(), index.size(), repro_result.data(), repro_result.size(),
+        1, why);
     if (!repro_ok) {
         if (why.rfind("NVPTX backend unavailable", 0) == 0) {
             std::cout << "SKIP: " << why << "\n";
@@ -2723,8 +2724,10 @@ int run_nvptx_fp_repro(long long N) {
     bool repro_identical = true;
     bool repro_matches_oracle = bitwise_equal(repro_result, oracle);
     for (int run = 0; run < 2; ++run) {
-        std::vector<float> again;
-        if (!run_nvptx_fp_reproducible(index, initial, again, 1, why) ||
+        std::vector<float> again = initial;
+        if (!run_nvptx_fp_reproducible(index.data(), index.size(),
+                                       again.data(), again.size(), 1,
+                                       why) ||
             !bitwise_equal(again, repro_result)) {
             repro_identical = false;
         }

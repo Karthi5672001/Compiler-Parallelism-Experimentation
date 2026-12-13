@@ -795,6 +795,9 @@ struct RegionInfo {
   long long indexBaseOffsetElems = 0;
   long long outputBaseOffsetElems = 0;
   bool containerForm = false;
+  // Schema v2 ranked destinations: flat = row*rowStride + idx
+  // with row = iter/tripCount (inner trip). 0 = legacy flat.
+  long long rowStrideElems = 0;
   // Stage-15 broadening: reduction op + delta source + masking.
   std::string reduction = "addition";
   std::string deltaKind = "work";  // work | constant | array
@@ -847,6 +850,9 @@ std::string regionHash(const RegionInfo &info) {
                (info.containerForm
                     ? "|coff=" + std::to_string(info.indexBaseOffsetElems) +
                           ":" + std::to_string(info.outputBaseOffsetElems)
+                    : "") +
+               (info.rowStrideElems > 0
+                    ? "|ranked=" + std::to_string(info.rowStrideElems)
                     : "") +
                "|mem=" + [&]() {
                  std::string m;
@@ -939,6 +945,10 @@ std::string requirementsJson(int regionId, const RegionInfo &info) {
            std::to_string(info.indexBaseOffsetElems) +
            ",\n      \"output_base_offset_elems\": " +
            std::to_string(info.outputBaseOffsetElems);
+  }
+  if (info.rowStrideElems > 0) {
+    out += ",\n      \"row_stride_elems\": " +
+           std::to_string(info.rowStrideElems);
   }
   if (info.deltaKind == "array") {
     // Plan E: density compaction request for array-delta regions
@@ -2293,6 +2303,77 @@ void computeMemoryClasses(llvm::Function &F, RegionInfo &info) {
   }
 }
 
+// Schema v2 ranked destinations (LLVM side): recognise the
+// nested shape
+//   for i: for j: A[i*C + idx[j]] <op>= delta
+// i.e. the output GEP index is `outerIV*C + indexLoad` (either
+// add operand order), the index load subscripts by the plain
+// inner IV, and C > 0 is a constant. Emits row_stride_elems=C
+// with trip_count = inner trip; the runtime materialises
+// flat[k] = (k/trip)*C + idx[k] (pipeline.cpp). A store whose
+// index matches the ranked pattern structurally but fails a
+// validation check is Refused (never falls through to the flat
+// matcher, which would emit a wrong-model flat contract).
+enum RankedVerdict { RankedNotApplicable, RankedOK, RankedRefused };
+
+bool rankedIsIV(llvm::Value *v, llvm::Loop *L, llvm::ScalarEvolution &SE) {
+  llvm::AllocaInst *alloca = loopIVAlloca(L);
+  for (llvm::Value *cand : waveIVCandidates(L, SE)) {
+    if (waveIsIV(v, cand, alloca)) return true;
+  }
+  return false;
+}
+
+RankedVerdict detectRanked(llvm::Value *indexOperand, llvm::Loop *inner,
+                           llvm::Loop *outer, llvm::ScalarEvolution &SE,
+                           llvm::LoadInst *&loadOut, long long &strideOut) {
+  llvm::Value *v = stripCasts(indexOperand);
+  auto *add = llvm::dyn_cast<llvm::BinaryOperator>(v);
+  if (!add || add->getOpcode() != llvm::Instruction::Add) {
+    return RankedNotApplicable;
+  }
+  for (int side = 0; side < 2; ++side) {
+    const int other = 1 - side;
+    llvm::LoadInst *load = findIndexLoad(add->getOperand(side));
+    if (!load ||
+        !(load->getType()->isIntegerTy(32) ||
+          load->getType()->isIntegerTy(64))) {
+      continue;
+    }
+    auto *mul = llvm::dyn_cast<llvm::BinaryOperator>(
+        stripCasts(add->getOperand(other)));
+    if (!mul || mul->getOpcode() != llvm::Instruction::Mul) {
+      continue;
+    }
+    for (int cs = 0; cs < 2; ++cs) {
+      auto *ci = llvm::dyn_cast<llvm::ConstantInt>(
+          stripCasts(mul->getOperand(cs)));
+      if (!ci || ci->getSExtValue() <= 0) {
+        continue;
+      }
+      if (!rankedIsIV(mul->getOperand(1 - cs), outer, SE)) {
+        continue;
+      }
+      // Structural match: validate the load subscripts by the
+      // plain inner IV (scale 1, offset 0 only).
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+          stripCasts(load->getPointerOperand()));
+      if (!gep || gep->getNumOperands() < 2) {
+        return RankedRefused;
+      }
+      llvm::Value *gepIdx =
+          gep->getOperand(gep->getNumOperands() - 1);
+      if (!rankedIsIV(gepIdx, inner, SE)) {
+        return RankedRefused;
+      }
+      loadOut = load;
+      strideOut = ci->getSExtValue();
+      return RankedOK;
+    }
+  }
+  return RankedNotApplicable;
+}
+
 void collectFunctionRegions(llvm::Function &F,
                             llvm::FunctionAnalysisManager &FAM,
                             std::vector<RegionInfo> &regions) {
@@ -2482,8 +2563,32 @@ void collectFunctionRegions(llvm::Function &F,
       }
       // V5.9: trace the index expression (not just a bare load)
       // back to an array-element load.
-      auto *indexLoad = findIndexLoad(
-          outGep->getOperand(outGep->getNumOperands() - 1));
+      llvm::Value *gepIndexOp =
+          outGep->getOperand(outGep->getNumOperands() - 1);
+      // Schema v2 ranked form first: a nested store
+      // A[row*C + idx[col]] must never be emitted as a flat
+      // region (findIndexLoad alone would find idx[col] through
+      // the add and misdescribe the destination).
+      llvm::LoadInst *indexLoad = nullptr;
+      long long rowStrideElems = 0;
+      RankedVerdict ranked = RankedNotApplicable;
+      if (llvm::Loop *outerLoop = loop->getParentLoop()) {
+        ranked = detectRanked(gepIndexOp, loop, outerLoop, SE, indexLoad,
+                              rowStrideElems);
+      }
+      if (ranked == RankedRefused) {
+        llvm::errs() << "indirect-update: skipping region: ranked "
+                        "destination shape not exactly recognisable\n";
+        continue;
+      }
+      if (ranked == RankedOK && tripCount <= 0) {
+        llvm::errs() << "indirect-update: skipping region: ranked "
+                        "destination with unknown inner trip count\n";
+        continue;
+      }
+      if (ranked == RankedNotApplicable) {
+        indexLoad = findIndexLoad(gepIndexOp);
+      }
       // V5.4: accept 32-bit and 64-bit index loads.
       if (!indexLoad ||
           !(indexLoad->getType()->isIntegerTy(32) ||
@@ -2673,6 +2778,7 @@ void collectFunctionRegions(llvm::Function &F,
       info.containerForm = containerForm;
       info.indexBaseOffsetElems = idxOffElems;
       info.outputBaseOffsetElems = outOffElems;
+      info.rowStrideElems = rowStrideElems;
       info.reduction = reduction;
       info.deltaKind = deltaKind;
       info.deltaConstant = deltaConstant;
@@ -3010,6 +3116,10 @@ struct IndirectUpdateModulePass
       }
       for (auto &info : regions) {
         if (!info.function) continue;
+        // A1 automation dispatches a flat index stream; ranked
+        // regions stay annotation-only (runtime materialises
+        // the ranked stream for contract-driven execution).
+        if (info.rowStrideElems > 0) continue;
         llvm::DominatorTree &DT =
             FAM.getResult<llvm::DominatorTreeAnalysis>(*info.function);
         llvm::LoopInfo &LI =

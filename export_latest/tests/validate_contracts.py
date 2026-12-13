@@ -49,10 +49,14 @@ REGION_KEYS = {
 INDEX_KEYS = {"kind", "iv", "form", "scale", "offset"}
 
 REQUIREMENT_KEYS = {"memory", "dependence", "numerical", "effects"}
-MEMORY_KEYS = {"bounds", "access_mode", "index_output_alias"}
+MEMORY_KEYS = {"bounds", "access_mode", "index_output_alias", "memory_classes"}
 DEPENDENCE_KEYS = {"conflict_free", "reduction", "semantics", "overflow",
+                   "delta", "value_width_bits", "saturating", "masked",
+                   "density", "wavefront",
                    "row_stride_elems", "index_base_offset_elems",
                    "output_base_offset_elems"}
+NUMERICAL_KEYS = {"mode", "error_tolerance_rel", "error_tolerance_abs_ulps",
+                  "deterministic_cross_device", "fp_error_stream_budget"}
 OVERFLOW_KEYS = {"no_signed_wrap", "no_unsigned_wrap"}
 EVIDENCE_KEYS = {"window_size", "max_inspected_elements", "max_certificate_bytes"}
 POLICY_KEYS = {"minimum_parallel_iterations", "fallback"}
@@ -123,6 +127,16 @@ def check_requirements(req, where):
     expect(memory.get("access_mode") == "read_write", f"{where}.memory.access_mode")
     expect(memory.get("index_output_alias") in {"proved_disjoint", "required"},
            f"{where}.memory.index_output_alias")
+    if "memory_classes" in memory:
+        classes = memory["memory_classes"]
+        expect(isinstance(classes, list), f"{where}.memory.memory_classes")
+        for entry in classes:
+            check_keys(entry, {"object", "class"},
+                       f"{where}.memory.memory_classes[]")
+            check_string(entry.get("object"),
+                         f"{where}.memory.memory_classes[].object")
+            check_string(entry.get("class"),
+                         f"{where}.memory.memory_classes[].class")
 
     dep = req["dependence"]
     check_keys(dep, DEPENDENCE_KEYS, f"{where}.dependence")
@@ -141,9 +155,44 @@ def check_requirements(req, where):
     for field in OVERFLOW_KEYS:
         expect(isinstance(overflow[field], bool),
                f"{where}.dependence.overflow.{field}: expected bool")
+    if "delta" in dep:
+        delta = dep["delta"]
+        check_keys(delta, {"kind", "constant"}, f"{where}.dependence.delta")
+        check_string(delta.get("kind"), f"{where}.dependence.delta.kind")
+        if "constant" in delta:
+            check_int(delta["constant"], f"{where}.dependence.delta.constant")
+    if "value_width_bits" in dep:
+        check_int(dep["value_width_bits"], f"{where}.dependence.value_width_bits")
+        expect(dep["value_width_bits"] > 0,
+               f"{where}.dependence.value_width_bits: must be > 0")
+    for field in ("saturating", "masked"):
+        if field in dep:
+            expect(isinstance(dep[field], bool),
+                   f"{where}.dependence.{field}: expected bool")
+    if "density" in dep:
+        density = dep["density"]
+        check_keys(density, {"requested", "theta"}, f"{where}.dependence.density")
+        expect(isinstance(density.get("requested"), bool),
+               f"{where}.dependence.density.requested: expected bool")
+    if "wavefront" in dep:
+        wave = dep["wavefront"]
+        check_keys(wave, {"requested", "width", "min_distance"},
+                   f"{where}.dependence.wavefront")
+        expect(isinstance(wave.get("requested"), bool),
+               f"{where}.dependence.wavefront.requested: expected bool")
 
     numerical = req["numerical"]
-    check_keys(numerical, {"mode"}, f"{where}.numerical")
+    check_keys(numerical, NUMERICAL_KEYS, f"{where}.numerical")
+    for field in ("error_tolerance_rel", "error_tolerance_abs_ulps"):
+        if field in numerical:
+            val = numerical[field]
+            expect(isinstance(val, (int, float)) and not isinstance(val, bool),
+                   f"{where}.numerical.{field}: expected number")
+            expect(val >= 0, f"{where}.numerical.{field}: must be >= 0")
+    for field in ("deterministic_cross_device", "fp_error_stream_budget"):
+        if field in numerical:
+            expect(isinstance(numerical[field], bool),
+                   f"{where}.numerical.{field}: expected bool")
     expect(numerical.get("mode") == "strict", f"{where}.numerical.mode")
 
     effects = req["effects"]

@@ -873,6 +873,31 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   C-API `sl_run_fp_workload_ex/_inplace` (dispatcher-pattern
   relaxed post-load, contract tolerances with 1e-4/4ulp
   defaults, persistent per-context credit; stage-6 test green).
+- FP span-native NVPTX submits (2026-12-13): `run_nvptx_fp_plan`
+  and `run_nvptx_fp_reproducible` now take caller spans and
+  operate in place on the output buffer (no host temp copies of
+  index/output at the submit layer; CPU backend was already
+  span-native). Metal submit unchanged (no local toolchain;
+  its copies feed GPU buffers inherently). Executor 159 +
+  NVPTX 66 PASS (WSL2/RTX 5090).
+- LLVM ranked emission (schema v2, 2026-12-13): the LLVM pass
+  now recognises nested `A[i*C + idx[j]]` stores and emits
+  `row_stride_elems=C` with inner `trip_count`, matching the
+  MLIR ranked form (runtime materialisation unchanged).
+  Structurally-ranked-but-unprovable shapes (dynamic inner
+  trip, scaled inner subscript) are refused outright — never
+  emitted as wrong-model flat regions. Corpus
+  `ranked_indirect` + negatives `ranked_dynamic_trip`,
+  `ranked_bad_inner`; ranked regions excluded from A1
+  automation (annotation-only). Scalar `-O2` standalone IR
+  still refuses (base-chase exactness), PipelineStartEP is the
+  supported path. Also fixed pre-existing validator/schema
+  drift: `validate_contracts.py` and the JSON schema now admit
+  the emitted additive fields (`memory_classes`, `delta`,
+  `value_width_bits`, `saturating`/`masked`, `density`,
+  `wavefront`, numerical tolerance keys) with shape checks;
+  contract-shape gate green incl. ranked emission (the gate
+  was failing on `memory_classes` before this fix).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

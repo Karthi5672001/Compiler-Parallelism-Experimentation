@@ -3771,28 +3771,31 @@ std::string nvptx_backend_description() {
 // gathered into (destination, iteration) order and reduced by
 // fixed-shape pairwise tree rounds on device, so the association --
 // and every rounded result -- depends only on segment lengths.
-bool run_nvptx_fp_reproducible(const std::vector<int>& index,
-                               const std::vector<float>& initial,
-                               std::vector<float>& result, int work_scale,
-                               std::string& why) {
-    if (initial.empty()) {
+bool run_nvptx_fp_reproducible(const int* index_data,
+                               std::size_t index_count,
+                               float* output_data, std::size_t output_size,
+                               int work_scale, std::string& why) {
+    // Span-native, in place: reads the touched output slice from
+    // output_data and writes updated values back to the same
+    // buffer (no host-side temp copies).
+    if (!output_data || output_size == 0) {
         why = "FP reproducible run has an empty output buffer";
         return false;
     }
-    result = initial;
-    if (index.empty()) {
+    if (index_count == 0) {
         why.clear();
         return true;
     }
-    if (index.size() > 0xffffffffULL) {
+    if (index_count > 0xffffffffULL) {
         why = "FP reproducible run exceeds the 32-bit dispatch limit";
         return false;
     }
-    long long dest_min = static_cast<long long>(initial.size());
+    long long dest_min = static_cast<long long>(output_size);
     long long dest_max = -1;
-    for (int dest : index) {
+    for (std::size_t i = 0; i < index_count; ++i) {
+        const int dest = index_data[i];
         if (dest < 0 ||
-            dest >= static_cast<long long>(initial.size())) {
+            dest >= static_cast<long long>(output_size)) {
             why = "FP reproducible destination outside the output";
             return false;
         }
@@ -3804,10 +3807,10 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
     // Canonical order: sort (destination, iteration) pairs so each
     // destination's slice is summed in iteration order.
     std::vector<std::pair<std::uint64_t, std::uint32_t>> pairs;
-    pairs.reserve(index.size());
-    for (std::size_t i = 0; i < index.size(); ++i) {
+    pairs.reserve(index_count);
+    for (std::size_t i = 0; i < index_count; ++i) {
         pairs.emplace_back(
-            static_cast<std::uint64_t>(index[i] - dest_min),
+            static_cast<std::uint64_t>(index_data[i] - dest_min),
             static_cast<std::uint32_t>(i));
     }
     std::sort(pairs.begin(), pairs.end());
@@ -3971,7 +3974,7 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
                                   args, nullptr);
     };
 
-    const std::size_t count = index.size();
+    const std::size_t count = index_count;
     CUdeviceptr d_partials = 0, d_order = 0, d_keys = 0, d_starts = 0,
                 d_output = 0, d_sorted_a = 0, d_sorted_b = 0, d_seg_of = 0,
                 d_pos = 0, d_lens = 0;
@@ -4019,7 +4022,7 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
                     seg_lens.size() * sizeof(std::uint32_t));
     }
     if (r == kCudaSuccess) {
-        r = copy_in(d_output, initial.data() + dest_min,
+        r = copy_in(d_output, output_data + dest_min,
                     static_cast<std::size_t>(span) * sizeof(float));
     }
     if (r != kCudaSuccess) {
@@ -4064,11 +4067,11 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
     }
 
     if (use_managed) {
-        std::memcpy(result.data() + dest_min,
+        std::memcpy(output_data + dest_min,
                     reinterpret_cast<const void*>(d_output),
                     static_cast<std::size_t>(span) * sizeof(float));
     } else {
-        r = api.cuMemcpyDtoH(result.data() + dest_min, d_output,
+        r = api.cuMemcpyDtoH(output_data + dest_min, d_output,
                               static_cast<std::size_t>(span) * sizeof(float));
         if (r != kCudaSuccess) {
             return fail("NVPTX FP copy-out failed: " + api.error_string(r));
@@ -4086,10 +4089,10 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
 // where the mode is implemented here (all modes are).
 bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
                        long long end, int work_scale,
-                       const FpSegmentPlan& plan,
-                       const std::vector<float>& initial,
-                       std::vector<float>& result, std::string& why) {
-    if (initial.empty()) {
+                       const FpSegmentPlan& plan, float* output_data,
+                       std::size_t output_size, std::string& why) {
+    // Span-native, in place (see run_nvptx_fp_reproducible).
+    if (!output_data || output_size == 0) {
         why = "NVPTX FP plan run has an empty output buffer";
         return false;
     }
@@ -4098,7 +4101,6 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
         why = "malformed FP segment plan";
         return false;
     }
-    result = initial;
     if (plan.seg_dest.empty()) {
         why.clear();
         return true;
@@ -4108,10 +4110,10 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
         why = "NVPTX FP plan delta range out of bounds";
         return false;
     }
-    long long dest_min = static_cast<long long>(initial.size());
+    long long dest_min = static_cast<long long>(output_size);
     long long dest_max = -1;
     for (int d : plan.seg_dest) {
-        if (d < 0 || d >= static_cast<long long>(initial.size())) {
+        if (d < 0 || d >= static_cast<long long>(output_size)) {
             why = "NVPTX FP plan destination outside the output";
             return false;
         }
@@ -4293,7 +4295,7 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
                     plan.seg_dest.size() * sizeof(int));
     }
     if (r == kCudaSuccess) {
-        r = copy_in(d_output, initial.data() + dest_min,
+        r = copy_in(d_output, output_data + dest_min,
                     static_cast<std::size_t>(span) * sizeof(float));
     }
     if (r != kCudaSuccess) {
@@ -4323,11 +4325,11 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
                     api.error_string(r));
     }
     if (use_managed) {
-        std::memcpy(result.data() + dest_min,
+        std::memcpy(output_data + dest_min,
                     reinterpret_cast<const void*>(d_output),
                     static_cast<std::size_t>(span) * sizeof(float));
     } else {
-        r = api.cuMemcpyDtoH(result.data() + dest_min, d_output,
+        r = api.cuMemcpyDtoH(output_data + dest_min, d_output,
                              static_cast<std::size_t>(span) * sizeof(float));
         if (r != kCudaSuccess) {
             return fail("NVPTX FP plan copy-out failed: " +
@@ -4385,46 +4387,25 @@ public:
             // Certified segment-plan execution (Plan D): per-segment
             // mode kernels on GPU, bitwise-equal to the CPU plan
             // execution (tested). Caller deltas are honoured.
-            std::vector<float> result;
-            std::vector<float> out_vec(request.output.data,
-                                       request.output.data + request.output.size);
             if (!run_nvptx_fp_plan(request.deltas, request.begin,
                                    request.end,
                                    request.requirements->work_scale,
-                                   *request.plan, out_vec, result,
-                                   why)) {
+                                   *request.plan, request.output.data,
+                                   request.output.size, why)) {
                 token.state = ExecutionCompletion::Failed;
                 return false;
             }
-            if (result.size() != request.output.size) {
-                why = "NVPTX FP plan result size mismatch";
-                token.state = ExecutionCompletion::Failed;
-                return false;
-            }
-            std::memcpy(request.output.data, result.data(),
-                        result.size() * sizeof(float));
             token.state = ExecutionCompletion::Completed;
             return true;
         }
-        std::vector<int> subindex(
-            request.index.data + static_cast<std::size_t>(request.begin),
-            request.index.data + static_cast<std::size_t>(request.end));
-        std::vector<float> result;
-        std::vector<float> out_vec(request.output.data,
-                                   request.output.data + request.output.size);
-        if (!run_nvptx_fp_reproducible(subindex, out_vec, result,
-                                       request.requirements->work_scale,
-                                       why)) {
+        if (!run_nvptx_fp_reproducible(
+                request.index.data + static_cast<std::size_t>(request.begin),
+                static_cast<std::size_t>(request.end - request.begin),
+                request.output.data, request.output.size,
+                request.requirements->work_scale, why)) {
             token.state = ExecutionCompletion::Failed;
             return false;
         }
-        if (result.size() != request.output.size) {
-            why = "NVPTX FP repro result size mismatch";
-            token.state = ExecutionCompletion::Failed;
-            return false;
-        }
-        std::memcpy(request.output.data, result.data(),
-                    result.size() * sizeof(float));
         token.state = ExecutionCompletion::Completed;
         return true;
     }
@@ -4483,10 +4464,8 @@ bool query_nvptx_backend_stats(ExecutionBackend*, NvptxBackendStats&) {
     return false;
 }
 
-bool run_nvptx_fp_reproducible(const std::vector<int>&,
-                               const std::vector<float>&,
-                               std::vector<float>&, int,
-                               std::string& why) {
+bool run_nvptx_fp_reproducible(const int*, std::size_t, float*,
+                               std::size_t, int, std::string& why) {
     why = "NVPTX backend unavailable: requires Linux with libcuda "
           "(run on Linux, WSL2, or a GPU-enabled Docker container)";
     return false;

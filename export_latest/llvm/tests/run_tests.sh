@@ -424,6 +424,9 @@ check_negative_none container_field_ptr
 check_positive container_member_array c '"proved_disjoint"' '"index_base_offset_elems": 2048'
 check_positive container_two_fields in '"output_base_offset_elems": 0' '"index_base_offset_elems": 2'
 check_negative_none container_vector_op
+check_positive ranked_indirect A '"row_stride_elems": 64' '"trip_count": 64'
+check_negative_none ranked_dynamic_trip
+check_negative_none ranked_bad_inner
 check_negative_none fp_work
 check_negative_none fp_mixed_in
 check_negative_none fp_mixed_out

@@ -806,14 +806,15 @@ void test_fp_reproducible() {
                            a.size() * sizeof(float)) == 0;
     };
 
-    std::vector<float> result, again;
+    std::vector<float> result = initial, again = initial;
     std::string why;
-    const bool ok = run_nvptx_fp_reproducible(index, initial, result, 1, why);
+    const bool ok = run_nvptx_fp_reproducible(
+        index.data(), index.size(), result.data(), result.size(), 1, why);
     check(ok, "NVPTX FP reproducible run succeeds (" + why + ")");
     check(ok && bitwise_equal(result, oracle),
           "NVPTX FP result bitwise equals the tree oracle");
-    const bool ok2 =
-        run_nvptx_fp_reproducible(index, initial, again, 1, why);
+    const bool ok2 = run_nvptx_fp_reproducible(
+        index.data(), index.size(), again.data(), again.size(), 1, why);
     check(ok2 && bitwise_equal(again, result),
           "NVPTX FP result is bitwise reproducible across runs");
 }

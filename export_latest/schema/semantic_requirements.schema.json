@@ -385,6 +385,30 @@
               "type": "integer",
               "minimum": 0,
               "description": "Schema v2 additive: byte offset of the output buffer from its named root, in output-element units (container fields)."
+            },
+            "density": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requested": {"type": "boolean"},
+                "theta": {"type": "number"}
+              },
+              "description": "Plan E: density-compaction request for array-delta regions."
+            },
+            "wavefront": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requested": {"type": "boolean"},
+                "width": {
+                  "anyOf": [
+                    {"type": "integer", "minimum": -1},
+                    {"const": "dynamic"}
+                  ]
+                },
+                "min_distance": {"type": "integer"}
+              },
+              "description": "Plan B DISTANCE: wavefront dependence contract."
             }
           }
         },
@@ -400,6 +424,23 @@
               "enum": [
                 "strict"
               ]
+            },
+            "error_tolerance_rel": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Plan D SEG-CERT: relative FP error tolerance (absent = legacy uncertified)."
+            },
+            "error_tolerance_abs_ulps": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Plan D SEG-CERT: absolute tolerance in float32 ulps of segment scale."
+            },
+            "deterministic_cross_device": {
+              "type": "boolean"
+            },
+            "fp_error_stream_budget": {
+              "type": "boolean",
+              "description": "Plan D stream budget: unused tolerance carries over as per-destination credit."
             }
           }
         },

@@ -56,6 +56,8 @@ make_llvm empty "$LLVM_DIR/tests/negative/direct_index.cpp" \
   "$TMP/llvm_empty.json" || failure=1
 make_llvm multi "$LLVM_DIR/tests/positive/multi_region.cpp" \
   "$TMP/llvm_multi.json" || failure=1
+make_llvm ranked "$LLVM_DIR/tests/positive/ranked_indirect.cpp" \
+  "$TMP/llvm_ranked.json" || failure=1
 make_mlir direct "$ROOT/mlir/tests/indirect_update.mlir" \
   "$TMP/mlir_direct.json" || failure=1
 make_mlir empty "$ROOT/mlir/tests/direct_index.mlir" \
@@ -66,6 +68,7 @@ make_mlir multi "$ROOT/mlir/tests/multi_function.mlir" \
 if [[ $failure -eq 0 ]]; then
   python3 "$VALIDATE" \
     "$TMP/llvm_direct.json" "$TMP/llvm_empty.json" "$TMP/llvm_multi.json" \
+    "$TMP/llvm_ranked.json" \
     "$TMP/mlir_direct.json" "$TMP/mlir_empty.json" "$TMP/mlir_multi.json" \
     || failure=1
 fi
