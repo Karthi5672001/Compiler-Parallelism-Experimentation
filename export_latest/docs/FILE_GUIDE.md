@@ -34,6 +34,7 @@ Companion to `FEATURE_SUMMARY.md` (features) and `docs/features/`
 | `adversarial.cpp` (519) | Forgery suite | Forged certificates, stale/revoked leases, weakened-permission attempts | Security posture is tested, not asserted |
 | `fuzz.cpp` (246) | Differential fuzzer | Random small regions vs brute-force oracle (certificates, permissions) | Oracle-comparison fuzzing catches evaluator/validator divergence |
 | `formal_model.cpp` (691) | Exhaustive model checker | Abstract lease state machine (692 states; 9-state deadline/cancel model), invariant checking | Mechanised evidence that lifecycle rules hold for all interleavings, not just tested ones |
+| `profile_timers.hpp` | Header-only timers | Env-gated (`SL_PROFILE=1`) accumulators for lease/backend/executor and pipeline stages | P4 overhead attribution evidence; zero-cost when disabled, never policy |
 
 ## Build files (`semantic-leases-v5_16/`)
 
@@ -97,6 +98,7 @@ Companion to `FEATURE_SUMMARY.md` (features) and `docs/features/`
 | `RESULTS_2026-12-12.md` | Test artifact | Fresh suite outputs for the current state | Evidence snapshot, regenerable |
 | `FOCUS_SIX.md`, `IMPLEMENTATION_OUTLOOK.md`, `TEST_SUITE_PLAN.md` | Focus docs | Active-set sequencing, readiness, test architecture | Keeps current priorities explicit vs parked plans |
 | `TECHNICAL_REPORT.md` | Long-form report | Methodology/results of the original programme | Archival record; summaries point here for depth |
+| `THREAT_MODEL.md` | Security model | Assets, adversary, mitigations T1–T12, key custody, verification matrix | Security claims and residual risks stated explicitly, each tied to enforcement/tests |
 | `WINDOWS.md` | Platform guide | WSL2 setup + continuing development | Windows path is a supported, documented route |
 | `CUDA_BACKEND_NOTES.md` | Constraints note | Why CUDA is deferred (no hardware/toolkit) | Prevents repeated rediscovery of blocked work |
 | `FILES_NEEDED.md` + `pc_transfer/MANIFEST.md` | Transfer docs | What the PC needs, what exists only there, handover steps | Two-machine continuity without git history |

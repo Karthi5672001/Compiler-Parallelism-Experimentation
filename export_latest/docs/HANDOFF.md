@@ -642,6 +642,18 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   Gate verdict: met at gate workload on x86_64 (total below
   plain sequential), missed at benefit-demo scale — documented
   in PERFORMANCE_ANALYSIS §4 / FULL_COMPILER_PLAN P4.
+- Threat model + mechanisation scoping (2026-12-13):
+  `docs/THREAT_MODEL.md` written (T1–T12: forged contract/cert,
+  tamper, replay, TOCTOU, lifecycle abuse, numeric forgery,
+  resource exhaustion, backend injection; key custody; residual
+  risks stated). `docs/plans/MECHANISATION_SCOPING.md` scopes
+  WP0–WP4 from the current exhaustive models (692-state FSM /
+  144-state lifecycle / deadline-cancel / plan cross-check,
+  weakened variants rejected): WP0 implemented — `--formal-model`
+  now runs in `make gate` and CTest (`formal` target/test, gate
+  re-verified green in Docker). WP1 projection+audit, WP2 CBMC,
+  WP3 drift gate, WP4 optional Lean statement remain scoped,
+  not implemented. gem5 explicitly deferred.
 - Cross-platform re-verification + release + nightly
   (2026-12-13): P4 runtime changes rebuilt and gate-green on
   WSL2 (`make gate`) and MSYS2 Windows (fresh Ninja build +

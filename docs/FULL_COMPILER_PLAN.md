@@ -180,11 +180,21 @@ Tasks:
   no determinism claim without memcmp numbers in HANDOFF.
 
 ### P6 — Trust & evidence hardening (S6 done; S8 remainder)
-- Threat-model document (forged contract/descriptor ⇒ degrade to
-  sequential only) + key-custody UX (provision `pc2026`-style kids;
-  never commit keys).
+- Threat-model document: **DONE 2026-12-13**
+  (`docs/THREAT_MODEL.md`: forged contract ⇒ degrade to sequential
+  only; T1–T12 mitigations with enforcement points; key custody
+  via env-only per-`kid` keys, never committed).
 - Mechanised executor semantics (Coq/Lean/CBMC harness on the
-  lease lifecycle) before safety claims beyond testing.
+  lease lifecycle) before safety claims beyond testing. Scoping
+  done 2026-12-13 (`docs/plans/MECHANISATION_SCOPING.md`):
+  current exhaustive C++ models inventoried (692-state FSM,
+  144-state lifecycle, 9-state deadline/cancel, 864-case plan
+  cross-check — all weakened variants rejected); WP0 done
+  (formal model wired into `make gate` + CTest); WP1 (projection
+  spec + implementation-in-the-loop lifecycle audit) → WP2
+  (CBMC over generated C model) → WP3 (drift gate) → WP4
+  (optional Lean executor-equivalence statement) scoped with
+  estimates.
 - Mutation fuzz at 10^6 tier nightly: **DONE 2026-12-13**
   (`.github/workflows/nightly-mutation.yml`, daily 03:17 UTC +
   manual dispatch with trial override; deterministic seed;

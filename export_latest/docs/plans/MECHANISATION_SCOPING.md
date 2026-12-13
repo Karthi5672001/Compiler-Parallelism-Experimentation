@@ -1,0 +1,177 @@
+# Mechanisation Scoping — lease lifecycle semantics (P6)
+
+Status: 2026-12-13 (scoping; no production semantics changed).
+Companion: `docs/THREAT_MODEL.md` §4 T7/T8 (what is being protected),
+`docs/FULL_COMPILER_PLAN.md` P6 (exit gate: *proof/checker artifacts
+in repo + CI runs the checker*).
+
+## 1. Question
+
+How far should the lease lifecycle rules be mechanised beyond the
+current exhaustive C++ models, and what is the cheapest checker
+that (a) cannot silently drift from production `LeaseManager`, and
+(b) satisfies the P6 exit gate?
+
+## 2. Current state (measured 2026-12-13)
+
+`semantic-leases-v5_16/src/formal_model.cpp`, run via
+`contract_test --formal-model` (all counts freshly re-verified):
+
+| Sub-model | States | Transitions | Real violations | Weakened violations |
+|---|---:|---:|---:|---:|
+| Lease FSM (2 leases, generation/revocation/use) | 692 | 2,010 | 0 | 240 (no generation check at use) |
+| Plan safety cross-check (`verify_plan` vs spec predicate) | 864 cases, 20 accepted | — | 0 | 20 (no alias check) |
+| Lifecycle (submit/complete/retire, 2 leases) | 144 | 408 | 0 | 178 (expiry of in-flight) |
+| Deadline/cancel (1 lease, abstract clock) | 9 | 12 | 0 | 5 (submit-after-deadline, cancel/expire in-flight) |
+
+Invariant catalogue:
+
+- **INV1** a revoked lease is never Active again. **INV2** parallel
+  use only when every lease was Active, generation-matched, never
+  revoked at that moment. **INV3** parallel use requires
+  Atomic-or-stronger permission. **INV4** recorded use implies
+  execution completed. **INV5** a lease carrying a revocation cause
+  is Revoked. **INV6** component-failure revocation applies only to
+  component 1.
+- **INV7** Submitted ⇔ in flight. **INV8** Completed reachable only
+  from Submitted after execution. **INV9** expiry never retires a
+  Submitted lease. **INV10** retired ⇒ Completed and never
+  resubmittable.
+- **Deadline/cancel:** submit only before deadline; cancel and
+  expiry only from Issued (never in-flight).
+- **Plan safety predicate:** accepted plan ⇒ hash + window match,
+  bounds Proved, alias Proved, and (for conflict-free mode)
+  distinctness Proved.
+
+Every weakened variant is correctly rejected, so the checkers are
+known to have teeth. The plan cross-check is the strong pattern:
+it *calls the production `verify_plan`* over all enumerated
+combinations and compares against the spec predicate — drift
+between spec and implementation fails the test by construction.
+
+## 3. The gap: three of four models are uncoupled hand mirrors
+
+The lease-FSM, lifecycle, and deadline models re-implement the
+transitions by hand. Production `LeaseManager`
+(`semantic_leases.hpp`, header-implemented) exposes 16 operations
+— `issue`, `is_usable`, `submit`, `complete`, `fail`, `cancel`,
+`consume`, `expire_window`, `expire_any_component`,
+`expire_invocation_scoped`, `expire_all`, `revoke_window`,
+`revoke_stale`, `revoke_ownership_loss`,
+`revoke_component_failure`, `revoke_migration` — over orthogonal
+fields (`state`, `active`, `revoked`, `consumed`, `in_flight`,
+`scope`, `actions`, deadline, generations, hash). Concrete
+abstraction mismatches a projection must resolve (WP1 findings,
+not yet adjudicated):
+
+1. **Revocation is a flag in production, a state in the models.**
+   `revoke_stale`/`revoke_window` clear `active` on in-flight
+   leases whose `state` stays Submitted (completion remains legal);
+   the lifecycle model captures this as `LRevokedSubmitted`, the
+   FSM model treats Revoked as terminal. One projection must cover
+   both models.
+2. **`consume()` (legacy one-shot) and `expire_window` (no scope
+   check, unlike `expire_any_component`)** have no model
+   counterpart: model them, or exclude with written rationale.
+3. **`is_usable` side effects** (deadline check mutates `active`
+   and counters; `reused` counter on consumed leases) and the
+   `actions` bitmask guard have no model counterpart. The deadline
+   model abstracts the wall clock to 2 phases; soundness rests on
+   clock monotonicity, which must be stated as an assumption.
+4. **Executor-level properties are unmodelled:** completion-gated
+   retirement ordering under async backends, pipelined batch
+   submission, the ownership-lock TOCTOU discipline, and
+   FP-preflight-before-any-lease ordering. These are covered
+   behaviourally by stage-6 tests only.
+5. **`--formal-model` was not wired into `make gate`** (manual
+   invocation only) — fixed as WP0 below.
+
+Out of scope for this mechanisation: backend kernels (CPU/Metal/
+NVPTX), FP segment error bounds (empirically validated, 100k
+configs), wavefront level safety (runtime-verified per window),
+and the compiler passes' static analyses (trusted per proposal
+WP1; translation validation is a separate extension).
+
+## 4. Options assessed
+
+**A. CBMC over a table-driven C model.** Generate a small C FSM
+from a single transition specification; bounded model checking
+asserts INV1–10 + deadline invariants with weakened variants as
+negative controls. Pros: independent checker, industry-standard,
+CI-friendly (state spaces are tiny: ≤932 states; BMC depth ≈
+graph diameter). Cons: CBMC must be pinned in CI (apt `cbmc` on
+Ubuntu 24.04, or a pinned container); C model is a second
+artefact unless generated from the shared spec.
+
+**B. Lean 4 inductive semantics.** Define transitions inductively
+and prove invariants by induction. Pros: proof-grade evidence.
+Cons: weeks of effort for lifecycle alone; extraction back to C++
+is not automatic, so drift risk inverts (proof about a spec nobody
+executes); toolchain install in CI (elan) is heavy. Reserve for
+the optional executor-equivalence statement (WP4), not the
+lifecycle gate.
+
+**C. Single-source transition specification + implementation-in-the-loop
+audit (recommended first).** Write the op×guard matrix once
+(projection π from production lease fields to abstract states);
+extend the existing plan-checker pattern to the lifecycle: drive
+the real `LeaseManager` through enumerated operation sequences
+(depth-bounded, systems-size is small) and compare π-images
+against model transitions on every step. Pros: drift fails tests
+by construction; reuses proven pattern; no new toolchain. Cons:
+same-language checker (not independent evidence in the CBMC/Lean
+sense) — acceptable as the *first* gate tier.
+
+**Recommendation:** C (WP1) → A (WP2) → B only for WP4 statement
+work. This matches the proposal's own staging (checked argument
+first, mechanisation before safety claims *beyond testing*).
+
+## 5. Work packages
+
+**WP0 — wire the existing checker into the gate (done 2026-12-13).**
+`make` target `formal` runs `contract_test --formal-model`;
+added to `gate` dependencies, so CI (which runs `make gate`)
+executes it on every push.
+
+**WP1 — projection spec + lifecycle audit (est. 3–5 days).**
+Define π and the op×guard matrix for all 16 operations; adjudicate
+§3 mismatches (model `consume`/`expire_window` or exclude with
+rationale; unify revoked-flag vs revoked-state via π). Add an
+audit test beside `check_plan_implementation`: enumerate op
+sequences over a real `LeaseManager` (2 leases, both components,
+generation flip, deadline past/future via injected clock seam if
+needed — production reads `Clock::now()` in `is_usable`, so a
+test seam or clock abstraction may be required; flag as the main
+WP1 risk) and assert every observed π-transition exists in the
+model and every model transition is either reachable in production
+or explicitly marked abstract-only. Exit: audit green in `make
+gate`; mismatch list empty or documented.
+
+**WP2 — CBMC harness over generated C model (est. 1–2 weeks).**
+Generate `fsm.c` from the WP1 spec (script checked in); CBMC
+harness with nondeterministic op sequences, assertions INV1–10 +
+deadline rules, weakened variants must fail. CI job with pinned
+CBMC, timeout 10 min (expected ≪1 min at this scale). Exit:
+`make cbmc` green locally and in CI; harness + spec + generated C
+all in repo.
+
+**WP3 — drift gate (est. 1 day, after WP1/WP2).**
+CI fails if the generated C model, the C++ models, or production
+behaviour disagree: WP1 audit in `make gate` (per-push), CBMC job
+(per-push if <5 min, else nightly alongside mutation tier).
+
+**WP4 — optional research: executor equivalence statement
+(est. 2–4 weeks, Lean or Coq).** Formalise only the
+delta-application claim: under bounds authority and intra-level
+distinctness, level-ordered (and CF-parallel) application of
+(modular) deltas equals sequential application. Statement-level
+proof over abstract sequences; no production coupling. Start only
+if a thesis examinable proof artifact is required beyond WP2.
+
+## 6. Exit gate (P6)
+
+Met when: spec + audit + CBMC harness are in the repo, `make gate`
+runs the audit (WP0/WP1), and CI runs the checker (WP2/WP3).
+Current status: WP0 done; WP1–WP3 scoped above, not yet
+implemented. Threat model: `docs/THREAT_MODEL.md` (done
+2026-12-13).

@@ -179,7 +179,7 @@ $(METADATA_OBJ): $(METADATA_OPT_LL) | check-llvm
 sync-contract: $(METADATA_OPT_LL)
 	cp $(METADATA_DIR)/contract_from_llvm.json ../contract_from_llvm.json
 
-gate: contract_test sync-contract stage5 executor $(METAL_TARGET)
+gate: contract_test sync-contract stage5 executor formal $(METAL_TARGET)
 
 # Nightly tier: 100k-config SEG-CERT bound campaign (~5 s).
 campaign: contract_test
@@ -194,6 +194,11 @@ stage5: contract_test
 # V6.0 backend-independent executor and lease-lifecycle tests.
 executor: contract_test
 	./contract_test --executor-tests
+
+# Exhaustive lease-model invariant checking (INV1-10, deadline/cancel,
+# plan safety cross-check). See docs/plans/MECHANISATION_SCOPING.md.
+formal: contract_test
+	./contract_test --formal-model
 
 # V6.1 narrow Metal conflict-free backend (Apple platforms only).
 metal: contract_test
