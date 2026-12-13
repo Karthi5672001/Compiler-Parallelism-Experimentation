@@ -208,6 +208,38 @@ must now also hit the narrow legality conjunction (trip +
 index + disjointness + no cross-loads), where policy-style
 repair from reason codes has something to work against.
 
+## LLM arm via headless OpenCode (session model)
+
+`run_llm_arm.py` drives `opencode run --model <m>` in a
+dedicated archived session per workload chain (session ids
+match `^ses…`; the caller's session is never reused or
+disturbed). Default model is the session model
+(`opencode-go/muse-ember-1.1-free`), overridable via
+`--model`. Prompt carries the schema, verdict semantics,
+and history; proposals are parsed from `part.text` events
+and judged by the same confirmation-holdout rules.
+
+Wiring lessons (all diagnosed from raw output): session ids
+must match `^ses`; without explicit machine-protocol framing
+the headless agent treats prompts conversationally and asks
+clarifying questions instead of emitting JSON; refuted
+rounds must not feed back bogus speedups (executor never
+started). With verdict-semantics guidance in the prompt:
+
+| workload | outcome | rounds-to-win | holdout speedup |
+|---|---|---:|---:|
+| int_dup | win | 1 | 6.77x |
+| int_cf | win | 1 | 1.56x |
+| dual_fp | win (fused) | 1 | accepted (0.006x vs seq) |
+
+Single-sample arm (one chain per workload): the LLM beats
+policy (2 steps) and random (medians 4/3/3) on
+steps-to-first-confirmed-win here, *with full schema +
+verdict-semantics briefing* — cold-start behaviour is the
+Phase 2 smoke rounds (refuted first, accepted second).
+External-model benchmarking (other providers via `-m`)
+remains future work; the driver is model-agnostic.
+
 ## Pattern-specialised executors: prefetch experiment (2026-12-13)
 
 Lookahead prefetch added to the CPU CF scatter loops

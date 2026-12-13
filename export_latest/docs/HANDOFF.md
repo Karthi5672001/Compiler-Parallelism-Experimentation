@@ -1019,6 +1019,16 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   measurably hurt (cacheline bouncing) and was removed.
   Mechanism kept for quiet-hardware measurement; executor
   suite 165 PASS unchanged.
+- Plan P LLM arm wired (2026-12-13): `run_llm_arm.py`
+  drives headless `opencode run` (dedicated archived
+  session per workload, ^ses ids validated; session model
+  default, --model overridable). Diagnosed wiring traps:
+  conversational mis-framing without machine-protocol
+  prompt, event-nested text extraction, bogus refuted
+  speedups in feedback. With verdict-semantics guidance:
+  round-1 confirmed wins on int_dup (6.77x), int_cf (1.56x),
+  dual_fp (fused accepted) - beats policy (2 steps) and
+  random medians (4/3/3) on steps-to-win, single-sample.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
