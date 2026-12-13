@@ -38,7 +38,7 @@ jobs:
       - name: NVPTX tests SKIP cleanly without a GPU
         run: ./semantic-leases-v5_16/contract_test --nvptx-tests
 
-      - name: -O2 recognition parity (gate: >=70% emission)
+      - name: "-O2 recognition parity (gate indirect >=90%)"
         run: |
           bash scripts/o2_parity.sh | tee /tmp/o2parity.log
-          grep -Eq "o2_emission_pct=([7-9][0-9]|100)" /tmp/o2parity.log
+          grep -Eq "indirect_emission_pct=([9][0-9]|100)" /tmp/o2parity.log

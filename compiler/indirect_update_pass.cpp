@@ -1350,7 +1350,10 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
         }
       }
       if (!haveCell) return false;
-      if (dO < -4 || dO > 4 || dI < -4 || dI > 4) return false;
+      // Residual bound is an emission heuristic only (radius-8
+      // stencils); runtime verification re-derives levels from
+      // data and disproves unsafe claims fail-closed.
+      if (dO < -8 || dO > 8 || dI < -8 || dI > 8) return false;
       llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
       if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
       else if (b0 != base) return false;
@@ -1529,7 +1532,7 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
                          loopIVAlloca(Inner), 1, flatK0, flatK1, flatMult);
       if (chain.size() != 2 && !flatForm) return false;
       if (flatForm) {
-        if (flatK0 < -4 || flatK0 > 4 || flatK1 < -4 || flatK1 > 4)
+        if (flatK0 < -8 || flatK0 > 8 || flatK1 < -8 || flatK1 > 8)
           return false;
         if (rowMultBase && flatMult && rowMultBase != flatMult)
           return false;
@@ -1551,7 +1554,7 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
       if (!waveDecompose(chain[1], ivo, ivi, 1, a1, b1, c1, 0,
                          loopIVAlloca(Outer), loopIVAlloca(Inner)) ||
           a1 != 0 || b1 != 1) return false;
-      if (c0 < -4 || c0 > 4 || c1 < -4 || c1 > 4) return false;
+      if (c0 < -8 || c0 > 8 || c1 < -8 || c1 > 8) return false;
       llvm::Value *b0v = resolveUnderlying(cur, F);
       if (!base) { base = b0v; baseStr = baseName(b0v, "A", F); }
       else if (b0v != base) return false;

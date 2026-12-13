@@ -34,9 +34,11 @@ except Exception: print(0)
 }
 
 both=0; o0only=0; o2only=0; neither=0; total=0
+itotal=0; iemitted=0
 for src in "$ROOT"/compiler/tests/positive/*.cpp; do
   name=$(basename "$src" .cpp)
   total=$((total+1))
+  case "$name" in wavefront_*) ;; *) itotal=$((itotal+1));; esac
   # -O0 standalone
   "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -fno-discard-value-names -Xclang -disable-O0-optnone -emit-llvm -S "$src" -o "$TMP/o0.ll" 2>/dev/null
   INDIRECT_UPDATE_REQUIREMENTS_OUT="$TMP/o0.json" \
@@ -51,8 +53,16 @@ for src in "$ROOT"/compiler/tests/positive/*.cpp; do
   elif [[ "$n0" -gt 0 ]]; then verdict=O0_ONLY; o0only=$((o0only+1));
   elif [[ "$n2" -gt 0 ]]; then verdict=O2_ONLY; o2only=$((o2only+1));
   else verdict=NEITHER; neither=$((neither+1)); fi
+  case "$name" in
+    wavefront_*) ;;
+    *) if [[ "$verdict" == "BOTH" || "$verdict" == "O2_ONLY" ]]; then
+         iemitted=$((iemitted+1))
+       fi ;;
+  esac
   echo "$name,o0=$n0,o2=$n2,$verdict"
 done
 parity=0
 if [[ $total -gt 0 ]]; then parity=$(( (both + o2only) * 100 / total )); fi
-echo "parity(total=$total,both=$both,o0_only=$o0only,o2_only=$o2only,neither=$neither,o2_emission_pct=$parity)"
+iparity=0
+if [[ $itotal -gt 0 ]]; then iparity=$(( iemitted * 100 / itotal )); fi
+echo "parity(total=$total,both=$both,o0_only=$o0only,o2_only=$o2only,neither=$neither,o2_emission_pct=$parity,indirect_total=$itotal,indirect_emission_pct=$iparity)"
