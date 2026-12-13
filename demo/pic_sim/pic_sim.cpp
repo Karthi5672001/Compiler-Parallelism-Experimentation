@@ -117,6 +117,7 @@ struct Config {
     int steps = 10;
     bool fp_weights = false;
     bool freeze = false;         // repeated identical kernel (index + zeroed rho)
+    bool reuse = false;          // F3: pipeline RegionCache + persistent leases (implies freeze)
     int scheme = 1;              // 1 = point deposit, 4 = CIC bilinear
     std::uint64_t seed = 42;
 };
@@ -417,12 +418,22 @@ static Result run_leased(Sim& sim, const char* contract_path, int region,
         bp = &backends;
     }
     long long cf = 0, at = 0, nm = 0, sq = 0;
+    RegionCache cache;
+    LeaseManager persistent;
+    bool have_persistent = false;
     auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
         sim.reset_if_frozen(rho_bits, s);
-        V5RunResult pipe = run_v5_pipeline(req, sim.idx, rho_bits, gens, model);
+        V5RunResult pipe = sim.cfg.reuse
+            ? run_v5_pipeline_cached(req, sim.idx, rho_bits, gens, cache,
+                                     model)
+            : run_v5_pipeline(req, sim.idx, rho_bits, gens, model);
+        if (sim.cfg.reuse && !have_persistent) {
+            persistent = pipe.leases;
+            have_persistent = true;
+        }
         if (pipe.rejected_region) {
             fail_why = "region rejected by contract evidence";
             return r;
@@ -438,7 +449,8 @@ static Result run_leased(Sim& sim, const char* contract_path, int region,
         }
         bool started = false;
         execute_region_v5(req, sim.idx, rho_bits, pipe.certs, pipe.schedules,
-                          pipe.leases, gens, started, nullptr, nullptr, true,
+                          sim.cfg.reuse ? persistent : pipe.leases, gens,
+                          started, nullptr, nullptr, !sim.cfg.reuse,
                           bp, nullptr, nvptx ? &stats : nullptr, &delta_bits,
                           nullptr);
         if (!started) {
@@ -486,13 +498,30 @@ static Result run_leased_fp(Sim& sim, const char* contract_path,
     }
     std::vector<std::uint64_t> dummy_A(static_cast<std::size_t>(sim.cells), 0);
     long long cf = 0, at = 0, nm = 0, sq = 0;
+    RegionCache cache;
+    LeaseManager persistent;
+    bool have_persistent = false;
     auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
         sim.reset_if_frozen(rho, s);
-        V5RunResult pipe = run_v5_pipeline(req, sim.idx, dummy_A, gens, model);
+        V5RunResult pipe = sim.cfg.reuse
+            ? run_v5_pipeline_cached(req, sim.idx, dummy_A, gens, cache,
+                                     model)
+            : run_v5_pipeline(req, sim.idx, dummy_A, gens, model);
+        if (sim.cfg.reuse && !have_persistent) {
+            persistent = pipe.leases;
+            have_persistent = true;
+        }
         if (pipe.rejected_region) {
+            if (sim.cfg.reuse) {
+                std::fprintf(stderr,
+                             "[pic] FP reuse rejected step=%d hits=%lld "
+                             "misses=%lld certs=%zu plans=%zu\n",
+                             s, cache.hits, cache.misses, pipe.certs.size(),
+                             pipe.plans.size());
+            }
             fail_why = "region rejected by contract evidence";
             return r;
         }
@@ -506,10 +535,10 @@ static Result run_leased_fp(Sim& sim, const char* contract_path,
             }
         }
         bool started = false;
-        const bool ok = execute_region_fp(req, sim.idx, rho, pipe.certs,
-                                          pipe.schedules, pipe.leases, gens,
-                                          started, backend.get(), true,
-                                          &sim.w_fp);
+        const bool ok = execute_region_fp(
+            req, sim.idx, rho, pipe.certs, pipe.schedules,
+            sim.cfg.reuse ? persistent : pipe.leases, gens, started,
+            backend.get(), !sim.cfg.reuse, &sim.w_fp);
         if (!ok || !started) {
             fail_why = "certified FP execution failed preflight";
             return r;
@@ -541,23 +570,25 @@ int main(int argc, char** argv) {
         else if (a == "--weights") { const std::string wv = val("--weights"); cfg.fp_weights = (wv == "double" || wv == "float"); }
         else if (a == "--scheme") { const std::string sv = val("--scheme"); cfg.scheme = (sv == "cic4") ? 4 : 1; }
         else if (a == "--freeze") cfg.freeze = true;
+        else if (a == "--reuse") cfg.reuse = true;
         else if (a == "--mode") mode = val("--mode");
         else if (a == "--help") {
             std::printf("usage: pic_sim <contract.json> [--grid N] [--lambda f] "
                         "[--cluster f] [--steps N] [--weights int|double] "
-                        "[--scheme cic1|cic4] [--freeze] [--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
+                        "[--scheme cic1|cic4] [--freeze] [--reuse] [--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
             return 0;
         }
     }
 
+    if (cfg.reuse) cfg.freeze = true;  // reuse needs identical kernels
     Sim sim;
     sim.cfg = cfg;
     sim.init();
     std::printf("config grid=%d lambda=%g cluster=%g steps=%d weights=%s "
-                "scheme=cic%d freeze=%d particles=%lld cells=%lld\n",
+                "scheme=cic%d freeze=%d reuse=%d particles=%lld cells=%lld\n",
                 cfg.grid, cfg.lambda, cfg.cluster, cfg.steps,
                 cfg.fp_weights ? "float" : "int", cfg.scheme,
-                cfg.freeze ? 1 : 0, sim.P, sim.cells);
+                cfg.freeze ? 1 : 0, cfg.reuse ? 1 : 0, sim.P, sim.cells);
 
     auto want = [&](const char* m) {
         return mode == "all" || mode == m;

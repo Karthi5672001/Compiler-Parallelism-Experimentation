@@ -108,6 +108,13 @@ schedules with per-window plan builds):
   (`docs/plans/PIC_FOLLOWUPS.md` F3).
 - **Privatisation-and-merge** only becomes competitive at high λ
   (merge cost amortises); at λ≤1 it is the slowest method.
+- **Cross-step reuse (F3, `--reuse` = pipeline RegionCache +
+  persistent leases):** FP freeze regime improves ~30%
+  (570 ms vs ~850 ms no-reuse over 10 steps at λ=10); int reuse is
+  neutral within host noise (medians ~105 ms both ways). Reuse
+  testing also exposed and fixed a runtime bug: the pipeline
+  cache-hit path rejected FP-relaxed regions on lease re-issue
+  (hit/miss parity) — regression-tested in stage6.
 - Break-even hypothesis for future work: leased execution should
   win when per-particle work is large (e.g. depositing 8+ values
   per particle, or expensive weight computation folded into the

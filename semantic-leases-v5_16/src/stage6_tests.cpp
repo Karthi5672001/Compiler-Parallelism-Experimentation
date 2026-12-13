@@ -1284,6 +1284,36 @@ void test_fp_executor_preflight() {
 }
 
 // Plan J Phase 2: memory-class disposition verification.
+
+// Cache-hit parity regression (PIC F3 finding): FP-relaxed plans
+// fail CPU-component eligibility on lease re-issue; the hit path
+// must fall back like the miss path, not reject the region.
+void test_pipeline_cache_fp_hit() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.fp_error_tolerance_rel = 1e-4;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.window_size = 256;
+    req.max_inspected_elements = 4096;
+    req.max_certificate_bytes = 1 << 20;
+    const ObjectGenerations generations{1, 1};
+    const std::vector<int> index = generate_workload(1024, 256, "mixed");
+    Data A(index.size(), 0);
+    RegionCache cache;
+    const CostModel model;
+    V5RunResult first =
+        run_v5_pipeline_cached(req, index, A, generations, cache, model);
+    check(!first.rejected_region && cache.misses == 1,
+          "fp cache first run misses cleanly");
+    V5RunResult second =
+        run_v5_pipeline_cached(req, index, A, generations, cache, model);
+    check(!second.rejected_region && cache.hits == 1,
+          "fp cache hit does not reject region");
+}
+
 void test_memory_classes_verification() {
     SemanticRequirements req = parse_requirements(
         make_entry(1, "8899aabbccddeeff"));
@@ -1735,6 +1765,7 @@ int run_stage6_tests() {
     test_fp_plan_executor();
     test_wavefront_evidence();
     test_fp_executor_preflight();
+    test_pipeline_cache_fp_hit();
     test_memory_classes_verification();
     test_fp_contract_e2e();
     test_density_executor();

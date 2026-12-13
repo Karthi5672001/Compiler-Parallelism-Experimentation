@@ -328,7 +328,7 @@ V5RunResult run_v5_pipeline_cached(
             const Component cpu = make_cpu_component();
             const Component near_memory = make_near_memory_component();
             for (std::size_t w = 0; w < out.plans.size(); ++w) {
-                const ExecutionPlan& plan = out.plans[w];
+                ExecutionPlan& plan = out.plans[w];
                 const Component& component =
                     plan.component_id == 1 ? near_memory : cpu;
                 const unsigned actions =
@@ -339,9 +339,24 @@ V5RunResult run_v5_pipeline_cached(
                                       plan.permission, generations, req,
                                       LeaseScope::Window, actions,
                                       plan.mode)) {
-                    out.rejected_region = true;
-                    out.certificates_valid = false;
-                    break;
+                    // Mirror the miss path's sequential fallback
+                    // instead of rejecting the whole region (hit/miss
+                    // parity): eligibility failure here is the cached
+                    // plan's component vs the contract (e.g. FP-relaxed
+                    // plans vs the strict CPU component), which the miss
+                    // path also tolerates -- the FP executor issues its
+                    // own leases via the FP backend component.
+                    plan.mode = ScheduleMode::Sequential;
+                    plan.component_id = 0;
+                    plan.permission = Permission::SequentialConventional;
+                    plan.reason = "Cache-hit sequential fallback";
+                    if (w < out.schedules.size()) {
+                        out.schedules[w] = {ScheduleMode::Sequential,
+                                            "Cache-hit sequential fallback"};
+                    }
+                    out.leases.issue(out.certs[w], cpu, plan.permission,
+                                     generations, req, LeaseScope::Window,
+                                     LeaseCompute, plan.mode);
                 }
             }
         }

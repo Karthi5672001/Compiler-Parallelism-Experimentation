@@ -138,8 +138,11 @@ loses at every tested scale (~2.6–4× sequential at λ≥10; NVPTX
 transfer-bound; FP leased ~12–19× from per-window plan builds) —
 work scales linearly on both sides for this latency-bound kernel,
 so break-even needs per-item compute or amortised evidence
-(plan/cert reuse, `docs/plans/PIC_FOLLOWUPS.md` F2/F3). Tables in
-`demo/pic_sim/README.md`.
+(plan/cert reuse, `docs/plans/PIC_FOLLOWUPS.md` F2/F3). FP plan cache (F2) gains only ~8% in the freeze regime;
+whole-pipeline reuse (F3) gains ~30% there (570 vs ~850 ms),
+neutral for int — and exposed a cache-hit lease-eligibility bug
+(rejected FP regions on hit), now fixed with hit/miss parity.
+Tables in `demo/pic_sim/README.md`.
 
 ## 6. Interpretation
 

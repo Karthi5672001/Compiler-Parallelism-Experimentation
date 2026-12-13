@@ -1,5 +1,14 @@
 # PIC follow-ups plan (2026-12-13)
 
+**Status: F3 done 2026-12-13** (`--reuse` in pic_sim: pipeline
+`RegionCache` + persistent leases with `expire_after_use=false`,
+mirroring the experiments pattern. Measured freeze regime λ=10:
+FP leased 570 ms reuse vs ~850 ms no-reuse (~30% gain); int reuse
+neutral within host noise (medians ~105 ms both). Found and fixed
+a runtime bug en route: `run_v5_pipeline_cached` hit path rejected
+FP-relaxed regions on lease re-issue eligibility (hit/miss parity
+broken) — now falls back sequentially like the miss path;
+regression test `test_pipeline_cache_fp_hit` in stage6.
 **Status: F2 done 2026-12-13** (digest-keyed FP plan cache in
 `build_fp_segment_plan`: key = contract hash + window + index
 witness digest + delta digest + initial-slice digest +

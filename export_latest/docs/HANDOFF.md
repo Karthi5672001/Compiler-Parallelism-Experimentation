@@ -689,6 +689,14 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- PIC F3 certificate reuse + cache-hit bug fix (2026-12-13):
+  sim `--reuse` (RegionCache + persistent leases) under
+  `--freeze`: FP leased ~30% faster (570 vs ~850 ms/10 steps at
+  λ=10), int neutral within noise. Found via F3: pipeline cache
+  hit path rejected FP-relaxed regions on lease re-issue
+  eligibility (miss path tolerates via sequential fallback) —
+  fixed hit/miss parity in `pipeline.cpp` +
+  `test_pipeline_cache_fp_hit` regression; gate green (209 PASS).
 - PIC F2 FP plan reuse (2026-12-13): digest-keyed
   `FpSegmentPlan` cache inside `build_fp_segment_plan` (key:
   hash+window+index witness+delta+initial digests+tolerances/
