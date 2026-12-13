@@ -2160,8 +2160,8 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
       bad = true;
   });
   if (bad) return;
-  std::fprintf(stdout, "[gpu-outline] body ok, blocks=%zu\n",
-               loop.getBodyRegion().size());
+  std::fprintf(stdout, "[gpu-outline] body ok, empty=%d\n",
+               loop.getBodyRegion().empty() ? 1 : 0);
   std::fflush(stdout);
 
   OpBuilder builder(loop);
@@ -2182,8 +2182,8 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   std::fprintf(stdout, "[gpu-outline] launch created\n");
   std::fflush(stdout);
   Region &launchRegion = launch.getOperation()->getRegion(0);
-  std::fprintf(stdout, "[gpu-outline] region0 blocks=%zu\n",
-               launchRegion.size());
+  std::fprintf(stdout, "[gpu-outline] region0 empty=%d\n",
+               launchRegion.empty() ? 1 : 0);
   std::fflush(stdout);
   if (launchRegion.empty()) launchRegion.push_back(new Block());
   Block &launchBody = launchRegion.front();
@@ -2201,8 +2201,8 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   std::fprintf(stdout, "[gpu-outline] thread ops ok\n");
   std::fflush(stdout);
   auto ifOp = builder.create<scf::IfOp>(loc, inRange, false);
-  std::fprintf(stdout, "[gpu-outline] if created then-blocks=%zu\n",
-               ifOp.getThenRegion().size());
+  std::fprintf(stdout, "[gpu-outline] if created then-empty=%d\n",
+               ifOp.getThenRegion().empty() ? 1 : 0);
   std::fflush(stdout);
   if (ifOp.getThenRegion().empty())
     ifOp.getThenRegion().push_back(new Block());
