@@ -670,9 +670,13 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   operation sequences (121,186 steps, 0 mismatches after extending
   the model with four adjudicated transitions — cancel from
   Issued/Expired/RevokedIssued, fail from RevokedSubmitted,
-  retire-in-place after keep-completion). WP2 CBMC, WP3 drift
-  gate, WP4 optional Lean statement remain scoped, not
-  implemented. gem5 explicitly deferred.
+  retire-in-place after keep-completion). WP2+WP3 implemented
+  2026-12-13: `scripts/mechanisation/` single-source spec
+  BFS-asserts counts vs `formal_model.cpp` (144/552, weakened
+  391/1454/247), generates C FSM; CBMC 5.95.1 verifies the real
+  model and refutes the weakened one (~10 s); per-push
+  `mechanisation` CI job runs it. WP4 optional Lean statement
+  remains scoped, not implemented. gem5 explicitly deferred.
 - Cross-platform re-verification + release + nightly
   (2026-12-13): P4 runtime changes rebuilt and gate-green on
   WSL2 (`make gate`) and MSYS2 Windows (fresh Ninja build +

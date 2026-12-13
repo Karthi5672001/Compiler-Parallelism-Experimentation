@@ -76,6 +76,7 @@ Companion to `FEATURE_SUMMARY.md` (features) and `docs/features/`
 | `build_llvm_plugin.sh` (87) | bash | Builds the pass plugin against discovered LLVM | Layout-tolerant (compiler/ or llvm/) |
 | `llvm_env.sh` (84) | sourced bash | Toolchain discovery shared by scripts | Single source of truth for LLVM_BIN/CLANGXX/OPT |
 | `semantic-leases-clang.sh` (90) | Driver wrapper | One-TU compile→pass→link (single-TU v1, documented) | Makes contract emission a drop-in compiler feature |
+| `mechanisation/` | Spec + CBMC harness | `lifecycle_spec.py` (single-source transitions, BFS count gate vs `formal_model.cpp`, C codegen), `lifecycle_harness.c`, `run_cbmc.sh` | Independent mechanical checker for lifecycle invariants; drift fails CI |
 | `verify_linux_vm.sh` (176) | VM verification | Boots ARM64 Ubuntu VM, builds export inside, runs suites | Linux equivalence evidence without claiming native x86 runs |
 | `energy_check.sh` (133) | Power correlation | Median-of-rounds powermetrics correlation (sudo, user-run) | Energy claims require measured activity, not proxies alone |
 | `windows/setup_wsl2.ps1` (32) | PowerShell | WSL2 + Ubuntu setup with tarball fallback | Windows path is WSL2 by design (native MSVC unsupported) |

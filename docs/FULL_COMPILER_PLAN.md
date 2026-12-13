@@ -194,9 +194,12 @@ Tasks:
   2026-12-13** (lifecycle audit: real `LeaseManager` driven over
   30,940 op sequences / 121,186 steps vs the model under an
   explicit projection, 0 mismatches after adjudicating four
-  model-completeness transitions) → WP2 (CBMC over generated C
-  model) → WP3 (drift gate) → WP4 (optional Lean
-  executor-equivalence statement) scoped with estimates.
+  model-completeness transitions) → WP2+WP3 **DONE 2026-12-13**
+  (single-source spec in `scripts/mechanisation/` BFS-asserts
+  counts vs the C++ models and generates the C FSM; CBMC 5.95.1
+  verifies real lifecycle invariants and refutes the weakened
+  model; per-push `mechanisation` CI job) → WP4 (optional Lean
+  executor-equivalence statement) scoped.
 - Mutation fuzz at 10^6 tier nightly: **DONE 2026-12-13**
   (`.github/workflows/nightly-mutation.yml`, daily 03:17 UTC +
   manual dispatch with trial override; deterministic seed;

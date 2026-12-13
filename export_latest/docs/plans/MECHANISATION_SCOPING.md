@@ -176,18 +176,25 @@ model and every model transition is either reachable in production
 or explicitly marked abstract-only. Exit: audit green in `make
 gate`; mismatch list empty or documented.
 
-**WP2 — CBMC harness over generated C model (est. 1–2 weeks).**
-Generate `fsm.c` from the WP1 spec (script checked in); CBMC
-harness with nondeterministic op sequences, assertions INV1–10 +
-deadline rules, weakened variants must fail. CI job with pinned
-CBMC, timeout 10 min (expected ≪1 min at this scale). Exit:
-`make cbmc` green locally and in CI; harness + spec + generated C
-all in repo.
+**WP2 — CBMC harness over generated C model: DONE 2026-12-13.**
+`scripts/mechanisation/lifecycle_spec.py` is the single source:
+it BFS-replicates `explore_lifecycle` and asserts the counts
+(144/552/0 real, 391/1454/247 weakened) match `formal_model.cpp`
+exactly, then generates `lifecycle_fsm.{c,h}`. The harness
+(`lifecycle_harness.c`, depth-32 nondeterministic op sequences
+over two leases, INV7/8/10-shaped assertions + bad-transition
+assertions) verifies under CBMC 5.95.1
+(`VERIFICATION SUCCESSFUL`); the `-DWEAKENED` build is refuted
+with a counterexample. Deadline rules are covered by the C++
+deadline model + WP1 deadline audit variant (the CBMC harness
+asserts the lifecycle subset; clock abstraction stays in C++).
 
-**WP3 — drift gate (est. 1 day, after WP1/WP2).**
-CI fails if the generated C model, the C++ models, or production
-behaviour disagree: WP1 audit in `make gate` (per-push), CBMC job
-(per-push if <5 min, else nightly alongside mutation tier).
+**WP3 — drift gate: DONE 2026-12-13** (with WP2). Three-way
+agreement enforced in CI: WP1 audit in `make gate` (per-push,
+macOS+Linux), spec-count assertion inside `run_cbmc.sh` (fails
+if Python spec and C++ model counts diverge), and a per-push
+`mechanisation` CI job running CBMC (`ci.yml`, ~10 s locally).
+Generated C is checked in and regenerated on every run.
 
 **WP4 — optional research: executor equivalence statement
 (est. 2–4 weeks, Lean or Coq).** Formalise only the
@@ -201,6 +208,5 @@ if a thesis examinable proof artifact is required beyond WP2.
 
 Met when: spec + audit + CBMC harness are in the repo, `make gate`
 runs the audit (WP0/WP1), and CI runs the checker (WP2/WP3).
-Current status: WP0 done; WP1 done (audit green, findings above);
-WP2–WP3 scoped above, not yet implemented. Threat model:
-`docs/THREAT_MODEL.md` (done 2026-12-13).
+Current status: WP0–WP3 done (2026-12-13); WP4 optional.
+Threat model: `docs/THREAT_MODEL.md` (done 2026-12-13).

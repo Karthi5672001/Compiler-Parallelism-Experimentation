@@ -89,3 +89,18 @@ jobs:
         run: |
           bash scripts/o2_parity.sh | tee /tmp/o2parity.log
           grep -Eq "indirect_emission_pct=([9][0-9]|100)" /tmp/o2parity.log
+
+  mechanisation:
+    name: Mechanisation (CBMC lifecycle model)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CBMC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cbmc python3
+
+      - name: CBMC lifecycle verification (real verifies, weakened refuted)
+        run: bash scripts/mechanisation/run_cbmc.sh
