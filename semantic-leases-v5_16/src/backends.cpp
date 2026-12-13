@@ -94,6 +94,58 @@ struct BroadParams {
     }
 };
 
+#if defined(__x86_64__) && !defined(_MSC_VER)
+#include <immintrin.h>
+// x86 AVX2 mirror of the NEON work() vectorisation below: the LCG
+// compute is vectorised 4 lanes wide (32-bit-half multiplies,
+// exact same integer arithmetic), stores stay scalar scatter.
+// Runtime-dispatched via CPUID; the function itself carries the
+// target attribute so surrounding TUs need no -mavx2.
+__attribute__((target("avx2")))
+inline void run_cf_work_avx2(long long begin, long long end,
+                             const SlIntSpan& index, SlDataSpan& A,
+                             int work_scale) {
+    const long long count = end - begin;
+    const long long quads = count / 4;
+    const int steps = 20 * work_scale;
+    const __m256i mult64 = _mm256_set1_epi64x(1664525LL);
+    const __m256i inc = _mm256_set1_epi64x(1013904223LL);
+    const __m256i mask1023 = _mm256_set1_epi64x(1023);
+    for (long long q = 0; q < quads; ++q) {
+        const long long i = begin + 4 * q;
+        __m256i x = _mm256_set_epi64x(i + 4, i + 3, i + 2, i + 1);
+        for (int k = 0; k < steps; ++k) {
+            // PMULUDQ multiplies even 32-bit lanes: x already holds
+            // [lo,hi] 32-bit halves per 64-bit lane, so lo halves
+            // are even lanes as-is; shuffle brings hi halves even.
+            const __m256i hi =
+                _mm256_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1));
+            __m256i prod = _mm256_add_epi64(
+                _mm256_mul_epu32(x, mult64),
+                _mm256_slli_epi64(_mm256_mul_epu32(hi, mult64), 32));
+            x = _mm256_add_epi64(prod, inc);
+            x = _mm256_xor_si256(x, _mm256_srli_epi64(x, 13));
+        }
+        const __m256i delta = _mm256_and_si256(x, mask1023);
+        alignas(32) std::uint64_t lanes[4];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), delta);
+        for (int l = 0; l < 4; ++l) {
+            A[static_cast<std::size_t>(
+                index[static_cast<std::size_t>(i + l)])] += lanes[l];
+        }
+    }
+    for (long long i = begin + 4 * quads; i < end; ++i) {
+        A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
+            work(i, work_scale);
+    }
+}
+
+inline bool sl_cpu_supports_avx2() {
+    static const bool ok = __builtin_cpu_supports("avx2");
+    return ok;
+}
+#endif
+
 inline void run_cf_range(long long begin, long long end,
                          const SlIntSpan& index, SlDataSpan& A,
                          int work_scale, const BroadParams& params) {
@@ -164,6 +216,15 @@ inline void run_cf_range(long long begin, long long end,
     for (long long i = begin + 2 * pairs; i < end; ++i) {
         A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
             work(i, work_scale);
+    }
+#elif defined(__x86_64__) && !defined(_MSC_VER)
+    if (sl_cpu_supports_avx2()) {
+        run_cf_work_avx2(begin, end, index, A, work_scale);
+    } else {
+        for (long long i = begin; i < end; ++i) {
+            A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
+                work(i, work_scale);
+        }
     }
 #else
     for (long long i = begin; i < end; ++i) {
