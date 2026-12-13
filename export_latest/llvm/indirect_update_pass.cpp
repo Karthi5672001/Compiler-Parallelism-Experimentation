@@ -2025,6 +2025,14 @@ void registerPlugin(llvm::PassBuilder &PB) {
         MPM.addPass(IndirectUpdateModulePass());
       });
 #endif
+  // NOTE (Scaling S0, measured 2026-12-12): a PipelineStartEP
+  // wavefront-only instance was tried so stencil shapes could be
+  // caught before unrolling; it found no regions on pre-mem2reg IR
+  // (allocas break the affine analysis) on LLVM 18, so wavefront
+  // detection remains standalone-mode only (`-passes=
+  // indirect-update` on -O0 IR). The OptimizerLastEP registration
+  // above covers the indirect family in-pipeline (79% parity;
+  // wavefront cases are the documented O0-only remainder).
 }
 
 } // namespace

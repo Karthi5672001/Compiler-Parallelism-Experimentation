@@ -79,10 +79,13 @@ Tasks:
 Tasks:
 - Dedup regions by (function, contract hash) under unrolling —
   currently `-O2` duplicates regions x2–x9 (documented).
-- Wavefront at `-O2`: decide placement (recognize before unroll vs
-  after simplify) with the parity corpus as the judge; accept
-  standalone-only detection explicitly if parity stays 0/4, and
-  document it in the driver `--help`/docs.
+- Wavefront at `-O2`: **measured 2026-12-12** — a PipelineStartEP
+  wavefront-only instance finds 0 regions on pre-mem2reg IR
+  (allocas break the affine analysis, LLVM 18), so detection
+  remains standalone-mode only (`-passes=indirect-update` on
+  `-O0` IR), documented in the pass registration comment.
+  Revisit only with a post-unroll shape recognizer (new matcher,
+  not an EP move).
 - Lock `-O2` parity corpus (`compiler/tests/o2/`, `o2_parity.sh`)
   into both CI jobs; ≥90% of `-O0` positive corpus recognised at
   `-O2`, per-case diffs documented.
