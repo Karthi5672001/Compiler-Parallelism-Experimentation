@@ -147,3 +147,38 @@ is dominated by the ulp term and Fp64Accum certifies it
 the verifier. IR-level body fusion (pass-constructed clones)
 remains future work; executor-level fusion captures the
 evidence/traversal saving measured here.
+
+## Phase 4 results: confirmation acceptance + split (2026-12-13)
+
+`run_phase4.py`: proposals must be profitable/legal on a
+*calibration* stream (seed 424242) **and** on a *holdout*
+stream (seed 777777, different data) to count as wins.
+Splits: A = {int_cf, fp_uniform} (reference), B = {int_dup,
+fp_zipf, fp_cancel, dual_fp} (held-out). Harness timings are
+median-of-3 (single sub-ms runs on this host proved
+noise-dominated — an early Phase 4 run failed int_dup on a
+timing spike; median-of-3 fixed it).
+
+| workload | split | policy outcome | steps | holdout speedup | random median steps |
+|---|---|---|---:|---:|---:|
+| int_cf | A | win | 2 | 1.478 | 1 |
+| fp_uniform | A | win (accepted) | 2 | 0.040 | 1 |
+| int_dup | B | win | 2 | 2.369 | 1 |
+| fp_zipf | B | win (accepted) | 2 | 0.059 | 1 |
+| fp_cancel | B | win (accepted) | 2 | 0.100 | 1 |
+| dual_fp | B | win (accepted) | 1 | 0.027 | 1 |
+
+- **Split gate PASS**: policy holdout-speedup geomean
+  (profitable-mode int workloads) A=1.478, B=2.369 >= 0.8*A.
+  (Single-workload geomeans — small-n caveat applies.)
+- **K3 (median steps-to-first-win beats random): still not
+  met** — random median is 1 everywhere in these small
+  spaces; policy's deterministic bound is <=2 steps from
+  deliberately bad starts, random worst-case is censored
+  (13) on some seeds. Re-measure where random hit-rates are
+  low (Phase 3b IR-fusion space) before claiming more.
+- **K4 tax**: confirmation costs exactly 1 extra evaluation
+  per candidate win (0.3-8.4 ms at harness scale); exceeds
+  10% of a *single* run's saving but amortises to ~0 over
+  repeated executions of an accepted proposal (the
+  deployment case). Reported both ways, per the gate text.

@@ -18,6 +18,13 @@ round 2 4/4 accepted, 2 profitable, 0 violations).
 CPU fused/unfused total 0.942x (gate met), NVPTX 1.029x
 (no win, transfer-bound), 0 oracle violations. IR-level
 body fusion deferred.
+**Phase 4 DONE 2026-12-13**: confirmation-holdout acceptance
+(calibration + unseen-seed streams), split A/B (B geomean
+2.369 >= 0.8*A PASS, single-workload geomeans caveated),
+K3 re-measured in enlarged space - still not met on median
+steps (random median 1; policy bounded <=2). Remaining:
+Phase 3b IR-level fusion + K3 re-test there, external-LLM
+benchmarking under the same protocol.
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).
 

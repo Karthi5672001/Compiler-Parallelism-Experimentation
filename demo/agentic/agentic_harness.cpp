@@ -202,31 +202,50 @@ Baseline compute_baseline(const Workload& w, int work_scale) {
             compute_exact(w.deltas2, w.initial_f2, b.exact_f2, nullptr,
                           nullptr);
         }
-        std::vector<float> A = w.initial_f;
-        std::vector<float> B = w.initial_f2;
-        const auto t0 = std::chrono::steady_clock::now();
-        if (dual) {
-            for (long long i = 0; i < n; ++i) {
-                const std::size_t dest =
-                    static_cast<std::size_t>(w.index[static_cast<std::size_t>(i)]);
-                A[dest] += w.deltas[static_cast<std::size_t>(i)];
-                B[dest] += w.deltas2[static_cast<std::size_t>(i)];
+        // Median-of-3 timings: single sub-ms runs on a shared
+        // host are noise-dominated (Phase 4 diagnosis).
+        std::vector<double> reps;
+        for (int rep = 0; rep < 3; ++rep) {
+            std::vector<float> A = w.initial_f;
+            std::vector<float> B = w.initial_f2;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (dual) {
+                for (long long i = 0; i < n; ++i) {
+                    const std::size_t dest = static_cast<std::size_t>(
+                        w.index[static_cast<std::size_t>(i)]);
+                    A[dest] += w.deltas[static_cast<std::size_t>(i)];
+                    B[dest] += w.deltas2[static_cast<std::size_t>(i)];
+                }
+            } else {
+                for (long long i = 0; i < n; ++i) {
+                    A[static_cast<std::size_t>(
+                          w.index[static_cast<std::size_t>(i)])] +=
+                        w.deltas[static_cast<std::size_t>(i)];
+                }
             }
-        } else {
-            for (long long i = 0; i < n; ++i) {
-                A[static_cast<std::size_t>(w.index[static_cast<std::size_t>(i)])] +=
-                    w.deltas[static_cast<std::size_t>(i)];
-            }
+            reps.push_back(now_ms(t0));
         }
-        b.seq_ms = now_ms(t0);
+        std::sort(reps.begin(), reps.end());
+        b.seq_ms = reps[1];
     } else {
         b.exact_i = w.initial_i;
-        const auto t0 = std::chrono::steady_clock::now();
         for (long long i = 0; i < n; ++i) {
             b.exact_i[static_cast<std::size_t>(w.index[static_cast<std::size_t>(i)])] +=
                 work(i, work_scale);
         }
-        b.seq_ms = now_ms(t0);
+        std::vector<double> reps;
+        for (int rep = 0; rep < 3; ++rep) {
+            Data tmp = w.initial_i;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (long long i = 0; i < n; ++i) {
+                tmp[static_cast<std::size_t>(
+                        w.index[static_cast<std::size_t>(i)])] +=
+                    work(i, work_scale);
+            }
+            reps.push_back(now_ms(t0));
+        }
+        std::sort(reps.begin(), reps.end());
+        b.seq_ms = reps[1];
     }
     return b;
 }
@@ -594,21 +613,42 @@ int main(int argc, char** argv) {
                 continue;
             }
             std::vector<float> A = w.initial_f, B = w.initial_f2;
-            LeaseManager leases_a, leases_b;
             bool started_a = false, started_b = false;
-            std::vector<double> exec_ca(static_cast<std::size_t>(needed), 0.0);
-            std::vector<double> exec_cb(static_cast<std::size_t>(needed), 0.0);
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool ok_a = execute_region_fp(
-                req, w.index, A, pipe.certs, pipe.schedules, leases_a, gens,
-                started_a, backend.get(), true, &w.deltas,
-                req.fp_error_stream_budget ? &exec_ca : nullptr);
-            const bool ok_b =
-                ok_a && execute_region_fp(
-                            req, w.index, B, certs_b, schedules_b, leases_b,
-                            gens, started_b, backend.get(), true, &w.deltas2,
-                            req.fp_error_stream_budget ? &exec_cb : nullptr);
-            const double ms_exec = now_ms(t0);
+            bool ok_a = false, ok_b = false;
+            double ms_exec = 0.0;
+            {
+                std::vector<double> reps;
+                for (int rep = 0; rep < 3; ++rep) {
+                    A = w.initial_f;
+                    B = w.initial_f2;
+                    LeaseManager leases_a, leases_b;
+                    started_a = started_b = false;
+                    std::vector<double> exec_ca(
+                        static_cast<std::size_t>(needed), 0.0);
+                    std::vector<double> exec_cb(
+                        static_cast<std::size_t>(needed), 0.0);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    ok_a = execute_region_fp(
+                               req, w.index, A, pipe.certs, pipe.schedules,
+                               leases_a, gens, started_a, backend.get(),
+                               true, &w.deltas,
+                               req.fp_error_stream_budget ? &exec_ca
+                                                          : nullptr) &&
+                           started_a;
+                    ok_b =
+                        ok_a && execute_region_fp(
+                                    req, w.index, B, certs_b, schedules_b,
+                                    leases_b, gens, started_b, backend.get(),
+                                    true, &w.deltas2,
+                                    req.fp_error_stream_budget ? &exec_cb
+                                                               : nullptr) &&
+                        started_b;
+                    reps.push_back(now_ms(t0));
+                    if (!ok_a || !ok_b) break;
+                }
+                std::sort(reps.begin(), reps.end());
+                if (!reps.empty()) ms_exec = reps[reps.size() / 2];
+            }
             const double total_ms = pipeline_total_ms + ms_exec;
             verdict["ms"] = total_ms;
             verdict["pipeline_ms_total"] = pipeline_total_ms;
@@ -722,16 +762,31 @@ int main(int argc, char** argv) {
                 continue;
             }
             std::vector<float> A = w.initial_f;
-            LeaseManager leases;
             bool started = false;
-            std::vector<double> exec_credits(
-                static_cast<std::size_t>(needed), 0.0);
-            const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = execute_region_fp(
-                req, w.index, A, pipe.certs, pipe.schedules, leases, gens,
-                started, backend.get(), true, &w.deltas,
-                req.fp_error_stream_budget ? &exec_credits : nullptr);
-            const double ms = now_ms(t0);
+            bool ok = true;
+            double ms = 0.0;
+            {
+                std::vector<double> reps;
+                for (int rep = 0; rep < 3; ++rep) {
+                    A = w.initial_f;
+                    LeaseManager leases;
+                    started = false;
+                    std::vector<double> exec_credits(
+                        static_cast<std::size_t>(needed), 0.0);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    ok = execute_region_fp(
+                               req, w.index, A, pipe.certs, pipe.schedules,
+                               leases, gens, started, backend.get(), true,
+                               &w.deltas,
+                               req.fp_error_stream_budget ? &exec_credits
+                                                          : nullptr) &&
+                         started;
+                    reps.push_back(now_ms(t0));
+                    if (!ok) break;
+                }
+                std::sort(reps.begin(), reps.end());
+                if (!reps.empty()) ms = reps[reps.size() / 2];
+            }
             verdict["ms"] = ms;
             verdict["seq_ms"] = base.seq_ms;
             verdict["speedup"] = ms > 0 ? base.seq_ms / ms : 0.0;
@@ -791,14 +846,28 @@ int main(int argc, char** argv) {
             }
             Data A = w.initial_i;
             bool started = false;
-            const auto t0 = std::chrono::steady_clock::now();
-            // Integer executor consumes pipeline-issued leases
-            // (a fresh LeaseManager has none issued -> fail-closed).
-            execute_region_v5(req, w.index.data(), w.index.size(), A.data(),
-                              A.size(), pipe.certs, pipe.schedules,
-                              pipe.leases, gens, started, nullptr, nullptr,
-                              true, backends_ptr, nullptr);
-            const double ms = now_ms(t0);
+            double ms = 0.0;
+            {
+                std::vector<double> reps;
+                for (int rep = 0; rep < 3; ++rep) {
+                    A = w.initial_i;
+                    started = false;
+                    // Integer executor consumes pipeline-issued
+                    // leases (a fresh LeaseManager has none issued
+                    // -> fail-closed); copy per rep (pic pattern).
+                    LeaseManager leases_rep = pipe.leases;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    execute_region_v5(req, w.index.data(), w.index.size(),
+                                      A.data(), A.size(), pipe.certs,
+                                      pipe.schedules, leases_rep, gens,
+                                      started, nullptr, nullptr, true,
+                                      backends_ptr, nullptr);
+                    reps.push_back(now_ms(t0));
+                    if (!started) break;
+                }
+                std::sort(reps.begin(), reps.end());
+                if (!reps.empty()) ms = reps[reps.size() / 2];
+            }
             verdict["ms"] = ms;
             verdict["seq_ms"] = base.seq_ms;
             verdict["speedup"] = ms > 0 ? base.seq_ms / ms : 0.0;

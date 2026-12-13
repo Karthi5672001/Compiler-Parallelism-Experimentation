@@ -975,6 +975,19 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   deferred (executor fusion captures the evidence saving).
   Remaining Plan P: Phase 4 cost-aware acceptance +
   generalisation split, external-LLM benchmarking.
+- Plan P Phase 4 (2026-12-13): confirmation-holdout
+  acceptance (calibration + unseen-seed streams must both
+  pass), split A/B generalisation (B geomean holdout speedup
+  2.369 >= 0.8*A=1.478 PASS, single-workload geomeans), K3
+  re-measured in enlarged space (fuse kind included): still
+  not met on median steps (random median 1 everywhere;
+  policy bounded at <=2 steps from bad starts, random
+  censored tails). Harness timings hardened to median-of-3
+  after a noise-flipped int_dup chain (diagnosed, not
+  hidden). K4: 1 confirmation evaluation per win; amortises
+  to ~0 over repeated executions. Plan P phases 0-4 complete
+  as scoped; remaining: Phase 3b IR-level fusion, external
+  LLM benchmarking, K3 re-test in Phase 3b's larger space.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

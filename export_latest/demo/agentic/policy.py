@@ -36,7 +36,7 @@ def find(prop, kind):
     return None
 
 
-def repair(prop, verdict):
+def repair(prop, verdict, workload=None):
     p = copy.deepcopy(prop)
     reason = verdict.get("reason", "") or ""
     v = verdict.get("verdict", "")
@@ -111,6 +111,11 @@ def repair(prop, verdict):
         return None
 
     if v == "ACCEPTED" and reason == "legal_unprofitable":
+        # Phase 4: on dual-output workloads, structural fusion is
+        # tried before knob escalation (one shared pipeline).
+        if workload == "dual_fp" and find(p, "fuse") is None:
+            p["transforms"].append({"kind": "fuse"})
+            return p
         win = find(p, "window")
         size = win.get("size", 4096) if win else 4096
         if size < 65536:
@@ -129,6 +134,12 @@ def repair(prop, verdict):
 
 
 def initial_proposal(workload):
+    if workload == "dual_fp":
+        return {"proposal_version": 1, "target": {},
+                "transforms": [
+                    {"kind": "fp_plan", "rel_tol": 1e-4, "abs_ulps": 4.0},
+                    {"kind": "parallelise", "mode": "auto"}],
+                "rationale": "policy start: unfused certified"}
     if workload.startswith("fp_"):
         return {"proposal_version": 1, "target": {},
                 "transforms": [
@@ -148,6 +159,21 @@ def initial_proposal(workload):
 
 def random_proposal(rng, workload):
     transforms = []
+    if workload == "dual_fp":
+        transforms.append({
+            "kind": "fp_plan",
+            "rel_tol": rng.choice([1e-3, 1e-4, 1e-5]),
+            "abs_ulps": 4.0,
+            "stream_budget": rng.choice([False, True]),
+        })
+        if rng.random() < 0.5:
+            transforms.append({"kind": "fuse"})
+        transforms.append({"kind": "backend",
+                           "prefer": rng.choice(["cpu", "cpu", "nvptx"])})
+        transforms.append({"kind": "window",
+                           "size": rng.choice([1024, 4096])})
+        return {"proposal_version": 1, "target": {}, "transforms": transforms,
+                "rationale": "random baseline (phase4 space)"}
     if workload.startswith("fp_"):
         transforms.append({
             "kind": "fp_plan",
@@ -180,7 +206,7 @@ class Harness:
         self.span = span
         self.evaluations = 0
 
-    def run(self, prop):
+    def run(self, prop, seed=424242):
         import os
         import tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -191,7 +217,7 @@ class Harness:
             cmd = [self.bin, "--contract", self.contract,
                    "--proposals", ppath, "--out", opath,
                    "--workload", self.workload, "--n", str(self.n),
-                   "--span", str(self.span), "--seed", "424242"]
+                   "--span", str(self.span), "--seed", str(seed)]
             subprocess.run(cmd, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=False)
             self.evaluations += 1
