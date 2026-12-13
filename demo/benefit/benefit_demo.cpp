@@ -102,6 +102,10 @@ int main(int argc, char **argv) {
             const auto g0 = std::chrono::steady_clock::now();
             V5RunResult pipe =
                 run_v5_pipeline(req, index, via_gpu, generations, model);
+            std::printf("pipeline stages: evidence %.2f ms, "
+                        "validation %.2f ms, scheduling %.2f ms\n",
+                        pipe.evidence_ms, pipe.certificate_validation_ms,
+                        pipe.permission_and_scheduling_ms);
             std::string why;
             auto nvptx = make_nvptx_backend(why);
             auto nvptx_staged = make_nvptx_staged_backend(why);
@@ -114,6 +118,7 @@ int main(int argc, char **argv) {
             backends.conflict_free = nvptx.get();
             backends.atomic = nvptx.get();
             backends.staged = nvptx_staged.get();
+            backends.pipeline_depth = 2;
             backends.accelerator_kind = AcceleratorKind::Nvptx;
             AcceleratorStats stats;
             bool started = false;
