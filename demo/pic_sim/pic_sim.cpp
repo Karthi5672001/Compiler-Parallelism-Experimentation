@@ -116,26 +116,33 @@ struct Config {
     double cluster = 0.0;    // fraction in central Gaussian beam
     int steps = 10;
     bool fp_weights = false;
+    int scheme = 1;              // 1 = point deposit, 4 = CIC bilinear
     std::uint64_t seed = 42;
 };
 
 struct Sim {
     Config cfg;
     long long P = 0;                 // particles
+    long long SN = 0;                // deposit stream length (P or 4P)
     long long cells = 0;             // G*G
     std::vector<double> x, y;        // positions in [0,G)
-    std::vector<int> idx;            // binned cell index per particle
-    std::vector<std::uint64_t> w_int;
+    std::vector<int> idx;            // binned cell index per stream item
+    std::vector<std::uint64_t> w_int;   // stream weights (cic1: = bw)
     std::vector<float> w_fp;
+    std::vector<std::uint64_t> bw_int;  // per-particle base weights
+    std::vector<float> bw_fp;
 
     void init() {
         cells = 1LL * cfg.grid * cfg.grid;
         P = static_cast<long long>(cfg.lambda * static_cast<double>(cells) + 0.5);
+        SN = (cfg.scheme == 4) ? 4 * P : P;
         x.assign(P, 0.0);
         y.assign(P, 0.0);
-        idx.assign(P, 0);
-        w_int.assign(P, 0);
-        w_fp.assign(P, 0.0);
+        idx.assign(SN, 0);
+        w_int.assign(SN, 0);
+        w_fp.assign(SN, 0.0f);
+        bw_int.assign(P, 0);
+        bw_fp.assign(P, 0.0f);
         Rng rng(cfg.seed);
         const double G = cfg.grid;
         const double sigma = G / 8.0;
@@ -147,8 +154,12 @@ struct Sim {
                 x[p] = rng.uni() * G;
                 y[p] = rng.uni() * G;
             }
-            w_int[p] = 1000 + static_cast<std::uint64_t>(p % 7);
-            w_fp[p] = 0.5f + 0.25f * static_cast<float>(p % 13);
+            bw_int[p] = 1000 + static_cast<std::uint64_t>(p % 7);
+            bw_fp[p] = 0.5f + 0.25f * static_cast<float>(p % 13);
+        }
+        if (cfg.scheme == 1) {
+            w_int = bw_int;
+            w_fp = bw_fp;
         }
     }
 
@@ -167,7 +178,37 @@ struct Sim {
             long long iy = static_cast<long long>(y[p]);
             ix = std::min(ix, static_cast<long long>(cfg.grid) - 1);
             iy = std::min(iy, static_cast<long long>(cfg.grid) - 1);
-            idx[p] = static_cast<int>(iy * cfg.grid + ix);
+            if (cfg.scheme == 4) {
+                // Cloud-in-cell: split the particle weight over the
+                // four nearest cells with bilinear weights in fixed
+                // point (sums exactly to the base weight).
+                const long long G = cfg.grid;
+                long long fx = llround((x[p] - static_cast<double>(ix)) * 256.0);
+                long long fy = llround((y[p] - static_cast<double>(iy)) * 256.0);
+                fx = std::min(std::max(fx, 0LL), 256LL);
+                fy = std::min(std::max(fy, 0LL), 256LL);
+                const long long aw[4] = {(256 - fx) * (256 - fy), fx * (256 - fy),
+                                         (256 - fx) * fy, fx * fy};
+                const long long cx[4] = {ix, (ix + 1) % G, ix, (ix + 1) % G};
+                const long long cy[4] = {iy, iy, (iy + 1) % G, (iy + 1) % G};
+                long long ws[4];
+                const long long bw = static_cast<long long>(bw_int[p]);
+                int kmax = 0;
+                for (int k = 0; k < 4; ++k) {
+                    ws[k] = (bw * aw[k] + 32768) >> 16;
+                    if (aw[k] > aw[kmax]) kmax = k;
+                }
+                ws[kmax] += bw - (ws[0] + ws[1] + ws[2] + ws[3]);
+                for (int k = 0; k < 4; ++k) {
+                    idx[4 * p + k] = static_cast<int>(cy[k] * G + cx[k]);
+                    w_int[4 * p + k] = static_cast<std::uint64_t>(ws[k]);
+                    w_fp[4 * p + k] = static_cast<float>(
+                        static_cast<double>(bw_fp[p]) *
+                        (static_cast<double>(aw[k]) / 65536.0));
+                }
+            } else {
+                idx[p] = static_cast<int>(iy * cfg.grid + ix);
+            }
         }
     }
     int step_no_ = 0;
@@ -188,7 +229,7 @@ static Result run_seq_int(Sim& sim, std::vector<std::uint64_t>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
-        deposit_int(sim.idx.data(), sim.w_int.data(), rho.data(), sim.P);
+        deposit_int(sim.idx.data(), sim.w_int.data(), rho.data(), sim.SN);
     }
     r.deposit_ms = now_ms(t0);
     return r;
@@ -203,7 +244,7 @@ static Result run_atomic_int(Sim& sim, std::vector<std::uint64_t>& rho) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for (long long p = 0; p < sim.P; ++p) {
+        for (long long p = 0; p < sim.SN; ++p) {
 #pragma omp atomic update
             rho[static_cast<std::size_t>(sim.idx[p])] += sim.w_int[p];
         }
@@ -230,7 +271,7 @@ static Result run_priv_int(Sim& sim, std::vector<std::uint64_t>& rho) {
         {
             const int tid = omp_get_thread_num();
 #pragma omp for schedule(static)
-            for (long long p = 0; p < sim.P; ++p) {
+            for (long long p = 0; p < sim.SN; ++p) {
                 priv[tid][static_cast<std::size_t>(sim.idx[p])] += sim.w_int[p];
             }
         }
@@ -258,7 +299,7 @@ static Result run_seq_fp(Sim& sim, std::vector<float>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
-        deposit_fp(sim.idx.data(), sim.w_fp.data(), rho.data(), sim.P);
+        deposit_fp(sim.idx.data(), sim.w_fp.data(), rho.data(), sim.SN);
     }
     r.deposit_ms = now_ms(t0);
     return r;
@@ -273,7 +314,7 @@ static Result run_atomic_fp(Sim& sim, std::vector<float>& rho) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for (long long p = 0; p < sim.P; ++p) {
+        for (long long p = 0; p < sim.SN; ++p) {
 #pragma omp atomic update
             rho[static_cast<std::size_t>(sim.idx[p])] += sim.w_fp[p];
         }
@@ -300,7 +341,7 @@ static Result run_priv_fp(Sim& sim, std::vector<float>& rho) {
         {
             const int tid = omp_get_thread_num();
 #pragma omp for schedule(static)
-            for (long long p = 0; p < sim.P; ++p) {
+            for (long long p = 0; p < sim.SN; ++p) {
                 priv[tid][static_cast<std::size_t>(sim.idx[p])] += sim.w_fp[p];
             }
         }
@@ -480,11 +521,12 @@ int main(int argc, char** argv) {
         else if (a == "--steps") cfg.steps = std::stoi(val("--steps"));
         else if (a == "--seed") cfg.seed = std::stoull(val("--seed"));
         else if (a == "--weights") { const std::string wv = val("--weights"); cfg.fp_weights = (wv == "double" || wv == "float"); }
+        else if (a == "--scheme") { const std::string sv = val("--scheme"); cfg.scheme = (sv == "cic4") ? 4 : 1; }
         else if (a == "--mode") mode = val("--mode");
         else if (a == "--help") {
             std::printf("usage: pic_sim <contract.json> [--grid N] [--lambda f] "
                         "[--cluster f] [--steps N] [--weights int|double] "
-                        "[--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
+                        "[--scheme cic1|cic4] [--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
             return 0;
         }
     }
@@ -493,9 +535,10 @@ int main(int argc, char** argv) {
     sim.cfg = cfg;
     sim.init();
     std::printf("config grid=%d lambda=%g cluster=%g steps=%d weights=%s "
-                "particles=%lld cells=%lld\n",
+                "scheme=cic%d particles=%lld cells=%lld\n",
                 cfg.grid, cfg.lambda, cfg.cluster, cfg.steps,
-                cfg.fp_weights ? "float" : "int", sim.P, sim.cells);
+                cfg.fp_weights ? "float" : "int", cfg.scheme, sim.P,
+                sim.cells);
 
     auto want = [&](const char* m) {
         return mode == "all" || mode == m;
@@ -504,7 +547,7 @@ int main(int argc, char** argv) {
     if (!cfg.fp_weights) {
         std::vector<std::uint64_t> oracle(static_cast<std::size_t>(sim.cells), 0);
         std::uint64_t wsum = 0;
-        for (auto w : sim.w_int) wsum += w;
+        for (auto w : sim.bw_int) wsum += w;
         auto finish = [&](const char* name, const Result& r,
                           const std::vector<std::uint64_t>& rho, bool exact) {
             const bool match = exact && (rho == oracle);
@@ -556,7 +599,7 @@ int main(int argc, char** argv) {
     // the certified-plan executor (tolerances in run_leased_fp).
     std::vector<float> oracle(static_cast<std::size_t>(sim.cells), 0.0f);
     double wsum = 0.0;
-    for (auto w : sim.w_fp) wsum += w;
+    for (auto w : sim.bw_fp) wsum += w;
     auto finish_fp = [&](const char* name, const Result& r,
                          const std::vector<float>& rho, bool have_oracle) {
         double maxdiff = 0.0, maxv = 0.0, charge = 0.0;

@@ -20,4 +20,12 @@ for LAM in 1 10; do
     echo "rc=$?"
   done
 done
+for LAM in 0.1 1 10 100; do
+  for CL in 0 0.9; do
+    echo "===== int cic4 lambda=$LAM cluster=$CL ====="
+    "$BIN" "$CTR" --grid 256 --lambda $LAM --cluster $CL \
+        --steps 5 --weights int --scheme cic4 --mode all
+    echo "rc=$?"
+  done
+done
 echo SWEEP_DONE

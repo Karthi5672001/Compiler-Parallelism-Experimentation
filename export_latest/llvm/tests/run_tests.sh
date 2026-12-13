@@ -425,6 +425,18 @@ else
   failures=$((failures+1))
 fi
 
+echo "== PIC CIC-4 multi-store probe =="
+if run_pass "$HERE/positive/pic_cic4.cpp" "$TMP/pic_cic4.json"; then
+  nreg=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['regions']))" "$TMP/pic_cic4.json")
+  if [[ "$nreg" == "4" ]]; then
+    echo "PASS: pic_cic4 (4 regions)"
+  else
+    echo "FAIL: pic_cic4 regions=$nreg want 4"; failures=$((failures+1))
+  fi
+else
+  echo "FAIL: pic_cic4 (pass run failed)"; failures=$((failures+1))
+fi
+
 echo "== Automation transform (A1) =="
 check_automate() {  # $1=corpus $2=expect present|absent $3=on|off
   local name="$1" expect="$2" mode="$3"

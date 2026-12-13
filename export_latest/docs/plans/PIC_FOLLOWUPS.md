@@ -1,5 +1,12 @@
 # PIC follow-ups plan (2026-12-13)
 
+**Status: F1 done 2026-12-13** (CIC-4 implemented in
+`demo/pic_sim` as `--scheme cic4`; four-store probe
+`compiler/tests/positive/pic_cic4.cpp` emits 4 regions after two
+recogniser fixes — named-index alloca chase + dedup key by delta
+base. Sweep: leased still loses at all scales, ~2.6–4× at λ≥10;
+see README). F2/F3 remain scoped below.
+
 Baseline: `demo/pic_sim/` (see its README for the first sweep).
 Open questions it left: (1) does leased execution win anywhere at
 realistic per-particle work? (2) can FP plan reuse across steps

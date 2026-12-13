@@ -130,6 +130,17 @@ These are the measured negative/break-even regions the proposal's
 criterion 7 asks for; leased wins remain to be demonstrated at
 heavier per-particle work or with cross-step certificate reuse.
 
+CIC-4 follow-up (same day): cloud-in-cell deposition (4 scatters
+per particle, flat streams + a four-store recogniser probe that
+found and fixed two gaps — named-index alloca chasing and dedup
+keying by delta base; probe now emits 4 regions). Leased still
+loses at every tested scale (~2.6–4× sequential at λ≥10; NVPTX
+transfer-bound; FP leased ~12–19× from per-window plan builds) —
+work scales linearly on both sides for this latency-bound kernel,
+so break-even needs per-item compute or amortised evidence
+(plan/cert reuse, `docs/plans/PIC_FOLLOWUPS.md` F2/F3). Tables in
+`demo/pic_sim/README.md`.
+
 ## 6. Interpretation
 
 - The substrate tax is ~10% on validation and ~3–4% end-to-end

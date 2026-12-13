@@ -689,6 +689,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- PIC CIC-4 follow-up F1 (2026-12-13): `--scheme cic4` flat
+  interleaved deposition (exact fixed-point bilinear split) +
+  four-store probe corpus `pic_cic4` (4 regions). Recogniser
+  fixes from the probe: named-index alloca chase in
+  `findIndexLoad` (single-store guard) and dedup key gains
+  `deltaBase`. Sweep: leased still loses everywhere (~2.6–4×
+  sequential at λ≥10; NVPTX transfer-bound; FP ~12–19× from
+  per-window plan builds) — CIC work scales linearly on both
+  sides. Tables in `demo/pic_sim/README.md`.
 - Threat model + mechanisation scoping (2026-12-13):
   `docs/THREAT_MODEL.md` written (T1–T12: forged contract/cert,
   tamper, replay, TOCTOU, lifecycle abuse, numeric forgery,

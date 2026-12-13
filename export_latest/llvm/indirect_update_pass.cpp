@@ -113,6 +113,28 @@ llvm::LoadInst *findIndexLoad(llvm::Value *v, int depth = 0) {
             stripCasts(load->getPointerOperand()))) {
       return load;
     }
+    // Named index variable: `long long c = index[i]; A[c] += ...`
+    // loads the subscript from a scalar alloca. Chase it only when
+    // the alloca has exactly one store site in the function (the
+    // assignment), so reassigned variables (loop counters have
+    // init + increment stores) can never be chased by mistake.
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(
+            stripCasts(load->getPointerOperand()))) {
+      llvm::Value *stored = nullptr;
+      int storeCount = 0;
+      for (auto &BB : *load->getFunction()) {
+        for (auto &I : BB) {
+          auto *st = llvm::dyn_cast<llvm::StoreInst>(&I);
+          if (st && st->getPointerOperand() == alloca) {
+            stored = st->getValueOperand();
+            ++storeCount;
+          }
+        }
+      }
+      if (storeCount == 1 && stored) {
+        return findIndexLoad(stored, depth + 1);
+      }
+    }
     return nullptr;
   }
 
@@ -2398,7 +2420,8 @@ struct IndirectUpdateModulePass
     {
       using DedupKey = std::tuple<std::string, std::string, std::string,
                                   std::string, std::string, std::string,
-                                  long long, bool, bool, long long, long long>;
+                                  long long, bool, bool, long long, long long,
+                                  std::string>;
       std::set<DedupKey> seen;
       std::vector<RegionInfo> deduped;
       deduped.reserve(regions.size());
@@ -2406,7 +2429,8 @@ struct IndirectUpdateModulePass
         DedupKey key{info.functionName, info.indexBase, info.outputBase,
                      info.kind,           info.reduction, info.deltaKind,
                      info.deltaConstant,  info.masked,    info.fpRelaxed,
-                     info.waveWidth,      info.waveMinDistance};
+                     info.waveWidth,      info.waveMinDistance,
+                     info.deltaBase};  // deltaBase: CIC-4 distinct delta arrays stay distinct; unroll clones share it and still merge
         if (seen.insert(std::move(key)).second) {
           deduped.push_back(std::move(info));
         }

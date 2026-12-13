@@ -113,6 +113,41 @@ schedules with per-window plan builds):
   regimes by raising `--steps` with static indices (not wired —
   positions currently move every step by design).
 
+## CIC-4 variant (cloud-in-cell, 4 deposits/particle)
+
+`--scheme cic4` splits each particle's weight over its four
+nearest cells (bilinear weights, exact fixed-point split for int,
+periodic boundaries) as flat interleaved streams — the same
+recognised kernels over 4× iterations. A four-store-per-iteration
+probe kernel (`compiler/tests/positive/pic_cic4.cpp`) additionally
+verifies the recogniser on the unfused form: it emits **4 regions**
+(one per delta array). Two recogniser gaps were found and fixed
+along the way: named index variables (`c = idx[p]; rho[c] += ...`
+now chased through single-store scalar allocas) and dedup keying
+(now includes the delta base, so distinct delta arrays in one
+function stay distinct regions while unroll clones still merge).
+
+CIC-4 results (int, deposit ms over 5 steps; float leased is
+again ~12–19× sequential — per-window plan builds):
+
+| λ | cluster | seq | atomic | priv | leased | leased-nvptx |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.1 | 0 | 1.4 | 5.2 | 38.3 | 72.3* | 99.1 |
+| 1 | 0.9 | 14.6 | 27.2 | 30.2 | 59.9 | 633.1 |
+| 10 | 0 | 147.2 | 226.9 | 316.2 | 442.0 | 3338.1 |
+| 100 | 0 | 1473.8 | 1772.6 | 1877.6 | 4888.0 | 29439.9 |
+
+\* small-size/warmup-dominated. All configurations exact
+(int) / within tolerance (float, maxdiff ≤ 2.3e-3 abs).
+
+CIC-4 does **not** flip the break-even: deposition work scales
+linearly in both implementations (the kernel is scatter-latency
+bound, not compute bound), so the leased pipeline overhead ratio
+stays ~2.6–4× at large λ. A leased win needs per-item *compute*
+far beyond the scatter itself, or amortised evidence (plan/cert
+reuse, PIC_FOLLOWUPS F2/F3) — quantified as future work in
+`docs/plans/PIC_FOLLOWUPS.md`.
+
 ## Reproducing the sweep
 
 ```bash
