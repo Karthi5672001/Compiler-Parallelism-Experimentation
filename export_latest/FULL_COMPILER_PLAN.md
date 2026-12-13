@@ -66,9 +66,12 @@ Tasks:
   separate-form forwarding (done in v2) locked by tests.
 - `demo/multi_tu` promoted to a release smoke test in CI.
 - Release packaging: `scripts/package_release.sh` tarball+checksums+
-  fresh-extract verify (done) → Homebrew formula (macOS) and
-  tarball install docs (Linux/WSL2); codesigning/notarization only
-  if distributing binaries (decision point, not default).
+  fresh-extract verify (done, run-verified 2026-12-12) → Homebrew
+  formula draft at `Formula/semantic-leases.rb` (source build;
+  decision recorded 2026-12-12: source-only distribution, no
+  notarization until binary distribution is explicitly decided;
+  formula sha256/URL to be refreshed when the release asset is
+  uploaded) and tarball install docs (Linux/WSL2).
 - Gate: fresh-machine install from artefacts only; 3-TU certified
   demo builds and runs; single-TU path regression green.
 

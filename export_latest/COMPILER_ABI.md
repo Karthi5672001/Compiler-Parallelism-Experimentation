@@ -90,8 +90,10 @@ otherwise fail closed. Payload is the same v2 contract document.
 
 Stage-5 suite pins: legacy-shape acceptance, unknown-token and
 empty-contract rejection, signing tamper/unknown-kid paths, and
-certificate size/digest binding. Cross-version contract fixtures
-(old document → new runtime) are added whenever the schema gains
-fields. The reverse direction (new document → old runtime) is
-covered by the `schemaVersion > 2` fail-closed rule where the
-major bumps, and by additive-field tolerance within v2.
+certificate size/digest binding. Cross-version compatibility was
+verified empirically 2026-12-12 in both directions at the
+`42ce643` → current boundary: the previous runtime executes a
+current contract correctly (additive v2 fields tolerated), and
+the current runtime executes the previous contract correctly.
+The reverse major-bump direction is covered by the
+`schemaVersion > 2` fail-closed rule.
