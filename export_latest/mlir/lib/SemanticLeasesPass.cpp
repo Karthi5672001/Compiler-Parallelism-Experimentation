@@ -395,6 +395,10 @@ struct DetectedRegion {
   // Stage-15 broadening: reduction op + delta source + masking.
   std::string reduction = "addition";
   std::string deltaKind = "work";  // work | constant | array
+  // FP relaxed regions (arith.addf RMW; mirrors LLVM pass):
+  // semantics/value_width/numerical mode switch on fpRelaxed.
+  bool fpRelaxed = false;
+  long long fpBits = 64;
   long long deltaConstant = 0;
   Value deltaBaseValue;
   std::string deltaBase;
@@ -441,6 +445,8 @@ std::string regionHash(const DetectedRegion &info) {
                std::string(info.unknownCalls ? "true" : "false");
   canonical += "|op=" + info.reduction + "|delta=" + info.deltaKind + ":" +
                std::to_string(info.deltaConstant) +
+               "|fp=" +
+               std::string(info.fpRelaxed ? std::to_string(info.fpBits) : "0") +
                "|masked=" + std::string(info.masked ? "1" : "0") +
                "|kind=" + info.kind +
                "|wave=" + std::to_string(info.waveWidth) + ":" +
@@ -882,9 +888,15 @@ bool matchLoop(Operation *loop, Value inductionVar,
 
     // Stage-15 broadening: binop/min/max RMW or gather overwrite.
     Operation *valDef = store.getValue().getDefiningOp();
-    if (!valDef || !store.getValue().getType().isInteger(64)) {
+    const Type storeTy = store.getValue().getType();
+    const bool storeIsI64 = storeTy.isInteger(64);
+    const bool storeIsFp = storeTy.isF32() || storeTy.isF64();
+    if (!valDef || (!storeIsI64 && !storeIsFp)) {
       return WalkResult::advance();
     }
+    const bool fpRelaxed = storeIsFp;
+    const int fpBits =
+        storeIsFp ? static_cast<int>(storeTy.getIntOrFloatBitWidth()) : 64;
     std::string reduction;
     Value deltaOperand;
     bool isOverwrite = false;
@@ -903,7 +915,26 @@ bool matchLoop(Operation *loop, Value inductionVar,
       }
       return false;
     };
-    if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::MinSIOp,
+    if (fpRelaxed) {
+      // FP RMW: only arith.addf has certified segment semantics
+      // (mirrors LLVM pass); subf/mulf/overwrite are refused.
+      if (!isa<arith::AddFOp>(valDef)) {
+        return WalkResult::advance();
+      }
+      reduction = "addition";
+      bool foundReload = false;
+      for (Value operand : valDef->getOperands()) {
+        if (operandIsReload(operand)) {
+          deltaOperand = operand == valDef->getOperand(0)
+                             ? valDef->getOperand(1)
+                             : valDef->getOperand(0);
+          foundReload = true;
+        }
+      }
+      if (!foundReload) {
+        return WalkResult::advance();
+      }
+    } else if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::MinSIOp,
             arith::MinUIOp, arith::MaxSIOp, arith::MaxUIOp>(valDef)) {
       reduction = isa<arith::AddIOp>(valDef)
                       ? "addition"
@@ -966,6 +997,32 @@ bool matchLoop(Operation *loop, Value inductionVar,
         }
         alias = "proved_disjoint";
       }
+      if (fpRelaxed) {
+        // FP delta exactness (mirrors LLVM pass): only an FP
+        // constant (encoded below as IEEE bits) or a same-type
+        // gather load is representable; work-shaped/cast deltas
+        // would be misread by the runtime.
+        bool okDelta = false;
+        if (auto constant =
+                deltaOperand.getDefiningOp<arith::ConstantOp>()) {
+          okDelta = llvm::isa<FloatAttr>(constant.getValueAttr());
+        } else if (auto load =
+                       deltaOperand.getDefiningOp<memref::LoadOp>()) {
+          if (auto shapedTy =
+                  dyn_cast<ShapedType>(load.getMemref().getType())) {
+            okDelta = shapedTy.getElementType() == storeTy;
+          }
+        } else if (auto load =
+                       deltaOperand.getDefiningOp<affine::AffineLoadOp>()) {
+          if (auto shapedTy =
+                  dyn_cast<ShapedType>(load.getMemref().getType())) {
+            okDelta = shapedTy.getElementType() == storeTy;
+          }
+        }
+        if (!okDelta) {
+          continue;
+        }
+      }
       info.loop = loop;
       info.indexBaseValue = indexMemref;
       info.outputBaseValue = store.getMemref();
@@ -974,6 +1031,8 @@ bool matchLoop(Operation *loop, Value inductionVar,
       info.indexExpr.form = indexExpressionForm(info.indexExpr);
       info.indexOutputAlias = alias;
       info.reduction = reduction;
+      info.fpRelaxed = fpRelaxed;
+      info.fpBits = fpBits;
       if (isOverwrite) {
         info.deltaKind = "array";
         if (auto load = dyn_cast<memref::LoadOp>(valDef)) {
@@ -987,6 +1046,13 @@ bool matchLoop(Operation *loop, Value inductionVar,
                 llvm::dyn_cast<IntegerAttr>(constant.getValueAttr())) {
           info.deltaKind = "constant";
           info.deltaConstant = intAttr.getInt();
+        } else if (auto floatAttr = llvm::dyn_cast<FloatAttr>(
+                       constant.getValueAttr())) {
+          // FP constant delta: IEEE bits as the integer
+          // constant (runtime recovers via int64 -> uint64).
+          info.deltaKind = "constant";
+          info.deltaConstant = static_cast<long long>(
+              floatAttr.getValue().bitcastToAPInt().getZExtValue());
         }
       } else if (auto load =
                      deltaOperand.getDefiningOp<memref::LoadOp>()) {
@@ -1079,9 +1145,15 @@ bool matchLinalgGeneric(linalg::GenericOp generic, DetectedRegion &info) {
       return WalkResult::advance();
     }
     Operation *valDef = store.getValue().getDefiningOp();
-    if (!valDef || !store.getValue().getType().isInteger(64)) {
+    const Type storeTy = store.getValue().getType();
+    const bool storeIsI64 = storeTy.isInteger(64);
+    const bool storeIsFp = storeTy.isF32() || storeTy.isF64();
+    if (!valDef || (!storeIsI64 && !storeIsFp)) {
       return WalkResult::advance();
     }
+    const bool fpRelaxed = storeIsFp;
+    const int fpBits =
+        storeIsFp ? static_cast<int>(storeTy.getIntOrFloatBitWidth()) : 64;
     std::string reduction;
     Value deltaOperand;
     bool isOverwrite = false;
@@ -1100,7 +1172,26 @@ bool matchLinalgGeneric(linalg::GenericOp generic, DetectedRegion &info) {
       }
       return false;
     };
-    if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::MinSIOp,
+    if (fpRelaxed) {
+      // FP RMW: only arith.addf has certified segment semantics
+      // (mirrors LLVM pass); subf/mulf/overwrite are refused.
+      if (!isa<arith::AddFOp>(valDef)) {
+        return WalkResult::advance();
+      }
+      reduction = "addition";
+      bool foundReload = false;
+      for (Value operand : valDef->getOperands()) {
+        if (operandIsReload(operand)) {
+          deltaOperand = operand == valDef->getOperand(0)
+                             ? valDef->getOperand(1)
+                             : valDef->getOperand(0);
+          foundReload = true;
+        }
+      }
+      if (!foundReload) {
+        return WalkResult::advance();
+      }
+    } else if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::MinSIOp,
             arith::MinUIOp, arith::MaxSIOp, arith::MaxUIOp>(valDef)) {
       reduction = isa<arith::AddIOp>(valDef)
                       ? "addition"
@@ -1168,6 +1259,32 @@ bool matchLinalgGeneric(linalg::GenericOp generic, DetectedRegion &info) {
         }
         alias = "proved_disjoint";
       }
+      if (fpRelaxed) {
+        // FP delta exactness (mirrors LLVM pass): only an FP
+        // constant (encoded below as IEEE bits) or a same-type
+        // gather load is representable; work-shaped/cast deltas
+        // would be misread by the runtime.
+        bool okDelta = false;
+        if (auto constant =
+                deltaOperand.getDefiningOp<arith::ConstantOp>()) {
+          okDelta = llvm::isa<FloatAttr>(constant.getValueAttr());
+        } else if (auto load =
+                       deltaOperand.getDefiningOp<memref::LoadOp>()) {
+          if (auto shapedTy =
+                  dyn_cast<ShapedType>(load.getMemref().getType())) {
+            okDelta = shapedTy.getElementType() == storeTy;
+          }
+        } else if (auto load =
+                       deltaOperand.getDefiningOp<affine::AffineLoadOp>()) {
+          if (auto shapedTy =
+                  dyn_cast<ShapedType>(load.getMemref().getType())) {
+            okDelta = shapedTy.getElementType() == storeTy;
+          }
+        }
+        if (!okDelta) {
+          continue;
+        }
+      }
       info.loop = genericOp;
       info.indexBaseValue = indexMemref;
       info.outputBaseValue = store.getMemref();
@@ -1176,6 +1293,8 @@ bool matchLinalgGeneric(linalg::GenericOp generic, DetectedRegion &info) {
       info.indexExpr.form = indexExpressionForm(info.indexExpr);
       info.indexOutputAlias = alias;
       info.reduction = reduction;
+      info.fpRelaxed = fpRelaxed;
+      info.fpBits = fpBits;
       if (isOverwrite) {
         info.deltaKind = "array";
         if (auto load = dyn_cast<memref::LoadOp>(valDef)) {
@@ -1189,6 +1308,13 @@ bool matchLinalgGeneric(linalg::GenericOp generic, DetectedRegion &info) {
                 llvm::dyn_cast<IntegerAttr>(constant.getValueAttr())) {
           info.deltaKind = "constant";
           info.deltaConstant = intAttr.getInt();
+        } else if (auto floatAttr = llvm::dyn_cast<FloatAttr>(
+                       constant.getValueAttr())) {
+          // FP constant delta: IEEE bits as the integer
+          // constant (runtime recovers via int64 -> uint64).
+          info.deltaKind = "constant";
+          info.deltaConstant = static_cast<long long>(
+              floatAttr.getValue().bitcastToAPInt().getZExtValue());
         }
       } else if (auto load =
                      deltaOperand.getDefiningOp<memref::LoadOp>()) {
@@ -1281,7 +1407,10 @@ std::string requirementsJson(int regionId, const DetectedRegion &info) {
   out += "    \"dependence\": {\n";
   out += "      \"conflict_free\": \"preferred\",\n";
   out += "      \"reduction\": \"" + info.reduction + "\",\n";
-  out += "      \"semantics\": \"integer_modular\",\n";
+  out += "      \"semantics\": \"" +
+         std::string(info.fpRelaxed ? "floating_point_relaxed"
+                                    : "integer_modular") +
+         "\",\n";
   out += "      \"overflow\": {\n";
   out += "        \"no_signed_wrap\": false,\n";
   out += "        \"no_unsigned_wrap\": false\n";
@@ -1291,7 +1420,8 @@ std::string requirementsJson(int regionId, const DetectedRegion &info) {
     out += ", \"constant\": " + std::to_string(info.deltaConstant);
   }
   out += "},\n";
-  out += "      \"value_width_bits\": 64,\n";
+  out += "      \"value_width_bits\": " +
+         std::to_string(info.fpRelaxed ? info.fpBits : 64) + ",\n";
   out += "      \"saturating\": false,\n";
   out += "      \"masked\": " + std::string(info.masked ? "true" : "false");
   if (info.wavefront) {
@@ -1303,7 +1433,8 @@ std::string requirementsJson(int regionId, const DetectedRegion &info) {
   out += "\n";
   out += "    },\n";
   out += "    \"numerical\": {\n";
-  out += "      \"mode\": \"strict\"\n";
+  out += "      \"mode\": \"" +
+         std::string(info.fpRelaxed ? "relaxed" : "strict") + "\"\n";
   out += "    },\n";
   out += "    \"effects\": {\n";
   out += "      \"unknown_calls\": " +

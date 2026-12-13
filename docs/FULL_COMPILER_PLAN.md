@@ -105,7 +105,10 @@ Order by prevalence × evidence tractability:
    schema field), FP subtraction/multiplication/overwrite
    (`fp_sub/mul/overwrite`, no certified segment semantics;
    schema reduction enum has no multiplication). MLIR-side FP
-   recognition remains future work.
+   recognition added 2026-12-13 (scf/affine loops and
+   `linalg.generic` bodies; corpora `fp_gather`, `fp_const`,
+   `fp_gather_f32`, negatives `fp_work`, `fp_sub`; LLVM 18 + 20
+   suites green).
 2. Stencil generality: distance vectors beyond ±1 cells (general
    affine offsets), flattened-dynamic width (runtime sqrt inference
    exists for nested-GEP form). Status 2026-12-13: 1-D uniform-

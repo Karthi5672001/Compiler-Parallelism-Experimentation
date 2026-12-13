@@ -85,7 +85,7 @@ Order by expected real-code prevalence:
    deltas exact (`fp_indirect_add`, `fp_gather_double`,
    `fp_const`); work-shaped/cast/sub/mul/overwrite FP shapes
    measured and refused (see FULL_COMPILER_PLAN P3.1).
-   MLIR-side FP remains future work.
+   MLIR-side FP recognizer done 2026-12-13 (LLVM 18 + 20 green).
 2. **Stencil generality**: distance vectors beyond ±1 cells
    (general affine offsets), dynamic-width flattened form.
 3. **MLIR linalg/tensor patterns** (F3.6).

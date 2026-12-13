@@ -620,8 +620,12 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   as are FP sub/mul/overwrite (`fp_sub`, `fp_mul`,
   `fp_overwrite`; no certified segment semantics, no
   multiplication in the schema enum). Compiler suite green
-  (55 PASS), indirect parity 100%. MLIR FP side still refused
-  (matcher is i64-only) — future work.
+  (55 PASS), indirect parity 100%. MLIR-side FP recognizer
+  added the same day (both loop and `linalg.generic` matchers;
+  relaxed semantics/width/mode emission; FP constant bits;
+  work/cast/sub refusals mirrored; corpora `fp_gather`,
+  `fp_const`, `fp_gather_f32`, `fp_work`, `fp_sub`; MLIR suites
+  green on LLVM 18 and 20).
 - Container-indirect assessment (2026-12-13): probes measured —
   field-pointer and fixed member-array forms refused by the
   alias policy (both bases resolve to the container root);
