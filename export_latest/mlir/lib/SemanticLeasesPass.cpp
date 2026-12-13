@@ -2147,6 +2147,7 @@ void detectWavefrontMLIR(func::FuncOp function,
 void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   if (trip <= 0 || loop.getNumResults() != 0) return;
   loop.getContext()->getOrLoadDialect<gpu::GPUDialect>();
+  if (loop.getBodyRegion().empty()) return;
   Block &body = loop.getBodyRegion().front();
   bool bad = false;
   body.walk([&](Operation *op) {
@@ -2166,7 +2167,14 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
       builder.create<arith::AddIOp>(loc, cTrip, c255), c256);
   auto launch = builder.create<gpu::LaunchOp>(loc, gridX, c1, c1, c256,
                                       c1, c1);
-  Block &launchBody = launch.getBody().front();
+  // LLVM 23's gpu.launch builder does not pre-create the body
+  // block (front() on the empty region segfaulted hosted macOS
+  // CI); create it when absent. No-op on LLVM 18. (getRegion(0)
+  // is the version-stable accessor; LaunchOp has no
+  // getBodyRegion() on LLVM 18.)
+  Region &launchRegion = launch.getOperation()->getRegion(0);
+  if (launchRegion.empty()) launchRegion.push_back(new Block());
+  Block &launchBody = launchRegion.front();
   builder.setInsertionPointToStart(&launchBody);
   Value tid = builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
   Value bid = builder.create<gpu::BlockIdOp>(loc, gpu::Dimension::x);
@@ -2177,6 +2185,8 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
                                         arith::CmpIPredicate::ult, iv,
                                         cTrip);
   auto ifOp = builder.create<scf::IfOp>(loc, inRange, false);
+  if (ifOp.getThenRegion().empty())
+    ifOp.getThenRegion().push_back(new Block());
   // scf.if builder pre-creates region terminators; drop the
   // then-region yield so cloned ops do not land after it.
   Block &thenBlock = ifOp.getThenRegion().front();
@@ -2254,11 +2264,16 @@ struct SemanticLeasesPass
       // detection/emission data is collected; emission below
       // uses the stored outside-loop SSA values only.
       if (std::getenv("SEMANTIC_LEASES_MLIR_GPU_LAUNCH") != nullptr) {
+        // Outlining erases the loop; multi-region infos sharing
+        // one loop must not outline it twice (use-after-erase).
+        std::set<Operation *> outlinedLoops;
         for (DetectedRegion &info : functionRegions) {
           if (info.kind != "indirect_update" || info.wavefront) continue;
           if (!info.loop || !isa<scf::ForOp>(info.loop)) continue;
+          if (outlinedLoops.count(info.loop)) continue;
           if (!isa<MemRefType>(info.outputBaseValue.getType())) continue;
           if (info.tripCount <= 0) continue;
+          outlinedLoops.insert(info.loop);
           outlineMemrefLoopToGpuLaunch(
               cast<scf::ForOp>(info.loop), info.tripCount);
         }
