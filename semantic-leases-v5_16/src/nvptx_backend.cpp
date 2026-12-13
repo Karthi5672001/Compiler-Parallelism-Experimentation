@@ -1552,6 +1552,500 @@ DONE:
 DONE:
     ret;
 }
+// Plan D certified segment-plan execution: one thread per segment,
+// mode semantics mirror fp_apply_plan_range in backends.cpp exactly
+// (pure add/sub/compare sequences, so results are bitwise equal).
+// Modes: 0 Sequential, 1 Tree, 2 Partial4, 3 Neumaier, 4 Fp64Accum.
+.visible .entry sl_fp_seg_plan(
+    .param .u64 p_deltas,
+    .param .u64 p_order,
+    .param .u64 p_starts,
+    .param .u64 p_modes,
+    .param .u64 p_dests,
+    .param .u64 p_output,
+    .param .u64 p_scratch,
+    .param .u32 p_seg_count,
+    .param .u64 p_begin,
+    .param .u32 p_work_scale,
+    .param .u32 p_use_deltas,
+    .param .u32 p_dest_offset)
+{
+    .reg .u32 %r_tid;
+    .reg .u32 %r_cta;
+    .reg .u32 %r_nt;
+    .reg .u32 %r_gid;
+    .reg .u32 %r_count;
+    .reg .u32 %r_b;
+    .reg .u32 %r_e;
+    .reg .u32 %r_k;
+    .reg .u32 %r_kk;
+    .reg .u32 %r_off;
+    .reg .u32 %r_mode;
+    .reg .u32 %r_lane;
+    .reg .u32 %r_tmp32;
+    .reg .u32 %r_stride;
+    .reg .u32 %r_p;
+    .reg .u32 %r_pe;
+    .reg .u32 %r_len;
+    .reg .u32 %r_destoff;
+    .reg .s32 %r_dest;
+    .reg .u32 %r_scale;
+    .reg .u32 %r_iters;
+    .reg .u32 %r_twenty;
+    .reg .u32 %r_shift;
+    .reg .u32 %r_use_deltas;
+    .reg .b32 %r_sbits;
+    .reg .f32 %r_x0;
+    .reg .f32 %r_result;
+    .reg .f32 %r_acc;
+    .reg .f32 %r_a0;
+    .reg .f32 %r_a1;
+    .reg .f32 %r_a2;
+    .reg .f32 %r_a3;
+    .reg .f32 %r_sum;
+    .reg .f32 %r_c;
+    .reg .f32 %r_t;
+    .reg .f32 %r_d;
+    .reg .f32 %r_asum;
+    .reg .f32 %r_ad;
+    .reg .f32 %r_tmp1;
+    .reg .f32 %r_tv0;
+    .reg .f32 %r_tv1;
+    .reg .f32 %r_scale_f;
+    .reg .f64 %r_acc64;
+    .reg .f64 %r_x0d;
+    .reg .f64 %r_dd;
+    .reg .u64 %r_deltas;
+    .reg .u64 %r_order;
+    .reg .u64 %r_starts;
+    .reg .u64 %r_modes;
+    .reg .u64 %r_dests;
+    .reg .u64 %r_output;
+    .reg .u64 %r_scratch;
+    .reg .u64 %r_begin;
+    .reg .u64 %r_gid64;
+    .reg .u64 %r_k64;
+    .reg .u64 %r_idx64;
+    .reg .u64 %r_dest64;
+    .reg .u64 %r_four;
+    .reg .u64 %r_addr;
+    .reg .u64 %r_x;
+    .reg .u64 %r_tmp;
+    .reg .u64 %r_delta;
+    .reg .u64 %r_mul;
+    .reg .u64 %r_addc;
+    .reg .u64 %r_mask1023;
+    .reg .u64 %r_zb64;
+    .reg .pred %r_pred;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_cta, %ctaid.x;
+    mov.u32 %r_nt, %ntid.x;
+    mad.lo.u32 %r_gid, %r_cta, %r_nt, %r_tid;
+
+    ld.param.u32 %r_count, [p_seg_count];
+    setp.ge.u32 %r_pred, %r_gid, %r_count;
+    @%r_pred bra DONE;
+
+    ld.param.u64 %r_deltas, [p_deltas];
+    ld.param.u64 %r_order, [p_order];
+    ld.param.u64 %r_starts, [p_starts];
+    ld.param.u64 %r_modes, [p_modes];
+    ld.param.u64 %r_dests, [p_dests];
+    ld.param.u64 %r_output, [p_output];
+    ld.param.u64 %r_scratch, [p_scratch];
+    ld.param.u64 %r_begin, [p_begin];
+    ld.param.u32 %r_scale, [p_work_scale];
+    ld.param.u32 %r_use_deltas, [p_use_deltas];
+    ld.param.u32 %r_destoff, [p_dest_offset];
+    mov.u64 %r_four, 4;
+
+    cvt.u64.u32 %r_gid64, %r_gid;
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_starts, %r_addr;
+    ld.global.u32 %r_b, [%r_addr];
+    mov.u64 %r_tmp, 1;
+    add.u64 %r_addr, %r_addr, %r_four;
+    ld.global.u32 %r_e, [%r_addr];
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_modes, %r_addr;
+    ld.global.u32 %r_mode, [%r_addr];
+
+    mul.lo.u64 %r_addr, %r_gid64, %r_four;
+    add.u64 %r_addr, %r_dests, %r_addr;
+    ld.global.s32 %r_dest, [%r_addr];
+    cvt.u64.s32 %r_dest64, %r_dest;
+    cvt.u64.u32 %r_idx64, %r_destoff;
+    sub.u64 %r_dest64, %r_dest64, %r_idx64;
+    mul.lo.u64 %r_addr, %r_dest64, %r_four;
+    add.u64 %r_addr, %r_output, %r_addr;
+    ld.global.f32 %r_x0, [%r_addr];
+    mov.f32 %r_result, %r_x0;
+
+    setp.eq.u32 %r_pred, %r_mode, 1;
+    @%r_pred bra MODE_TREE;
+    setp.eq.u32 %r_pred, %r_mode, 2;
+    @%r_pred bra MODE_P4;
+    setp.eq.u32 %r_pred, %r_mode, 3;
+    @%r_pred bra MODE_NEU;
+    setp.eq.u32 %r_pred, %r_mode, 4;
+    @%r_pred bra MODE_FP64;
+    setp.eq.u32 %r_pred, %r_mode, 0;
+    @!%r_pred bra STORE;
+
+MODE_SEQ:
+    mov.f32 %r_acc, %r_x0;
+    mov.u32 %r_k, %r_b;
+SEQ_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_e;
+    @%r_pred bra SEQ_DONE;
+    cvt.u64.u32 %r_k64, %r_k;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_order, %r_addr;
+    ld.global.u32 %r_off, [%r_addr];
+    setp.eq.u32 %r_pred, %r_use_deltas, 0;
+    @%r_pred bra DW_SEQ;
+    cvt.u64.u32 %r_idx64, %r_off;
+    mul.lo.u64 %r_addr, %r_idx64, %r_four;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.f32 %r_d, [%r_addr];
+    bra DD_SEQ;
+DW_SEQ:
+    cvt.u64.u32 %r_x, %r_off;
+    add.u64 %r_x, %r_x, %r_begin;
+    add.u64 %r_x, %r_x, 1;
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_addc, 1013904223;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask1023, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+    mov.u32 %r_kk, 0;
+WL_SEQ:
+    setp.ge.u32 %r_pred, %r_kk, %r_iters;
+    @%r_pred bra WD_SEQ;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_addc;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_kk, %r_kk, 1;
+    bra WL_SEQ;
+WD_SEQ:
+    and.b64 %r_delta, %r_x, %r_mask1023;
+    cvt.rn.f32.u64 %r_d, %r_delta;
+    mov.b32 %r_sbits, 0x3a800000;
+    mov.f32 %r_scale_f, %r_sbits;
+    mul.f32 %r_d, %r_d, %r_scale_f;
+DD_SEQ:
+    add.f32 %r_acc, %r_acc, %r_d;
+    add.u32 %r_k, %r_k, 1;
+    bra SEQ_LOOP;
+SEQ_DONE:
+    mov.f32 %r_result, %r_acc;
+    bra STORE;
+
+MODE_TREE:
+    mov.u32 %r_k, %r_b;
+TI_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_e;
+    @%r_pred bra TI_DONE;
+    cvt.u64.u32 %r_k64, %r_k;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_order, %r_addr;
+    ld.global.u32 %r_off, [%r_addr];
+    setp.eq.u32 %r_pred, %r_use_deltas, 0;
+    @%r_pred bra DW_TREE;
+    cvt.u64.u32 %r_idx64, %r_off;
+    mul.lo.u64 %r_addr, %r_idx64, %r_four;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.f32 %r_d, [%r_addr];
+    bra DD_TREE;
+DW_TREE:
+    cvt.u64.u32 %r_x, %r_off;
+    add.u64 %r_x, %r_x, %r_begin;
+    add.u64 %r_x, %r_x, 1;
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_addc, 1013904223;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask1023, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+    mov.u32 %r_kk, 0;
+WL_TREE:
+    setp.ge.u32 %r_pred, %r_kk, %r_iters;
+    @%r_pred bra WD_TREE;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_addc;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_kk, %r_kk, 1;
+    bra WL_TREE;
+WD_TREE:
+    and.b64 %r_delta, %r_x, %r_mask1023;
+    cvt.rn.f32.u64 %r_d, %r_delta;
+    mov.b32 %r_sbits, 0x3a800000;
+    mov.f32 %r_scale_f, %r_sbits;
+    mul.f32 %r_d, %r_d, %r_scale_f;
+DD_TREE:
+    cvt.u64.u32 %r_k64, %r_k;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_scratch, %r_addr;
+    st.global.f32 [%r_addr], %r_d;
+    add.u32 %r_k, %r_k, 1;
+    bra TI_LOOP;
+TI_DONE:
+    sub.u32 %r_len, %r_e, %r_b;
+    mov.u32 %r_stride, 1;
+TR_OUTER:
+    setp.ge.u32 %r_pred, %r_stride, %r_len;
+    @%r_pred bra TR_DONE;
+    mov.u32 %r_p, 0;
+TR_INNER:
+    add.u32 %r_pe, %r_p, %r_stride;
+    setp.ge.u32 %r_pred, %r_pe, %r_len;
+    @%r_pred bra TR_NEXT;
+    add.u32 %r_tmp32, %r_b, %r_p;
+    cvt.u64.u32 %r_k64, %r_tmp32;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_scratch, %r_addr;
+    ld.global.f32 %r_tv0, [%r_addr];
+    add.u32 %r_tmp32, %r_b, %r_pe;
+    cvt.u64.u32 %r_k64, %r_tmp32;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_scratch, %r_addr;
+    ld.global.f32 %r_tv1, [%r_addr];
+    add.f32 %r_tv0, %r_tv0, %r_tv1;
+    add.u32 %r_tmp32, %r_b, %r_p;
+    cvt.u64.u32 %r_k64, %r_tmp32;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_scratch, %r_addr;
+    st.global.f32 [%r_addr], %r_tv0;
+    mov.u32 %r_tmp32, 2;
+    mul.lo.u32 %r_tmp32, %r_tmp32, %r_stride;
+    add.u32 %r_p, %r_p, %r_tmp32;
+    bra TR_INNER;
+TR_NEXT:
+    add.u32 %r_stride, %r_stride, %r_stride;
+    bra TR_OUTER;
+TR_DONE:
+    setp.eq.u32 %r_pred, %r_len, 0;
+    @%r_pred bra STORE;
+    cvt.u64.u32 %r_k64, %r_b;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_scratch, %r_addr;
+    ld.global.f32 %r_tv0, [%r_addr];
+    add.f32 %r_result, %r_x0, %r_tv0;
+    bra STORE;
+
+MODE_P4:
+    mov.b32 %r_sbits, 0;
+    mov.f32 %r_a0, %r_sbits;
+    mov.f32 %r_a1, %r_sbits;
+    mov.f32 %r_a2, %r_sbits;
+    mov.f32 %r_a3, %r_sbits;
+    mov.u32 %r_k, %r_b;
+P4_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_e;
+    @%r_pred bra P4_DONE;
+    cvt.u64.u32 %r_k64, %r_k;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_order, %r_addr;
+    ld.global.u32 %r_off, [%r_addr];
+    setp.eq.u32 %r_pred, %r_use_deltas, 0;
+    @%r_pred bra DW_P4;
+    cvt.u64.u32 %r_idx64, %r_off;
+    mul.lo.u64 %r_addr, %r_idx64, %r_four;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.f32 %r_d, [%r_addr];
+    bra DD_P4;
+DW_P4:
+    cvt.u64.u32 %r_x, %r_off;
+    add.u64 %r_x, %r_x, %r_begin;
+    add.u64 %r_x, %r_x, 1;
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_addc, 1013904223;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask1023, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+    mov.u32 %r_kk, 0;
+WL_P4:
+    setp.ge.u32 %r_pred, %r_kk, %r_iters;
+    @%r_pred bra WD_P4;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_addc;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_kk, %r_kk, 1;
+    bra WL_P4;
+WD_P4:
+    and.b64 %r_delta, %r_x, %r_mask1023;
+    cvt.rn.f32.u64 %r_d, %r_delta;
+    mov.b32 %r_sbits, 0x3a800000;
+    mov.f32 %r_scale_f, %r_sbits;
+    mul.f32 %r_d, %r_d, %r_scale_f;
+DD_P4:
+    sub.u32 %r_lane, %r_k, %r_b;
+    mov.u32 %r_tmp32, 4;
+    rem.u32 %r_lane, %r_lane, %r_tmp32;
+    setp.eq.u32 %r_pred, %r_lane, 0;
+    @%r_pred bra P4_A0;
+    setp.eq.u32 %r_pred, %r_lane, 1;
+    @%r_pred bra P4_A1;
+    setp.eq.u32 %r_pred, %r_lane, 2;
+    @%r_pred bra P4_A2;
+    add.f32 %r_a3, %r_a3, %r_d;
+    bra P4_NEXT;
+P4_A0:
+    add.f32 %r_a0, %r_a0, %r_d;
+    bra P4_NEXT;
+P4_A1:
+    add.f32 %r_a1, %r_a1, %r_d;
+    bra P4_NEXT;
+P4_A2:
+    add.f32 %r_a2, %r_a2, %r_d;
+P4_NEXT:
+    add.u32 %r_k, %r_k, 1;
+    bra P4_LOOP;
+P4_DONE:
+    add.f32 %r_tv0, %r_a0, %r_a1;
+    add.f32 %r_tv1, %r_a2, %r_a3;
+    add.f32 %r_tv0, %r_tv0, %r_tv1;
+    add.f32 %r_result, %r_x0, %r_tv0;
+    bra STORE;
+
+MODE_NEU:
+    mov.b32 %r_sbits, 0;
+    mov.f32 %r_sum, %r_sbits;
+    mov.f32 %r_c, %r_sbits;
+    mov.u32 %r_k, %r_b;
+NEU_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_e;
+    @%r_pred bra NEU_DONE;
+    cvt.u64.u32 %r_k64, %r_k;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_order, %r_addr;
+    ld.global.u32 %r_off, [%r_addr];
+    setp.eq.u32 %r_pred, %r_use_deltas, 0;
+    @%r_pred bra DW_NEU;
+    cvt.u64.u32 %r_idx64, %r_off;
+    mul.lo.u64 %r_addr, %r_idx64, %r_four;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.f32 %r_d, [%r_addr];
+    bra DD_NEU;
+DW_NEU:
+    cvt.u64.u32 %r_x, %r_off;
+    add.u64 %r_x, %r_x, %r_begin;
+    add.u64 %r_x, %r_x, 1;
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_addc, 1013904223;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask1023, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+    mov.u32 %r_kk, 0;
+WL_NEU:
+    setp.ge.u32 %r_pred, %r_kk, %r_iters;
+    @%r_pred bra WD_NEU;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_addc;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_kk, %r_kk, 1;
+    bra WL_NEU;
+WD_NEU:
+    and.b64 %r_delta, %r_x, %r_mask1023;
+    cvt.rn.f32.u64 %r_d, %r_delta;
+    mov.b32 %r_sbits, 0x3a800000;
+    mov.f32 %r_scale_f, %r_sbits;
+    mul.f32 %r_d, %r_d, %r_scale_f;
+DD_NEU:
+    add.f32 %r_t, %r_sum, %r_d;
+    abs.f32 %r_asum, %r_sum;
+    abs.f32 %r_ad, %r_d;
+    setp.ge.f32 %r_pred, %r_asum, %r_ad;
+    @%r_pred bra NEU_GE;
+    sub.f32 %r_tmp1, %r_d, %r_t;
+    add.f32 %r_tmp1, %r_tmp1, %r_sum;
+    add.f32 %r_c, %r_c, %r_tmp1;
+    bra NEU_NEXT;
+NEU_GE:
+    sub.f32 %r_tmp1, %r_sum, %r_t;
+    add.f32 %r_tmp1, %r_tmp1, %r_d;
+    add.f32 %r_c, %r_c, %r_tmp1;
+NEU_NEXT:
+    mov.f32 %r_sum, %r_t;
+    add.u32 %r_k, %r_k, 1;
+    bra NEU_LOOP;
+NEU_DONE:
+    add.f32 %r_tmp1, %r_sum, %r_c;
+    add.f32 %r_result, %r_x0, %r_tmp1;
+    bra STORE;
+
+MODE_FP64:
+    mov.u64 %r_zb64, 0;
+    mov.b64 %r_acc64, %r_zb64;
+    mov.u32 %r_k, %r_b;
+F64_LOOP:
+    setp.ge.u32 %r_pred, %r_k, %r_e;
+    @%r_pred bra F64_DONE;
+    cvt.u64.u32 %r_k64, %r_k;
+    mul.lo.u64 %r_addr, %r_k64, %r_four;
+    add.u64 %r_addr, %r_order, %r_addr;
+    ld.global.u32 %r_off, [%r_addr];
+    setp.eq.u32 %r_pred, %r_use_deltas, 0;
+    @%r_pred bra DW_F64;
+    cvt.u64.u32 %r_idx64, %r_off;
+    mul.lo.u64 %r_addr, %r_idx64, %r_four;
+    add.u64 %r_addr, %r_deltas, %r_addr;
+    ld.global.f32 %r_d, [%r_addr];
+    bra DD_F64;
+DW_F64:
+    cvt.u64.u32 %r_x, %r_off;
+    add.u64 %r_x, %r_x, %r_begin;
+    add.u64 %r_x, %r_x, 1;
+    mov.u64 %r_mul, 1664525;
+    mov.u64 %r_addc, 1013904223;
+    mov.u32 %r_shift, 13;
+    mov.u64 %r_mask1023, 1023;
+    mov.u32 %r_twenty, 20;
+    mul.lo.u32 %r_iters, %r_scale, %r_twenty;
+    mov.u32 %r_kk, 0;
+WL_F64:
+    setp.ge.u32 %r_pred, %r_kk, %r_iters;
+    @%r_pred bra WD_F64;
+    mul.lo.u64 %r_x, %r_x, %r_mul;
+    add.u64 %r_x, %r_x, %r_addc;
+    shr.u64 %r_tmp, %r_x, %r_shift;
+    xor.b64 %r_x, %r_x, %r_tmp;
+    add.u32 %r_kk, %r_kk, 1;
+    bra WL_F64;
+WD_F64:
+    and.b64 %r_delta, %r_x, %r_mask1023;
+    cvt.rn.f32.u64 %r_d, %r_delta;
+    mov.b32 %r_sbits, 0x3a800000;
+    mov.f32 %r_scale_f, %r_sbits;
+    mul.f32 %r_d, %r_d, %r_scale_f;
+DD_F64:
+    cvt.f64.f32 %r_dd, %r_d;
+    add.f64 %r_acc64, %r_acc64, %r_dd;
+    add.u32 %r_k, %r_k, 1;
+    bra F64_LOOP;
+F64_DONE:
+    cvt.f64.f32 %r_x0d, %r_x0;
+    add.f64 %r_acc64, %r_x0d, %r_acc64;
+    cvt.rn.f32.f64 %r_result, %r_acc64;
+
+STORE:
+    mul.lo.u64 %r_addr, %r_dest64, %r_four;
+    add.u64 %r_addr, %r_output, %r_addr;
+    st.global.f32 [%r_addr], %r_result;
+
+DONE:
+    ret;
+}
+
+
 )PTX";
 
 // Vec4 conflict-free kernel (ISA 8.8 / sm_100 only: 256-bit
@@ -3553,6 +4047,266 @@ bool run_nvptx_fp_reproducible(const std::vector<int>& index,
     return true;
 }
 
+
+// Certified segment-plan execution on NVPTX (Plan D counterpart):
+// one thread per segment runs the plan mode with the same
+// association as the CPU kernels, so results are bitwise equal
+// where the mode is implemented here (all modes are).
+bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
+                       long long end, int work_scale,
+                       const FpSegmentPlan& plan,
+                       const std::vector<float>& initial,
+                       std::vector<float>& result, std::string& why) {
+    if (initial.empty()) {
+        why = "NVPTX FP plan run has an empty output buffer";
+        return false;
+    }
+    if (plan.seg_starts.size() != plan.seg_dest.size() + 1 ||
+        plan.seg_mode.size() != plan.seg_dest.size()) {
+        why = "malformed FP segment plan";
+        return false;
+    }
+    result = initial;
+    if (plan.seg_dest.empty()) {
+        why.clear();
+        return true;
+    }
+    if (deltas && (begin < 0 || end < begin ||
+                   static_cast<std::size_t>(end) > deltas->size())) {
+        why = "NVPTX FP plan delta range out of bounds";
+        return false;
+    }
+    long long dest_min = static_cast<long long>(initial.size());
+    long long dest_max = -1;
+    for (int d : plan.seg_dest) {
+        if (d < 0 || d >= static_cast<long long>(initial.size())) {
+            why = "NVPTX FP plan destination outside the output";
+            return false;
+        }
+        dest_min = std::min(dest_min, static_cast<long long>(d));
+        dest_max = std::max(dest_max, static_cast<long long>(d));
+    }
+    const long long span = dest_max - dest_min + 1;
+
+    DriverApi api;
+    if (!api.load_all(why)) {
+        why = "NVPTX backend unavailable: " + why;
+        return false;
+    }
+    CUmodule module = nullptr;
+    CUstream stream = nullptr;
+    CUdevice device = 0;
+    std::vector<CUdeviceptr> allocs;
+    auto cleanup = [&]() {
+        if (api.cuMemFree) {
+            for (CUdeviceptr ptr : allocs) {
+                if (ptr) api.cuMemFree(ptr);
+            }
+        }
+        allocs.clear();
+        if (api.cuStreamDestroy && stream) api.cuStreamDestroy(stream);
+        stream = nullptr;
+        if (api.cuModuleUnload && module) api.cuModuleUnload(module);
+        module = nullptr;
+        if (api.cuDevicePrimaryCtxRelease) {
+            api.cuDevicePrimaryCtxRelease(device);
+        }
+        api.close();
+    };
+    auto fail = [&](const std::string& text) {
+        why = text;
+        cleanup();
+        return false;
+    };
+
+    CUresult r = api.cuInit(0);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP cuInit failed: " + api.error_string(r));
+    }
+    int device_count = 0;
+    r = api.cuDeviceGetCount(&device_count);
+    if (r != kCudaSuccess || device_count < 1) {
+        return fail("NVPTX FP: no CUDA device visible");
+    }
+    r = api.cuDeviceGet(&device, 0);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP cuDeviceGet failed: " + api.error_string(r));
+    }
+    int major = 0, minor = 0;
+    api.cuDeviceComputeCapability(&major, &minor, device);
+    if (major < 8) {
+        return fail("NVPTX FP requires compute capability >= 8.0 "
+                    "(device is " +
+                    std::to_string(major) + "." + std::to_string(minor) +
+                    ")");
+    }
+    CUcontext context = nullptr;
+    r = api.cuDevicePrimaryCtxRetain(&context, device);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP context retain failed: " +
+                    api.error_string(r));
+    }
+    r = api.cuCtxSetCurrent(context);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP context set failed: " + api.error_string(r));
+    }
+
+    const std::string ptx_source =
+        select_ptx_source(kNvptxFpKernelSource, major);
+    char log_buffer[8192] = {};
+    unsigned int log_bytes = sizeof(log_buffer);
+    int options[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
+    void* values[] = {log_buffer, &log_bytes};
+    r = api.cuModuleLoadDataEx(&module, ptx_source.c_str(), 2, options,
+                               values);
+    if (r != kCudaSuccess) {
+        std::string text = "NVPTX FP module load (JIT) failed: " +
+                           api.error_string(r);
+        if (log_buffer[0] != '\0') {
+            text += ": ";
+            text += log_buffer;
+        }
+        return fail(text);
+    }
+    CUfunction fp_seg = nullptr;
+    r = api.cuModuleGetFunction(&fp_seg, module, "sl_fp_seg_plan");
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP plan kernel lookup failed: " +
+                    api.error_string(r));
+    }
+    r = api.cuStreamCreate(&stream, kCuStreamNonBlocking);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP stream creation failed: " +
+                    api.error_string(r));
+    }
+
+    bool use_managed = true;
+    CUdeviceptr probe_ptr = 0;
+    if (api.cuMemAlloc(&probe_ptr, 8) == kCudaSuccess) {
+        use_managed = false;
+        if (api.cuMemFree) api.cuMemFree(probe_ptr);
+    }
+    auto alloc = [&](std::size_t bytes, CUdeviceptr& ptr) {
+        if (use_managed) {
+            void* managed = nullptr;
+            r = api.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal, 0,
+                                      nullptr);
+            ptr = reinterpret_cast<CUdeviceptr>(managed);
+        } else {
+            r = api.cuMemAlloc(&ptr, bytes);
+        }
+        if (r == kCudaSuccess) allocs.push_back(ptr);
+        return r;
+    };
+    auto copy_in = [&](CUdeviceptr dst, const void* src, std::size_t bytes) {
+        if (use_managed) {
+            std::memcpy(reinterpret_cast<void*>(dst), src, bytes);
+            return kCudaSuccess;
+        }
+        return api.cuMemcpyHtoDAsync(dst, src, bytes, stream);
+    };
+    auto launch = [&](CUfunction kernel, long long items, void** args) {
+        const unsigned int grid =
+            static_cast<unsigned int>((items + 255) / 256);
+        return api.cuLaunchKernel(kernel, grid, 1, 1, 256, 1, 1, 0, stream,
+                                  args, nullptr);
+    };
+    std::vector<std::uint32_t> modes;
+    modes.reserve(plan.seg_mode.size());
+    for (FpMode mode : plan.seg_mode) {
+        modes.push_back(static_cast<std::uint32_t>(mode));
+    }
+    const std::size_t delta_count =
+        deltas ? static_cast<std::size_t>(end - begin) : 0;
+    CUdeviceptr d_deltas = 0, d_order = 0, d_starts = 0, d_modes = 0,
+                d_dests = 0, d_output = 0, d_scratch = 0;
+    const struct {
+        std::size_t bytes;
+        CUdeviceptr* slot;
+    } alloc_table[] = {
+        {(delta_count ? delta_count : 1) * sizeof(float), &d_deltas},
+        {plan.order.size() * sizeof(std::uint32_t), &d_order},
+        {plan.seg_starts.size() * sizeof(std::uint32_t), &d_starts},
+        {modes.size() * sizeof(std::uint32_t), &d_modes},
+        {plan.seg_dest.size() * sizeof(int), &d_dests},
+        {static_cast<std::size_t>(span) * sizeof(float), &d_output},
+        {(plan.order.size() ? plan.order.size() : 1) * sizeof(float),
+         &d_scratch},
+    };
+    for (const auto& entry : alloc_table) {
+        r = alloc(entry.bytes, *entry.slot);
+        if (r != kCudaSuccess) {
+            return fail("NVPTX FP plan buffer allocation failed: " +
+                        api.error_string(r));
+        }
+    }
+    if (r == kCudaSuccess && deltas && delta_count) {
+        r = copy_in(d_deltas, deltas->data() + begin,
+                    delta_count * sizeof(float));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_order, plan.order.data(),
+                    plan.order.size() * sizeof(std::uint32_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_starts, plan.seg_starts.data(),
+                    plan.seg_starts.size() * sizeof(std::uint32_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_modes, modes.data(),
+                    modes.size() * sizeof(std::uint32_t));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_dests, plan.seg_dest.data(),
+                    plan.seg_dest.size() * sizeof(int));
+    }
+    if (r == kCudaSuccess) {
+        r = copy_in(d_output, initial.data() + dest_min,
+                    static_cast<std::size_t>(span) * sizeof(float));
+    }
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP plan copy-in failed: " + api.error_string(r));
+    }
+    std::uint32_t gpu_work_scale =
+        static_cast<std::uint32_t>(std::max(0, work_scale));
+    std::uint32_t gpu_segs =
+        static_cast<std::uint32_t>(plan.seg_dest.size());
+    std::uint64_t gpu_begin = static_cast<std::uint64_t>(begin);
+    std::uint32_t gpu_use_deltas = deltas ? 1u : 0u;
+    std::uint32_t gpu_dest_offset = static_cast<std::uint32_t>(dest_min);
+    {
+        void* args[] = {&d_deltas,  &d_order,    &d_starts, &d_modes,
+                        &d_dests,   &d_output,   &d_scratch, &gpu_segs,
+                        &gpu_begin, &gpu_work_scale, &gpu_use_deltas,
+                        &gpu_dest_offset};
+        r = launch(fp_seg, static_cast<long long>(gpu_segs), args);
+    }
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP plan kernel launch failed: " +
+                    api.error_string(r));
+    }
+    r = api.cuStreamSynchronize(stream);
+    if (r != kCudaSuccess) {
+        return fail("NVPTX FP plan stream did not complete: " +
+                    api.error_string(r));
+    }
+    if (use_managed) {
+        std::memcpy(result.data() + dest_min,
+                    reinterpret_cast<const void*>(d_output),
+                    static_cast<std::size_t>(span) * sizeof(float));
+    } else {
+        r = api.cuMemcpyDtoH(result.data() + dest_min, d_output,
+                             static_cast<std::size_t>(span) * sizeof(float));
+        if (r != kCudaSuccess) {
+            return fail("NVPTX FP plan copy-out failed: " +
+                        api.error_string(r));
+        }
+    }
+    cleanup();
+    why.clear();
+    return true;
+}
+
 namespace {
 
 // Synchronous FloatExecutionBackend over run_nvptx_fp_reproducible,
@@ -3576,14 +4330,15 @@ public:
         }();
         return relaxed;
     }
-    // Plan D capabilities: no certified-plan kernels are implemented
-    // on NVPTX yet, so report honestly like Metal does (tree path is
-    // the separate legacy kernel). With no plan modes available the
-    // executor preflight fails certified contracts closed instead of
-    // certifying bounds this backend did not execute.
-    bool supports_fp_partial4() const override { return false; }
-    bool supports_fp_tree() const override { return false; }
-    bool fp_bitwise_deterministic() const override { return false; }
+    // Plan D capabilities: all certified modes are implemented
+    // (sl_fp_seg_plan mirrors the CPU associations exactly; pure
+    // add/sub sequences, so no FMA-contraction divergence).
+    // fp_bitwise_deterministic is claimed only on the strength of
+    // the memcmp tests in nvptx_tests (test_fp_plan_*).
+    bool supports_fp64_accum() const override { return true; }
+    bool supports_fp_partial4() const override { return true; }
+    bool supports_fp_tree() const override { return true; }
+    bool fp_bitwise_deterministic() const override { return true; }
     bool submit_fp(const FpExecutionRequest& request, CompletionToken& token,
                    std::string& why) override {
         token = CompletionToken{};
@@ -3595,12 +4350,21 @@ public:
             return false;
         }
         if (request.plan) {
-            // Never silently downgrade a certified plan to the legacy
-            // tree kernel: the certificate claims plan bounds.
-            why = "NVPTX FP backend does not implement certified "
-                  "segment plans (fail-closed)";
-            token.state = ExecutionCompletion::Failed;
-            return false;
+            // Certified segment-plan execution (Plan D): per-segment
+            // mode kernels on GPU, bitwise-equal to the CPU plan
+            // execution (tested). Caller deltas are honoured.
+            std::vector<float> result;
+            if (!run_nvptx_fp_plan(request.deltas, request.begin,
+                                   request.end,
+                                   request.requirements->work_scale,
+                                   *request.plan, *request.output, result,
+                                   why)) {
+                token.state = ExecutionCompletion::Failed;
+                return false;
+            }
+            *request.output = std::move(result);
+            token.state = ExecutionCompletion::Completed;
+            return true;
         }
         std::vector<int> subindex(
             request.index->begin() + static_cast<std::size_t>(request.begin),

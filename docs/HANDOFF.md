@@ -544,6 +544,18 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   and ASan container annotation (`__sanitizer_annotate_contiguous_container`)
   with the Makefile compiling `metal_backend.mm` under ASan for
   the sanitize target (it previously reused the plain object).
+- NVPTX SEG-CERT plan kernels (M3, 2026-12-13): certified
+  segment-plan execution implemented on NVPTX (`sl_fp_seg_plan`
+  PTX kernel, thread-per-segment, mirroring CPU mode semantics
+  exactly: Sequential/Tree/Partial4/Neumaier/Fp64Accum, caller
+  deltas honoured). `NvptxFpBackend` now reports all modes
+  supported and `fp_bitwise_deterministic=true` — claimed only
+  on memcmp evidence: new `test_fp_plan_nvptx` checks bitwise
+  equality vs the CPU backend for both certified (tolerances,
+  all modes) and deterministic-cross-device variants, plus
+  lease lifecycle. Suite now 61 checks, ALL PASSED in Docker,
+  native WSL2 and native Windows. The previous fail-closed
+  behaviour for planned FP requests is lifted.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

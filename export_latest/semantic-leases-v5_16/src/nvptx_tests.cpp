@@ -865,6 +865,88 @@ void test_fp_executor_slot() {
           "NVPTX FP executor lease lifecycle complete");
 }
 
+void test_fp_plan_nvptx() {
+    // Plan D certified execution on NVPTX: tolerances force the
+    // executor preflight to build segment plans; the NVPTX plan
+    // kernels must reproduce the CPU plan execution bitwise.
+    const long long n = 5000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>((i * 7) % 64);
+    }
+    std::vector<float> initial(64);
+    for (std::size_t i = 0; i < initial.size(); ++i) {
+        initial[i] = 100000.0f + static_cast<float>(i % 97) * 0.01f;
+    }
+    std::vector<float> deltas(static_cast<std::size_t>(n));
+    std::uint32_t s = 12345;
+    for (long long i = 0; i < n; ++i) {
+        s = s * 1664525u + 1013904223u;
+        deltas[static_cast<std::size_t>(i)] =
+            static_cast<float>((s >> 8) & 0xffffffu) / 8388608.0f - 1.0f;
+    }
+
+    auto make_req = [&](bool deterministic) {
+        SemanticRequirements req =
+            parse_requirements(make_entry(1, "8899aabbccddeeff"));
+        req.reduction_semantics =
+            SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+        req.numerical_mode = "relaxed";
+        req.window_size = static_cast<int>(n);
+        req.max_inspected_elements = n;
+        req.max_certificate_bytes = 1 << 20;
+        req.fp_error_tolerance_rel = deterministic ? 1e-3 : 1e-5;
+        req.fp_deterministic_cross_device = deterministic;
+        return req;
+    };
+
+    std::string why;
+    auto nvptx_backend = make_nvptx_fp_backend(why);
+    check(nvptx_backend != nullptr,
+          "NVPTX FP plan backend factory succeeds (" + why + ")");
+    if (!nvptx_backend) return;
+    auto cpu_backend = make_cpu_fp_backend();
+
+    const ObjectGenerations generations{1, 1};
+    for (bool deterministic : {false, true}) {
+        const SemanticRequirements req = make_req(deterministic);
+        std::vector<Certificate> certs{evaluate_window(
+            req, index, initial.size(), 0, 0, n, generations)};
+        std::vector<ScheduleDecision> schedules{
+            {ScheduleMode::AtomicParallel, "nvptx fp plan test"}};
+        const char *label = deterministic ? "deterministic" : "certified";
+
+        std::vector<float> expected = initial;
+        {
+            LeaseManager leases;
+            bool started = false;
+            const bool ok = execute_region_fp(
+                req, index, expected, certs, schedules, leases, generations,
+                started, cpu_backend.get(), true, &deltas);
+            check(ok && started, std::string("CPU FP plan executes (") +
+                                     label + ")");
+        }
+        LeaseManager leases;
+        std::vector<float> got = initial;
+        bool started = false;
+        const bool ok = execute_region_fp(
+            req, index, got, certs, schedules, leases, generations, started,
+            nvptx_backend.get(), true, &deltas);
+        const bool matches =
+            ok && got.size() == expected.size() &&
+            std::memcmp(got.data(), expected.data(),
+                        expected.size() * sizeof(float)) == 0;
+        check(ok && started && matches,
+              std::string("NVPTX FP plan bitwise equals CPU plan (") +
+                  label + ")");
+        check(leases.submitted == 1 && leases.completed == 1 &&
+                  leases.failed == 0,
+              std::string("NVPTX FP plan lease lifecycle complete (") +
+                  label + ")");
+    }
+}
+
 void test_invalid_span_fails_closed(ExecutionBackend& nvptx) {
     const std::vector<int> index = {0, 1};
     Data output(index.size(), 0);
@@ -943,6 +1025,7 @@ int run_nvptx_tests() {
     test_cost_aware_choice(*nvptx);
     test_fp_reproducible();
     test_fp_executor_slot();
+    test_fp_plan_nvptx();
     test_backend_stats();
     test_unsupported_modes_fail_closed(*nvptx);
     test_invalid_span_fails_closed(*nvptx);

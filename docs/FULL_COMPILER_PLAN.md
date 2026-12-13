@@ -120,14 +120,15 @@ Tasks:
   ship with the measured tax documented (no silent weakening).
 
 ### P5 — GPU completion (PC-led; Mac findings as constraints)
-- SEG-CERT plan kernels on NVPTX (Partial4/Neumaier/Tree in PTX;
-  Fp64Accum is natural on CUDA double). Until then the NVPTX FP
-  backend fails certified plans closed (capability overrides +
-  submit guard, landed 2026-12-12) — this phase removes that
-  limitation. Gate: `--fp-certified` bound compliance vs
-  double-double oracle on NVPTX, CPU≡NVPTX bitwise for Tree mode.
-- Determinism measurement per DECISION_LIST D4: claim
-  `fp_bitwise_deterministic` only with memcmp evidence.
+- SEG-CERT plan kernels on NVPTX: **DONE 2026-12-13**
+  (`sl_fp_seg_plan` PTX kernel: Sequential/Tree/Partial4/
+  Neumaier/Fp64Accum, thread-per-segment, CPU-identical
+  association; caller deltas honoured). The fail-closed stub is
+  replaced by real execution.
+- Determinism measurement per DECISION_LIST D4: **done** —
+  `fp_bitwise_deterministic=true` claimed on memcmp evidence
+  (`test_fp_plan_nvptx`: certified + deterministic variants
+  bitwise-equal to CPU backend, Docker/WSL2/Windows 61 checks).
 - MLIR host-launch plumbing (optional; executor embedded-PTX path
   already covers execution): `gpu.module` → cubin needs ptxas —
   prefer the driver-API JIT path already in the NVPTX backend.
