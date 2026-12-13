@@ -1257,6 +1257,11 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
 // the factories return nullptr (with `why`) whenever libcuda or a
 // suitable device (compute capability >= 8.0) is absent.
 std::unique_ptr<ExecutionBackend> make_nvptx_backend(std::string& why);
+// Resident variant: repeated submits with identical host buffers
+// skip device copy-ins (caller must not modify the buffers
+// between submits on the same instance; direct CF/atomic path).
+std::unique_ptr<ExecutionBackend> make_nvptx_resident_backend(
+    std::string& why);
 // Multi-stream variant of the CPU-class adapter: submissions
 // round-robin across two CUDA streams so independent batches can be
 // in flight simultaneously (see ExecutionBackendSet::pipeline_depth).

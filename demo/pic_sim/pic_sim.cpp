@@ -405,7 +405,12 @@ static Result run_leased(Sim& sim, const char* contract_path, int region,
     AcceleratorStats stats;
     if (nvptx) {
         std::string why;
-        nv_b = make_nvptx_backend(why);
+        // SL_NVPTX_RESIDENT=1 selects the resident backend
+        // (skips copy-ins for unchanged buffers; freeze benches).
+        const char* res_env = std::getenv("SL_NVPTX_RESIDENT");
+        const bool resident = res_env && res_env[0] && res_env[0] != '0';
+        nv_b = resident ? make_nvptx_resident_backend(why)
+                        : make_nvptx_backend(why);
         nv_s = make_nvptx_staged_backend(why);
         if (!nv_b || !nv_s) {
             fail_why = "NVPTX unavailable: " + why;

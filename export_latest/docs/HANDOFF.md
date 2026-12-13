@@ -1029,6 +1029,18 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   round-1 confirmed wins on int_dup (6.77x), int_cf (1.56x),
   dual_fp (fused accepted) - beats policy (2 steps) and
   random medians (4/3/3) on steps-to-win, single-sample.
+- NVPTX resident backend (2026-12-13): `make_nvptx_resident_backend`
+  skips host-to-device copy-ins when (source pointer, offset,
+  length) matches the BufferSet's resident keys (direct
+  CF/atomic path; staged path unchanged). Contract mirrors
+  Metal resident: caller must not modify buffers between
+  submits on the same instance. Stats test proves byte
+  savings exactly (80 -> 32 bytes on repeat submit); PIC
+  freeze leased-nvptx median 1461 vs 1501 ms (~3%, copy-ins
+  are a small slice vs pipeline). NVPTX suite 72 PASS.
+  Debugging note: an apparent first-submit doubling was a
+  test bug (snapshot taken after submit 2), diagnosed via
+  pre-launch device-value prints - backend was correct.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

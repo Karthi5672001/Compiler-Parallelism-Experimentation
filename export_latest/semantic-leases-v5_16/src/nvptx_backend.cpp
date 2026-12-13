@@ -2303,6 +2303,20 @@ struct BufferSet {
     std::size_t keys_bytes = 0;
     std::size_t delta_arr_bytes = 0;
     std::size_t predicate_bytes = 0;
+    // Resident-mode cache keys (direct CF/atomic path): host
+    // source pointer + length whose contents are already on the
+    // device in this set. Valid only under the resident contract
+    // (caller does not modify buffers between submits).
+    const void* res_index_src = nullptr;
+    std::size_t res_index_len = 0;
+    const void* res_output_src = nullptr;
+    long long res_dest_min = -1;
+    std::size_t res_output_len = 0;
+    const void* res_delta_src = nullptr;
+    std::size_t res_delta_len = 0;
+    const void* res_pred_src = nullptr;
+    std::size_t res_pred_len = 0;
+    bool res_pred_ones = false;
 };
 
 struct PendingWork {
@@ -2409,7 +2423,8 @@ public:
     NvptxBackend(DriverApi api, CUmodule module, CUmodule vec4_module,
                  Kernels kernels, std::vector<CUstream> streams,
                  CUdevice device, bool use_managed, ComponentKind kind,
-                 unsigned int block_size, bool graphs_enabled)
+                 unsigned int block_size, bool graphs_enabled,
+                 bool resident = false)
         : api_(std::move(api)),
           module_(module),
           vec4_module_(vec4_module),
@@ -2420,6 +2435,7 @@ public:
           kind_(kind),
           block_size_(block_size),
           graphs_enabled_(graphs_enabled),
+          resident_(resident),
           cpu_component_(make_cpu_component()),
           near_memory_component_(make_near_memory_component()) {}
 
@@ -2615,16 +2631,45 @@ private:
             release_buffers(buffer_index);
             return false;
         }
-        const CUresult copy_in = copy_to_device(buffers.index_ptr,
-                                                request.index.data +
-                                                    request.begin,
-                                                index_bytes, stream);
+        // Resident reuse: skip copy-ins whose (source,length)
+        // key matches what this buffer set already holds.
+        const bool reuse_index =
+            resident_ && buffers.res_index_src ==
+                               request.index.data + request.begin &&
+            buffers.res_index_len == index_bytes;
+        const bool reuse_output =
+            resident_ && buffers.res_output_src ==
+                             request.output.data + dest_min &&
+            buffers.res_dest_min == dest_min &&
+            buffers.res_output_len == span_bytes;
+        long long copied_bytes = 0;
+        const CUresult copy_in =
+            reuse_index
+                ? kCudaSuccess
+                : copy_to_device(buffers.index_ptr,
+                                 request.index.data + request.begin,
+                                 index_bytes, stream);
+        if (!reuse_index) copied_bytes += static_cast<long long>(index_bytes);
         const CUresult copy_in2 =
             copy_in == kCudaSuccess
-                ? copy_to_device(buffers.output_ptr,
-                                 request.output.data + dest_min,
-                                 span_bytes, stream)
+                ? (reuse_output
+                       ? kCudaSuccess
+                       : copy_to_device(buffers.output_ptr,
+                                        request.output.data + dest_min,
+                                        span_bytes, stream))
                 : copy_in;
+        if (!reuse_output && copy_in == kCudaSuccess) {
+            copied_bytes += static_cast<long long>(span_bytes);
+        }
+        if (copy_in == kCudaSuccess) {
+            buffers.res_index_src = request.index.data + request.begin;
+            buffers.res_index_len = index_bytes;
+        }
+        if (copy_in2 == kCudaSuccess) {
+            buffers.res_output_src = request.output.data + dest_min;
+            buffers.res_dest_min = dest_min;
+            buffers.res_output_len = span_bytes;
+        }
         if (copy_in2 != kCudaSuccess) {
             release_buffers(buffer_index);
             why = "NVPTX host-to-device copy failed: " +
@@ -2633,23 +2678,53 @@ private:
         }
         CUresult copy_extra = kCudaSuccess;
         if (req.delta_kind == SemanticRequirements::DeltaKind::Array) {
-            copy_extra = copy_to_device(
-                buffers.delta_arr_ptr,
+            const void* delta_src =
                 request.delta_array->data() +
-                    static_cast<std::size_t>(request.begin *
-                                             request.row_width),
-                delta_arr_bytes, stream);
+                static_cast<std::size_t>(request.begin * request.row_width);
+            const bool reuse_delta =
+                resident_ && buffers.res_delta_src == delta_src &&
+                buffers.res_delta_len == delta_arr_bytes;
+            if (!reuse_delta) {
+                copy_extra = copy_to_device(buffers.delta_arr_ptr, delta_src,
+                                            delta_arr_bytes, stream);
+                if (copy_extra == kCudaSuccess) {
+                    buffers.res_delta_src = delta_src;
+                    buffers.res_delta_len = delta_arr_bytes;
+                }
+            }
         }
         if (copy_extra == kCudaSuccess) {
             if (request.predicate) {
-                copy_extra = copy_to_device(
-                    buffers.predicate_ptr, request.predicate + request.begin,
-                    predicate_bytes, stream);
+                const void* pred_src = request.predicate + request.begin;
+                const bool reuse_pred =
+                    resident_ && !buffers.res_pred_ones &&
+                    buffers.res_pred_src == pred_src &&
+                    buffers.res_pred_len == predicate_bytes;
+                if (!reuse_pred) {
+                    copy_extra = copy_to_device(buffers.predicate_ptr, pred_src,
+                                                predicate_bytes, stream);
+                    if (copy_extra == kCudaSuccess) {
+                        buffers.res_pred_src = pred_src;
+                        buffers.res_pred_len = predicate_bytes;
+                        buffers.res_pred_ones = false;
+                    }
+                }
             } else {
-                const std::vector<unsigned char> ones(
-                    static_cast<std::size_t>(count), 1);
-                copy_extra = copy_to_device(buffers.predicate_ptr, ones.data(),
-                                            predicate_bytes, stream);
+                const bool reuse_ones =
+                    resident_ && buffers.res_pred_ones &&
+                    buffers.res_pred_len == predicate_bytes;
+                if (!reuse_ones) {
+                    const std::vector<unsigned char> ones(
+                        static_cast<std::size_t>(count), 1);
+                    copy_extra = copy_to_device(buffers.predicate_ptr,
+                                                ones.data(), predicate_bytes,
+                                                stream);
+                    if (copy_extra == kCudaSuccess) {
+                        buffers.res_pred_src = nullptr;
+                        buffers.res_pred_len = predicate_bytes;
+                        buffers.res_pred_ones = true;
+                    }
+                }
             }
         }
         if (copy_extra != kCudaSuccess) {
@@ -2799,8 +2874,9 @@ private:
                          dest_min, span);
         ++stat_submissions_;
         stat_iterations_ += count;
+        // Transferred = actual copy-ins + the copy-back span.
         stat_bytes_transferred_ +=
-            static_cast<long long>(index_bytes + 2 * span_bytes);
+            copied_bytes + static_cast<long long>(span_bytes);
         return true;
     }
 
@@ -3476,6 +3552,7 @@ private:
     ComponentKind kind_ = ComponentKind::CpuClass;
     unsigned int block_size_ = 256;
     bool graphs_enabled_ = false;
+    bool resident_ = false;
     std::unordered_map<GraphKey, CUgraphExec, GraphKeyHash> graph_cache_;
     Component cpu_component_;
     Component near_memory_component_;
@@ -3505,7 +3582,8 @@ bool nvptx_load_module(DriverApi& api, const std::string& ptx_source,
                        std::string& why);
 
 std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
-    BackendKind kind, unsigned int stream_count, std::string& why) {
+    BackendKind kind, unsigned int stream_count, std::string& why,
+    bool resident = false) {
     DriverApi api;
     if (!api.load_all(why)) return nullptr;
 
@@ -3722,7 +3800,7 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                           (kernels.cf_vec4 ? ", vec4" : "") + ")";
     return std::unique_ptr<ExecutionBackend>(new NvptxBackend(
         std::move(api), module, vec4_module, kernels, std::move(streams),
-        device, use_managed, kind, block_size, graphs_enabled));
+        device, use_managed, kind, block_size, graphs_enabled, resident));
 }
 
 // The embedded PTX targets sm_90 (compute capability 9.0). For
@@ -3880,6 +3958,19 @@ bool nvptx_load_module(DriverApi& api, const std::string& ptx_source,
 std::unique_ptr<ExecutionBackend> make_nvptx_backend(std::string& why) {
     return make_nvptx_backend_of_kind(NvptxBackend::ComponentKind::CpuClass,
                                       1, why);
+}
+
+// Resident mode: repeated submits with identical host buffers
+// skip the host-to-device copy-ins (index/output/delta/
+// predicate). Contract (mirrors the Metal resident backend):
+// the caller must not modify those buffers between submits on
+// the same backend instance; use a fresh backend or different
+// buffers otherwise. Direct CF/atomic path only (staged path
+// always copies). Copy-back on completion is unaffected.
+std::unique_ptr<ExecutionBackend> make_nvptx_resident_backend(
+    std::string& why) {
+    return make_nvptx_backend_of_kind(NvptxBackend::ComponentKind::CpuClass,
+                                      1, why, true);
 }
 
 std::unique_ptr<ExecutionBackend> make_nvptx_pipelined_backend(
@@ -4873,6 +4964,11 @@ std::unique_ptr<ExecutionBackend> make_nvptx_pipelined_backend(
 }
 
 std::unique_ptr<ExecutionBackend> make_nvptx_staged_backend(
+    std::string& why) {
+    return make_nvptx_backend(why);
+}
+
+std::unique_ptr<ExecutionBackend> make_nvptx_resident_backend(
     std::string& why) {
     return make_nvptx_backend(why);
 }

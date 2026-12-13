@@ -970,6 +970,66 @@ void test_tma_tile_copy() {
                   : std::string(" (skipped: ") + why + ")"));
 }
 
+void test_resident_backend() {
+    // Resident mode: second submit with identical host buffers
+    // skips copy-ins (stats bytes drop by index+span), results
+    // accumulate identically; a different buffer re-uploads.
+    std::string why;
+    auto resident = make_nvptx_resident_backend(why);
+    check(resident != nullptr,
+          std::string("resident NVPTX backend available (") +
+              (resident ? "" : why) + ")");
+    if (!resident) return;
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const std::vector<int> index = {0, 1, 2, 3};
+    Data output(index.size(), 0);
+    auto make_req = [&](Data& out) {
+        ExecutionRequest request;
+        request.requirements = &req;
+        request.index = {index.data(), index.size()};
+        request.output = {out.data(), out.size()};
+        request.begin = 0;
+        request.end = 4;
+        request.mode = ScheduleMode::ConflictFreeParallel;
+        request.destination_min = 0;
+        request.destination_span = 4;
+        return request;
+    };
+    Data expected(index.size(), 0);
+    run_sequential(index, expected, req.work_scale);
+
+    CompletionToken token;
+    std::string w2;
+    NvptxBackendStats s1, s2;
+    const bool ok1 = resident->submit(make_req(output), token, w2) &&
+                     resident->wait(token, w2);
+    const Data after_first = output;  // snapshot before submit 2
+    const bool q1 = query_nvptx_backend_stats(resident.get(), s1);
+    const bool ok2 = resident->submit(make_req(output), token, w2) &&
+                     resident->wait(token, w2);
+    const bool q2 = query_nvptx_backend_stats(resident.get(), s2);
+    Data doubled(index.size(), 0);
+    for (std::size_t i = 0; i < index.size(); ++i)
+        doubled[i] = expected[i] * 2;
+    check(ok1 && after_first == expected,
+          "resident NVPTX first submit matches oracle");
+    check(ok2 && output == doubled,
+          "resident NVPTX second submit accumulates identically");
+    // Standard accounting is 80 bytes/submit (16 index + 2*32 span).
+    // Resident: first 80, second only the 32-byte copy-back = 112.
+    check(q1 && q2 && s1.bytes_transferred == 80 &&
+              s2.bytes_transferred == 112 && s2.submissions == 2,
+          "resident NVPTX skips copy-in bytes on repeat submit");
+
+    // A different host buffer must re-upload and be correct.
+    Data output2(index.size(), 0);
+    const bool ok3 = resident->submit(make_req(output2), token, w2) &&
+                     resident->wait(token, w2);
+    check(ok3 && output2 == expected,
+          "resident NVPTX new buffer re-uploads correctly");
+}
+
 void test_c_api_nvptx() {
     // Additive C ABI: sl_run_workload_ex with NVPTX modes (4 =
     // cost-aware, 3 = forced) executes the contract workload on
@@ -1090,6 +1150,7 @@ int run_nvptx_tests() {
     test_fp_executor_slot();
     test_fp_plan_nvptx();
     test_tma_tile_copy();
+    test_resident_backend();
     test_c_api_nvptx();
     test_backend_stats();
     test_unsupported_modes_fail_closed(*nvptx);
