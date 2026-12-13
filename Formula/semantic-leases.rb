@@ -46,10 +46,13 @@ class SemanticLeases < Formula
     libexec.install "scripts"
     libexec.install "semantic-leases-v5_16"
     libexec.install "llvm"
-    # Source the headers from the libexec copy: libexec.install
-    # above consumes the build-tree directory on current Homebrew
-    # (ENOENT at dir_chdir0 when installing from it afterwards).
-    include.install libexec/"semantic-leases-v5_16/include" => "semantic-leases"
+    # Headers via cp -R, NOT include.install: current Homebrew's
+    # install DSL *moves* source trees (include.install consumed
+    # libexec/.../include, after which the driver could not find
+    # semantic_leases.hpp under libexec). cp -R leaves the libexec
+    # tree complete for the driver's runtime-archive cache.
+    system "cp", "-R", libexec/"semantic-leases-v5_16/include",
+           include/"semantic-leases"
     # The driver script is 0644 in git/tarball; the bin symlink
     # target must be executable (test block caught this).
     chmod 0755, libexec/"scripts/semantic-leases-clang.sh"
