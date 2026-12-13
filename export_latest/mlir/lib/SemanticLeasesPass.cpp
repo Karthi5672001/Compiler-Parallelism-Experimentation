@@ -2167,11 +2167,9 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
       builder.create<arith::AddIOp>(loc, cTrip, c255), c256);
   auto launch = builder.create<gpu::LaunchOp>(loc, gridX, c1, c1, c256,
                                       c1, c1);
-  // LLVM 23's gpu.launch builder does not pre-create the body
-  // block (front() on the empty region segfaulted hosted macOS
-  // CI); create it when absent. No-op on LLVM 18. (getRegion(0)
-  // is the version-stable accessor; LaunchOp has no
-  // getBodyRegion() on LLVM 18.)
+  // Defensive: create the launch body block when absent
+  // (getRegion(0) is the version-stable accessor; LaunchOp has
+  // no getBodyRegion() on LLVM 18).
   Region &launchRegion = launch.getOperation()->getRegion(0);
   if (launchRegion.empty()) launchRegion.push_back(new Block());
   Block &launchBody = launchRegion.front();
@@ -2202,7 +2200,11 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   builder.setInsertionPointToEnd(&ifOp.getThenRegion().front());
   builder.create<scf::YieldOp>(loc);
   builder.setInsertionPointToEnd(&launchBody);
-  builder.create<gpu::TerminatorOp>(loc);
+  // Builders pre-create the launch terminator on supported MLIR
+  // versions; appending a second one yields invalid IR that
+  // newer printers/verifiers reject (hosted macOS segfault).
+  if (launchBody.empty() || !isa<gpu::TerminatorOp>(launchBody.back()))
+    builder.create<gpu::TerminatorOp>(loc);
   loop.erase();
 }
 
@@ -2276,6 +2278,11 @@ struct SemanticLeasesPass
           outlinedLoops.insert(info.loop);
           outlineMemrefLoopToGpuLaunch(
               cast<scf::ForOp>(info.loop), info.tripCount);
+          // Outlining erases the loop; drop the dangling pointer
+          // so later passes over this info (region-id attr below)
+          // cannot dereference freed memory. (Survived on LLVM 18
+          // by allocator luck; segfaults on LLVM 23/macOS.)
+          info.loop = nullptr;
         }
       }
 
@@ -2331,10 +2338,14 @@ struct SemanticLeasesPass
     // the whole module.
     int regionId = 1;
     for (DetectedRegion &info : regions) {
-      info.loop->setAttr(
-          "semantic.region_id",
-          IntegerAttr::get(IntegerType::get(info.loop->getContext(), 32),
-                           regionId));
+      // info.loop is null for regions whose loop was outlined
+      // (erased) by the gpu.launch plumbing above.
+      if (info.loop) {
+        info.loop->setAttr(
+            "semantic.region_id",
+            IntegerAttr::get(IntegerType::get(info.loop->getContext(), 32),
+                             regionId));
+      }
       ++regionId;
     }
 

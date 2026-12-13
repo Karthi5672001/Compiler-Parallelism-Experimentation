@@ -2278,6 +2278,11 @@ struct SemanticLeasesPass
           outlinedLoops.insert(info.loop);
           outlineMemrefLoopToGpuLaunch(
               cast<scf::ForOp>(info.loop), info.tripCount);
+          // Outlining erases the loop; drop the dangling pointer
+          // so later passes over this info (region-id attr below)
+          // cannot dereference freed memory. (Survived on LLVM 18
+          // by allocator luck; segfaults on LLVM 23/macOS.)
+          info.loop = nullptr;
         }
       }
 
@@ -2333,10 +2338,14 @@ struct SemanticLeasesPass
     // the whole module.
     int regionId = 1;
     for (DetectedRegion &info : regions) {
-      info.loop->setAttr(
-          "semantic.region_id",
-          IntegerAttr::get(IntegerType::get(info.loop->getContext(), 32),
-                           regionId));
+      // info.loop is null for regions whose loop was outlined
+      // (erased) by the gpu.launch plumbing above.
+      if (info.loop) {
+        info.loop->setAttr(
+            "semantic.region_id",
+            IntegerAttr::get(IntegerType::get(info.loop->getContext(), 32),
+                             regionId));
+      }
       ++regionId;
     }
 
