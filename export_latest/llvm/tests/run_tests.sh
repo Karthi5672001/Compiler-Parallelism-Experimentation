@@ -260,6 +260,9 @@ check_wavefront wavefront_1d '"min_distance": 4'
 check_wavefront wavefront_strided1d '"min_distance": 2'
 check_wavefront wavefront_strided2d '"width": 32'
 check_wavefront wavefront_wide2d '"width": 64'
+check_wavefront wavefront_huge2d '"width": 64'
+check_wavefront wavefront_dyn_huge '"width": "dynamic"'
+check_wavefront_negative wavefront_huge_nomargin
 check_wavefront_negative wavefront_bad
 
 # Scaling S0: -O2 pipeline spot checks (EP-registered pass).

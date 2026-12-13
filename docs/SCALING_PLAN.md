@@ -98,9 +98,16 @@ disproof rate measured and reported).
 trip-count width claims; corpus `wavefront_strided1d`,
 `wavefront_strided2d`); flattened-dynamic emission confirmed
 working via the dynamic detector (`wavefront_dynflat`); residual
-emission bound widened to ±8 cells (`wavefront_wide2d`, emission
-heuristic only — runtime verification stays data-driven and
-fail-closed). MLIR `linalg.generic` recognizer done (single
+bounds widened in stages — ±8 cells (`wavefront_wide2d`), then
+rows to ±32 unconditionally (rows never wrap) and columns
+beyond ±8 only with a margin proof that the inner start/trip
+keep every access column inside `[0,width)` (no row-edge wrap;
+corpora `wavefront_huge2d`, `wavefront_dyn_huge`, negative
+`wavefront_huge_nomargin`). Note: runtime verification covers
+bounds/distinctness/level arithmetic for the executor's
+delta-application model; it cannot see stencil read offsets,
+so decomposition exactness is recognizer-side. MLIR
+`linalg.generic` recognizer done (single
 parallel iterator; body pattern matched directly; corpus
 `linalg_indirect.mlir`; LLVM 18 + 20 suites green).
 Container-indirect forms assessed (2026-12-13): field-pointer,
@@ -113,8 +120,9 @@ fixed: bases loaded out of struct field slots (distinct-container
 case, corpus `container_two_fields`) were emitted under the
 container names; `baseChainIsExact` now refuses field-slot
 address chains while preserving argument-slot naming (OpenMP
-outlined arguments, `**` parameters). Remaining: general affine
-residuals beyond ±8.
+outlined arguments, `**` parameters). Remaining: dynamic-path
+column widening (needs a wrap proof against the symbolic
+runtime width).
 **Status (2026-12-12): S1 DONE** (multi-TU driver v2: llvm-link
 bitcode flow, -I/-D forwarding incl. separate form, runtime
 archive linking; demo/multi_tu verified end-to-end).

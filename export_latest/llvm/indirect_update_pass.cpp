@@ -1373,6 +1373,7 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
   std::string baseStr;
   long long width = -1;
   long long colCoeff = -1;  // uniform inner-IV coefficient
+  long long maxAbsDI = 0;   // widest column offset seen
   for (auto *bb : Inner->blocks()) {
     for (auto &I : *bb) {
       llvm::Value *ptr = nullptr;
@@ -1440,10 +1441,15 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
         }
       }
       if (!haveCell) return false;
-      // Residual bound is an emission heuristic only (radius-8
-      // stencils); runtime verification re-derives levels from
-      // data and disproves unsafe claims fail-closed.
-      if (dO < -8 || dO > 8 || dI < -8 || dI > 8) return false;
+      // Residual bounds. Row offsets never wrap (rows are
+      // unbounded), so |dO| <= 32 keeps the cell decomposition
+      // exact at any magnitude up to the cap. Column offsets
+      // beyond the legacy +-8 band are accepted only with the
+      // margin proof at emission below: a wrapped column would
+      // change the true cell coordinates (and level delta by
+      // width-1), which the runtime level check cannot see.
+      if (dO < -32 || dO > 32 || dI < -32 || dI > 32) return false;
+      if (std::llabs(dI) > maxAbsDI) maxAbsDI = std::llabs(dI);
       llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
       if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
       else if (b0 != base) return false;
@@ -1489,6 +1495,41 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
       return false;
     }
     claimWidth = static_cast<long long>(smallTrip);
+  }
+  if (maxAbsDI > 8) {
+    // Margin proof for wide column offsets: with inner IV start
+    // s and trip T (unit step, as elsewhere in this recognizer),
+    // every access column s+dI .. s+T-1+dI must stay inside
+    // [0, claimWidth) so the decomposition is exact (no wrap
+    // into a neighbouring row). claimWidth is in iteration units
+    // in both the B==1 (element width) and B>1 (trip count)
+    // cases.
+    bool proven = false;
+    if (auto *ivAlloca = loopIVAlloca(Inner)) {
+      if (auto *init = firstStoredValue(ivAlloca, F)) {
+        if (auto *cst =
+                llvm::dyn_cast<llvm::ConstantInt>(stripCasts(init))) {
+          long long trip = SE.getSmallConstantTripCount(Inner);
+          if (trip == 0) {
+            const long long structural =
+                structuralTripCount(Inner, ivAlloca, F);
+            if (structural > 0) trip = structural;
+          }
+          if (trip > 0) {
+            const long long start = cst->getSExtValue();
+            proven = true;
+            for (auto &wa : acc) {
+              if (start + wa.dI < 0 ||
+                  start + trip - 1 + wa.dI >= claimWidth) {
+                proven = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!proven) return false;
   }
   info.kind = "wavefront_direct";
   info.wavefront = true;
@@ -1582,6 +1623,10 @@ bool waveFlatDecomp(llvm::Value *v, llvm::Value *ivo, llvm::Value *ivi,
 
 // Dynamic-width 2-D nest via nested GEPs a[i+k0][j+k1]: cell
 // offsets come straight from the two indices (no width needed).
+// Row offsets widen to +-32 (rows never wrap, regardless of the
+// runtime width); column offsets keep the +-8 legacy band
+// because wrap against the symbolic runtime width cannot be
+// proved statically.
 bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
                          llvm::ScalarEvolution &SE, llvm::Function &F,
                          RegionInfo &info) {
@@ -1622,7 +1667,7 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
                          loopIVAlloca(Inner), 1, flatK0, flatK1, flatMult);
       if (chain.size() != 2 && !flatForm) return false;
       if (flatForm) {
-        if (flatK0 < -8 || flatK0 > 8 || flatK1 < -8 || flatK1 > 8)
+        if (flatK0 < -32 || flatK0 > 32 || flatK1 < -8 || flatK1 > 8)
           return false;
         if (rowMultBase && flatMult && rowMultBase != flatMult)
           return false;
@@ -1644,7 +1689,7 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
       if (!waveDecompose(chain[1], ivo, ivi, 1, a1, b1, c1, 0,
                          loopIVAlloca(Outer), loopIVAlloca(Inner)) ||
           a1 != 0 || b1 != 1) return false;
-      if (c0 < -8 || c0 > 8 || c1 < -8 || c1 > 8) return false;
+      if (c0 < -32 || c0 > 32 || c1 < -8 || c1 > 8) return false;
       llvm::Value *b0v = resolveUnderlying(cur, F);
       if (!base) { base = b0v; baseStr = baseName(b0v, "A", F); }
       else if (b0v != base) return false;

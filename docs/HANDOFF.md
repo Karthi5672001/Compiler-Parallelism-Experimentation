@@ -588,9 +588,19 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
 - M4/P3 increments (2026-12-13): flattened-dynamic wavefront
   emission confirmed already working via the dynamic detector
   (corpus `wavefront_dynflat`); wavefront residual emission
-  bound widened ±4→±8 cells (emission heuristic only; runtime
-  verification is data-driven and fail-closed; corpus
-  `wavefront_wide2d`); `o2_parity.sh` now reports indirect-family
+  bound widened ±4→±8 cells initially (corpus
+  `wavefront_wide2d`), then (2026-12-13) rows to ±32
+  unconditionally and columns beyond ±8 only with a margin
+  proof (inner start/trip keep every access column inside
+  `[0,width)`, so the cell decomposition cannot wrap at a row
+  edge; corpora `wavefront_huge2d`, `wavefront_dyn_huge`,
+  negative `wavefront_huge_nomargin`). Correction to the
+  earlier rationale: runtime wavefront verification checks
+  bounds, intra-level distinctness, and level arithmetic for
+  the executor's delta-application model — it does not see
+  stencil read offsets, so decomposition exactness is a
+  recognizer-side obligation (hence the margin proof);
+  `o2_parity.sh` now reports indirect-family
   emission separately (100%) and CI gates on indirect ≥90%.
   MLIR `linalg.generic` recognizer added (single parallel
   iterator, indirect-update RMW body matched directly rather

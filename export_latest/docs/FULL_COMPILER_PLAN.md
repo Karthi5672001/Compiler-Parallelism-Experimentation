@@ -99,10 +99,12 @@ Order by prevalence × evidence tractability:
 2. Stencil generality: distance vectors beyond ±1 cells (general
    affine offsets), flattened-dynamic width (runtime sqrt inference
    exists for nested-GEP form). Status 2026-12-13: 1-D uniform-
-   stride, 2-D strided-column, flattened-dynamic, and ±8-residual
+   stride, 2-D strided-column, flattened-dynamic, and wide-residual
    recognition done (corpora `wavefront_strided1d/2d`,
-   `wavefront_dynflat`, `wavefront_wide2d`); general affine
-   residuals beyond ±8 remain.
+   `wavefront_dynflat`, `wavefront_wide2d`, `wavefront_huge2d`,
+   `wavefront_dyn_huge`): rows to ±32 unconditionally, columns
+   beyond ±8 only with a no-wrap margin proof (constant-width
+   path). Dynamic-path column widening remains.
 3. MLIR linalg/tensor patterns. Status 2026-12-13: single-iterator
    parallel `linalg.generic` recognizer done (`linalg_indirect.mlir`,
    LLVM 18 + 20 green); broader tensor patterns remain.
