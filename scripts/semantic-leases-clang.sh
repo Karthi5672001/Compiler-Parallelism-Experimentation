@@ -102,6 +102,19 @@ if [[ -z "${PLUGIN:-}" || ! -f "$PLUGIN" ]]; then
   exit 1
 fi
 
+# macOS/Homebrew: nlohmann-json headers live outside clang's
+# default search path. Add them to TU IR flags and (via RT_EXTRA)
+# the runtime-archive compiles below, when present.
+RT_EXTRA=()
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  for d in /opt/homebrew/include /usr/local/include; do
+    if [[ -d "$d/nlohmann" ]]; then
+      RT_EXTRA+=("-I$d")
+      IRFLAGS+=("-I$d")
+    fi
+  done
+fi
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 CLANGXX_BIN="${CLANGXX:-${LLVM_BIN:-}/clang++}"
@@ -165,14 +178,17 @@ if [[ "$LINK_RUNTIME" == "1" ]]; then
     RT_TMP=$(mktemp -d)
     for tu in backends evidence execution leases metadata pipeline fp_segment nvptx_backend c_api; do
       "$CLANGXX_BIN" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
+        ${RT_EXTRA[@]+"${RT_EXTRA[@]}"} \
         -I"${LLVM_BIN:-/opt/homebrew/opt/llvm}/include" \
         -c "$RT_DIR/src/$tu.cpp" -o "$RT_TMP/$tu.o"
     done
     if [[ "$(uname -s)" == "Darwin" ]]; then
       "$CLANGXX_BIN" -std=c++17 -O2 -fobjc-arc -fopenmp -I"$RT_DIR/include" \
+        ${RT_EXTRA[@]+"${RT_EXTRA[@]}"} \
         -c "$RT_DIR/src/metal_backend.mm" -o "$RT_TMP/metal_backend.o"
     else
       "$CLANGXX_BIN" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
+        ${RT_EXTRA[@]+"${RT_EXTRA[@]}"} \
         -c "$RT_DIR/src/metal_backend_stub.cpp" -o "$RT_TMP/metal_backend_stub.o"
     fi
     ar rcs "$RT_TMP/libsl.a" "$RT_TMP"/*.o

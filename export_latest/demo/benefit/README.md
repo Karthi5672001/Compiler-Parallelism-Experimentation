@@ -7,7 +7,8 @@ runtime linked, it executes the workload through the leased
 pipeline (evidence → certificates → executor) in parallel, and
 the same binary contains a naive sequential loop as baseline.
 
-## Build and run (Linux / WSL2 / Docker)
+## Build and run (Linux / WSL2 / Docker; macOS/Homebrew also works —
+the driver auto-detects the Homebrew `nlohmann-json` include path)
 
 From the repository root (plugin must be built first):
 
