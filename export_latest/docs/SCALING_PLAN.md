@@ -102,9 +102,19 @@ emission bound widened to ±8 cells (`wavefront_wide2d`, emission
 heuristic only — runtime verification stays data-driven and
 fail-closed). MLIR `linalg.generic` recognizer done (single
 parallel iterator; body pattern matched directly; corpus
-`linalg_indirect.mlir`; LLVM 18 + 20 suites green). Remaining:
-general affine residuals beyond ±8, container-indirect forms
-only where evidence can be made exact.
+`linalg_indirect.mlir`; LLVM 18 + 20 suites green).
+Container-indirect forms assessed (2026-12-13): field-pointer,
+fixed member-array, and `std::vector` operator[] forms stay
+refused — bases resolve to the container root and the schema has
+no base-offset/field binding, so evidence cannot be made exact;
+negative corpus `container_field_ptr`, `container_member_array`,
+`container_vector_op`. One pre-existing false naming emission
+fixed: bases loaded out of struct field slots (distinct-container
+case, corpus `container_two_fields`) were emitted under the
+container names; `baseChainIsExact` now refuses field-slot
+address chains while preserving argument-slot naming (OpenMP
+outlined arguments, `**` parameters). Remaining: general affine
+residuals beyond ±8.
 **Status (2026-12-12): S1 DONE** (multi-TU driver v2: llvm-link
 bitcode flow, -I/-D forwarding incl. separate form, runtime
 archive linking; demo/multi_tu verified end-to-end).

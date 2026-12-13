@@ -99,10 +99,18 @@ Order by prevalence × evidence tractability:
 2. Stencil generality: distance vectors beyond ±1 cells (general
    affine offsets), flattened-dynamic width (runtime sqrt inference
    exists for nested-GEP form). Status 2026-12-13: 1-D uniform-
-   stride recognition done (`wavefront_strided1d` corpus); general
-   2-D affine offsets + flattened-dynamic emission remain.
-3. MLIR linalg/tensor patterns (requires MLIR-side recognizer work).
+   stride, 2-D strided-column, flattened-dynamic, and ±8-residual
+   recognition done (corpora `wavefront_strided1d/2d`,
+   `wavefront_dynflat`, `wavefront_wide2d`); general affine
+   residuals beyond ±8 remain.
+3. MLIR linalg/tensor patterns. Status 2026-12-13: single-iterator
+   parallel `linalg.generic` recognizer done (`linalg_indirect.mlir`,
+   LLVM 18 + 20 green); broader tensor patterns remain.
 4. Container-indirect forms — only where evidence can be exact.
+   Status 2026-12-13: assessed; field/member-array/vector forms
+   stay refused (no schema base-offset binding; negative corpus
+   `container_*`), and one false container-naming emission fixed
+   via `baseChainIsExact`.
 Per family: corpus first (positive + negative + `-O2` parity),
 then recognizer, then runtime smoke. Exit gate per family: corpus
 green, zero new false-positive emissions, runtime disproof rate

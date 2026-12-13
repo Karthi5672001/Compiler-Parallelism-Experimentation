@@ -599,6 +599,21 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   scf/affine loops left to the loop walkers). Corpus
   `mlir/tests/linalg_indirect.mlir`; MLIR suites green on LLVM
   18 and 20.1.8.
+- Container-indirect assessment (2026-12-13): probes measured —
+  field-pointer and fixed member-array forms refused by the
+  alias policy (both bases resolve to the container root);
+  `std::vector` operator[] refused (calls at -O0, field-loaded
+  bases after inlining). All stay refused: the schema has no
+  base-offset/field binding, so the buffer evidence cannot be
+  made exact (negative corpus `container_field_ptr`,
+  `container_member_array`, `container_vector_op`). Fixed one
+  pre-existing false naming emission: a distinct-container form
+  (`out->buf[in->idx[i]]`, corpus `container_two_fields`) was
+  emitted naming the containers as buffers; the new
+  `baseChainIsExact` check refuses bases whose load address
+  chain contains a field GEP, preserving argument-slot naming
+  for OpenMP-outlined and `**` bases (compiler suite +
+  `omp_parallel_for` green, indirect parity unchanged 100%).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

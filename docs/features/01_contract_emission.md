@@ -44,5 +44,12 @@ wavefront_gs/1d/bad), `mlir/tests/run_tests.sh` (FileCheck),
 
 ## Limitations
 Region kinds are closed (`indirect_update`, `wavefront_direct`);
-STL parallel algorithms and linalg/tensor patterns produce no
-recognisable loop shape at IR level and are documented refusals.
+STL parallel algorithms produce no recognisable loop shape at IR
+level and are a documented refusal. Single-iterator parallel
+`linalg.generic` is recognised (MLIR side); other tensor-dialect
+patterns are not. Container-indirect forms (struct pointer/array
+fields, `std::vector` element access) are refusals: their bases
+resolve to the container root, and the schema has no
+base-offset/field binding to name the buffers exactly
+(`baseChainIsExact` enforces this in the LLVM pass; negative
+corpus `container_*`).

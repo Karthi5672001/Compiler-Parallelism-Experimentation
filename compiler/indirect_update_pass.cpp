@@ -177,6 +177,96 @@ std::string baseName(llvm::Value *base, const char *fallback,
   return name.empty() ? fallback : name;
 }
 
+// First value stored to `alloca` in F (the O0 alloca-chase step
+// resolveUnderlying performs inline), or nullptr if none.
+llvm::Value *firstStoredValue(llvm::AllocaInst *alloca, llvm::Function &F) {
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(&I);
+      if (store && store->getPointerOperand() == alloca) {
+        return store->getValueOperand();
+      }
+    }
+  }
+  return nullptr;
+}
+
+// True when the ADDRESS chain of `ptr` (following load pointer
+// operands, chasing allocas to stored values as resolveUnderlying
+// does) contains no GEP. A GEP there is a struct field slot
+// (e.g. &c->buf): resolveUnderlying would name the container root,
+// not the buffer value loaded from the slot, and the schema has
+// no base-offset/field binding to repair the name. Loads through
+// argument slots (OpenMP outlined arguments, ** parameters) have
+// no GEP in the chain and stay exact under the established
+// slot-argument naming convention.
+bool addressChainHasFieldGep(llvm::Value *ptr, llvm::Function &F) {
+  for (int iter = 0; iter < 16; ++iter) {
+    ptr = stripCasts(ptr);
+    if (!ptr || llvm::isa<llvm::Argument>(ptr)) {
+      return false;
+    }
+    if (llvm::isa<llvm::GetElementPtrInst>(ptr)) {
+      return true;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(ptr);
+    if (!load) {
+      return false;
+    }
+    llvm::Value *next = stripCasts(load->getPointerOperand());
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(next)) {
+      llvm::Value *found = firstStoredValue(alloca, F);
+      if (!found) {
+        return false;
+      }
+      ptr = found;
+      continue;
+    }
+    ptr = next;
+  }
+  return false;
+}
+
+// True when resolving `v` to a bindable SSA name (the kind
+// resolveUnderlying/baseName produce) never loads a buffer value
+// out of a struct field slot. Such bases are refused
+// (container-indirect forms; Scaling S4 item 4): the emitted name
+// would be the container, misidentifying the buffer, and the
+// schema cannot express the field offset. Non-load roots
+// (arguments, call results) stop the walk and preserve existing
+// behaviour; call bases already carry unknown_calls in the
+// emission.
+bool baseChainIsExact(llvm::Value *v, llvm::Function &F) {
+  for (int iter = 0; iter < 16; ++iter) {
+    v = stripCasts(v);
+    if (!v || llvm::isa<llvm::Argument>(v)) {
+      return true;
+    }
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v)) {
+      v = gep->getPointerOperand();
+      continue;
+    }
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(v);
+    if (!load) {
+      return true;
+    }
+    llvm::Value *ptr = stripCasts(load->getPointerOperand());
+    if (addressChainHasFieldGep(ptr, F)) {
+      return false;
+    }
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(ptr)) {
+      llvm::Value *found = firstStoredValue(alloca, F);
+      if (!found) {
+        return true;
+      }
+      v = found;
+      continue;
+    }
+    v = ptr;
+  }
+  return true;
+}
+
 enum class AliasRelation {
   Disjoint,     // AA proved NoAlias
   MayAlias,     // not proven either way: runtime obligation
@@ -1854,6 +1944,18 @@ void collectFunctionRegions(llvm::Function &F,
         continue;
       }
 
+      // Container-indirect exactness: bases reached through loads
+      // from non-alloca memory (struct fields, *pp derefs) cannot
+      // be named exactly (see baseChainIsExact); refuse rather
+      // than emit under the address root's name.
+      if (!baseChainIsExact(indexGep->getOperand(0), F) ||
+          !baseChainIsExact(outGep->getOperand(0), F)) {
+        llvm::errs() << "indirect-update: skipping region: "
+                        "memory-derived base (container/double "
+                        "indirection) is not exactly nameable\n";
+        continue;
+      }
+
       // V5.13 (BUGS #14b): `nsw`/`nuw` make overflow poison, so the
       // IR does not guarantee two's-complement wrapping. Emitting
       // "integer_modular" for such an add/sub would overstate its
@@ -1890,6 +1992,12 @@ void collectFunctionRegions(llvm::Function &F,
         auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
             stripCasts(deltaLoad->getPointerOperand()));
         if (!gep) {
+          continue;
+        }
+        if (!baseChainIsExact(gep->getOperand(0), F)) {
+          llvm::errs() << "indirect-update: skipping region: "
+                          "memory-derived delta base is not exactly "
+                          "nameable\n";
           continue;
         }
         deltaKind = "array";

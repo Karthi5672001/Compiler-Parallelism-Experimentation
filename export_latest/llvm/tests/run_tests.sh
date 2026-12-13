@@ -368,6 +368,10 @@ check_conditional conditional_update
 check_negative_none potentially_aliased
 check_negative_none gep_aliased
 check_negative_none overflow_nsw
+check_negative_none container_field_ptr
+check_negative_none container_member_array
+check_negative_none container_vector_op
+check_negative_none container_two_fields
 
 # V7.0 embedded-metadata parity (LLVM side): the pass output module
 # (not -disable-output) must carry the __semantic_leases_region_1
