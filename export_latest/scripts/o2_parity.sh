@@ -52,10 +52,9 @@ for src in "$POS_DIR"/*.cpp; do
   name=$(basename "$src" .cpp)
   total=$((total+1))
   # Families excluded from the flat-indirect denominator: wavefront
-  # (own parity story) and ranked_* (schema-v2 ranked recognizer
-  # supports the alloca/PipelineStartEP form; scalar -O2 IR base
-  # chasing not yet covered -- tracked like wavefront_dyn_*).
-  case "$name" in wavefront_*|ranked_*) ;; *) itotal=$((itotal+1));; esac
+  # (own parity story). Ranked cases count: chained-GEP detection
+  # covers scalar -O2 IR (unrolled inner loops included).
+  case "$name" in wavefront_*) ;; *) itotal=$((itotal+1));; esac
   # -O0 standalone
   "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -fno-discard-value-names -Xclang -disable-O0-optnone -emit-llvm -S "$src" -o "$TMP/o0.ll" 2>/dev/null
   INDIRECT_UPDATE_REQUIREMENTS_OUT="$TMP/o0.json" \
@@ -71,7 +70,7 @@ for src in "$POS_DIR"/*.cpp; do
   elif [[ "$n2" -gt 0 ]]; then verdict=O2_ONLY; o2only=$((o2only+1));
   else verdict=NEITHER; neither=$((neither+1)); fi
   case "$name" in
-    wavefront_*|ranked_*) ;;
+    wavefront_*) ;;
     *) if [[ "$verdict" == "BOTH" || "$verdict" == "O2_ONLY" ]]; then
          iemitted=$((iemitted+1))
        fi ;;

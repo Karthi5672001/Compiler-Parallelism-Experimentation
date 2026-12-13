@@ -428,6 +428,25 @@ check_positive ranked_indirect A '"row_stride_elems": 64' '"trip_count": 64'
 check_negative_none ranked_dynamic_trip
 check_negative_none ranked_bad_inner
 
+# Ranked emission on scalar -O2 IR (chained-GEP form, unrolled
+# inner loop): row_stride must be present with logical trip 64.
+RANKED_O2_LL="$TMP/ranked_o2.ll"
+RANKED_O2_JSON="$TMP/ranked_o2.json"
+if "${CLANGXX:-$LLVM_BIN/clang++}" -O2 -fno-vectorize -fno-slp-vectorize \
+      -emit-llvm -S "$HERE/positive/ranked_indirect.cpp" \
+      -o "$RANKED_O2_LL" 2>/dev/null \
+   && INDIRECT_UPDATE_REQUIREMENTS_OUT="$RANKED_O2_JSON" \
+      "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" \
+      -passes=indirect-update "$RANKED_O2_LL" -disable-output 2>/dev/null \
+   && grep -q '"row_stride_elems": 64' "$RANKED_O2_JSON" \
+   && grep -q '"trip_count": 64' "$RANKED_O2_JSON"; then
+  echo "PASS: ranked_indirect scalar-O2 emission (row_stride=64 trip=64)"
+else
+  echo "FAIL: ranked_indirect scalar-O2 emission"
+  cat "$RANKED_O2_JSON" 2>/dev/null
+  failures=$((failures+1))
+fi
+
 # Plan P Phase 3b: adjacent dual-scatter loop fusion on promoted
 # IR (mem2reg first). Positive fuses; negatives must refuse.
 fuse_try() {

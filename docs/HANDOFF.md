@@ -1068,6 +1068,19 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   retry (sub-ms timing noise diagnosed twice). Fusion
   extensions (FP bodies, multi-block CFG cloning) shipped
   same day: LLVM suite 82 PASS, MSYS2/LLVM23 compile-verified.
+- Trustworthiness batch (2026-12-13): (1) lease-deadline test
+  de-flaked (window 1024 + 10ms deadline vs 3ms sleepy waits;
+  was 1ms wall-clock, flaked once on macOS CI). (2) Proposal
+  fuzz tier (`demo/agentic/fuzz_proposals.py` + nightly
+  workflow, 20k default): first run crashed the harness on
+  type-mismatched JSON (`get<int>` on strings) - fixed with
+  type-checked getters + per-proposal exception backstop;
+  1500 mutated proposals then pass with 0 violations.
+  (3) Ranked emission on scalar -O2 IR: chained-GEP detector
+  (row-mul/shl level + index-load level, unrolled inner
+  loops via logical trip = SE trip x step) - parity script
+  ranked_* exclusion removed, indirect parity 96% with
+  ranked counted (WSL2/LLVM18; LLVM23 compile-verified).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

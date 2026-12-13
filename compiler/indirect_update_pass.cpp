@@ -2375,6 +2375,71 @@ RankedVerdict detectRanked(llvm::Value *indexOperand, llvm::Loop *inner,
   return RankedNotApplicable;
 }
 
+// Chained-GEP ranked form (scalar -O2 IR): the store address is
+// GEP(GEP(A, outerIV*C), idx[col]) - row offset and index load
+// live on different GEP levels (clang strength reduction lifts
+// the row term into a base pointer). Exactly two GEP levels:
+// the outer level's index must trace to the index load, the
+// inner level's index must be outerIV*C with plain inner-IV
+// subscripting on the load.
+RankedVerdict detectRankedChain(llvm::Value *storePtr, llvm::Loop *inner,
+                                llvm::Loop *outer,
+                                llvm::ScalarEvolution &SE,
+                                llvm::LoadInst *&loadOut,
+                                long long &strideOut) {
+  std::vector<llvm::GetElementPtrInst *> levels;
+  llvm::Value *cur = stripCasts(storePtr);
+  while (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(cur)) {
+    levels.push_back(g);
+    cur = stripCasts(g->getOperand(0));
+  }
+  if (levels.size() != 2) return RankedNotApplicable;
+  llvm::GetElementPtrInst *idxGep = levels[0];
+  llvm::GetElementPtrInst *rowGep = levels[1];
+  if (idxGep->getNumOperands() < 2 || rowGep->getNumOperands() < 2)
+    return RankedNotApplicable;
+  llvm::LoadInst *load =
+      findIndexLoad(idxGep->getOperand(idxGep->getNumOperands() - 1));
+  if (!load ||
+      !(load->getType()->isIntegerTy(32) || load->getType()->isIntegerTy(64)))
+    return RankedNotApplicable;
+  auto *mul = llvm::dyn_cast<llvm::BinaryOperator>(
+      stripCasts(rowGep->getOperand(rowGep->getNumOperands() - 1)));
+  if (!mul || (mul->getOpcode() != llvm::Instruction::Mul &&
+               mul->getOpcode() != llvm::Instruction::Shl))
+    return RankedNotApplicable;
+  long long stride = 0;
+  bool rowOk = false;
+  for (int cs = 0; cs < 2; ++cs) {
+    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(
+        stripCasts(mul->getOperand(cs)));
+    if (!ci || !rankedIsIV(mul->getOperand(1 - cs), outer, SE)) continue;
+    if (mul->getOpcode() == llvm::Instruction::Mul) {
+      if (ci->getSExtValue() > 0) {
+        stride = ci->getSExtValue();
+        rowOk = true;
+      }
+    } else {
+      // shl by constant: strength-reduced multiplication.
+      const long long sh = ci->getSExtValue();
+      if (sh >= 0 && sh < 62) {
+        stride = 1LL << sh;
+        rowOk = true;
+      }
+    }
+  }
+  if (!rowOk) return RankedNotApplicable;
+  auto *loadGep = llvm::dyn_cast<llvm::GetElementPtrInst>(
+      stripCasts(load->getPointerOperand()));
+  if (!loadGep || loadGep->getNumOperands() < 2) return RankedRefused;
+  if (!rankedIsIV(loadGep->getOperand(loadGep->getNumOperands() - 1), inner,
+                  SE))
+    return RankedRefused;
+  loadOut = load;
+  strideOut = stride;
+  return RankedOK;
+}
+
 void collectFunctionRegions(llvm::Function &F,
                             llvm::FunctionAnalysisManager &FAM,
                             std::vector<RegionInfo> &regions) {
@@ -2552,7 +2617,7 @@ void collectFunctionRegions(llvm::Function &F,
         continue;
       }
       const unsigned smallTripCount = SE.getSmallConstantTripCount(loop);
-      const long long tripCount =
+      long long tripCount =
           smallTripCount != 0
               ? static_cast<long long>(smallTripCount)
               : structuralTripCount(loop, loopIVAlloca(loop), F);
@@ -2573,9 +2638,16 @@ void collectFunctionRegions(llvm::Function &F,
       llvm::LoadInst *indexLoad = nullptr;
       long long rowStrideElems = 0;
       RankedVerdict ranked = RankedNotApplicable;
-      if (llvm::Loop *outerLoop = loop->getParentLoop()) {
+      bool rankedChain = false;
+      llvm::Loop *outerLoop = loop->getParentLoop();
+      if (outerLoop) {
         ranked = detectRanked(gepIndexOp, loop, outerLoop, SE, indexLoad,
                               rowStrideElems);
+        if (ranked == RankedNotApplicable) {
+          ranked = detectRankedChain(storePtr, loop, outerLoop, SE,
+                                     indexLoad, rowStrideElems);
+          rankedChain = ranked == RankedOK;
+        }
       }
       if (ranked == RankedRefused) {
         llvm::errs() << "indirect-update: skipping region: ranked "
@@ -2586,6 +2658,21 @@ void collectFunctionRegions(llvm::Function &F,
         llvm::errs() << "indirect-update: skipping region: ranked "
                         "destination with unknown inner trip count\n";
         continue;
+      }
+      if (ranked == RankedOK) {
+        // Unrolled inner loops: SE trip counts the remaining
+        // (step-strided) iterations; ranked materialisation needs
+        // logical iterations per row = trip * step.
+        for (llvm::Value *cand : waveIVCandidates(loop, SE)) {
+          auto *ar = llvm::dyn_cast<llvm::SCEVAddRecExpr>(SE.getSCEV(cand));
+          if (!ar || ar->getLoop() != loop) continue;
+          if (auto *sc =
+                  llvm::dyn_cast<llvm::SCEVConstant>(ar->getOperand(1))) {
+            long long step = sc->getAPInt().getSExtValue();
+            if (step > 1) tripCount *= step;
+          }
+          break;
+        }
       }
       if (ranked == RankedNotApplicable) {
         indexLoad = findIndexLoad(gepIndexOp);
@@ -2606,8 +2693,19 @@ void collectFunctionRegions(llvm::Function &F,
       // exactly or refuse; offsets make field buffers nameable.
       const ContainerBase idxBase =
           containerBaseInfo(indexGep->getOperand(0), F);
-      const ContainerBase outBase =
-          containerBaseInfo(outGep->getOperand(0), F);
+      ContainerBase outBase;
+      if (rankedChain) {
+        // Chained-GEP ranked form: the row term is variable by
+        // design (row_stride carries it); the output base is the
+        // chain's underlying root with unknown extent.
+        outBase.exact = true;
+        outBase.root = resolveUnderlying(storePtr, F);
+        outBase.offsetBytes = 0;
+        outBase.knownBytes = 0;
+        outBase.containerForm = false;
+      } else {
+        outBase = containerBaseInfo(outGep->getOperand(0), F);
+      }
       if (!idxBase.exact || !outBase.exact) {
         llvm::errs() << "indirect-update: skipping region: "
                         "memory-derived base (container/double "
