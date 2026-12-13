@@ -427,7 +427,7 @@ struct PendingWork {
     id<MTLBuffer> output_buffer = nil;
     id<MTLBuffer> scale_buffer = nil;
     id<MTLBuffer> staging_buffer = nil;
-    Data* output = nullptr;
+    SlDataSpan output;
     long long dest_min = 0;
     long long span = 0;
     bool copied_back = false;
@@ -486,7 +486,7 @@ bool resolve_metal_request(const ExecutionRequest& request,
         why = "Metal submission exceeds the 32-bit dispatch limit";
         return false;
     }
-    if (request.output->empty()) {
+    if (request.output.empty()) {
         why = "Metal submission has an empty output buffer";
         return false;
     }
@@ -2021,22 +2021,40 @@ public:
             keys.reserve(plan.seg_dest.size());
             for (int d : plan.seg_dest)
                 keys.push_back(static_cast<std::uint64_t>(d));
+            std::vector<float> out_vec(request.output.data,
+                                       request.output.data +
+                                           request.output.size);
             if (!run_metal_fp_plan(sorted, plan.seg_starts, modes, keys,
-                                   *request.output, result, why)) {
+                                   out_vec, result, why)) {
                 token.state = ExecutionCompletion::Failed;
                 return false;
             }
-            *request.output = std::move(result);
+            if (result.size() != request.output.size) {
+                why = "Metal FP plan result size mismatch";
+                token.state = ExecutionCompletion::Failed;
+                return false;
+            }
+            std::memcpy(request.output.data, result.data(),
+                        result.size() * sizeof(float));
             token.state = ExecutionCompletion::Completed;
             return true;
         }
-        if (!run_metal_fp_reproducible(subindex, *request.output, result,
+        std::vector<float> out_vec(request.output.data,
+                                   request.output.data +
+                                       request.output.size);
+        if (!run_metal_fp_reproducible(subindex, out_vec, result,
                                        request.requirements->work_scale,
                                        why)) {
             token.state = ExecutionCompletion::Failed;
             return false;
         }
-        *request.output = std::move(result);
+        if (result.size() != request.output.size) {
+            why = "Metal FP repro result size mismatch";
+            token.state = ExecutionCompletion::Failed;
+            return false;
+        }
+        std::memcpy(request.output.data, result.data(),
+                    result.size() * sizeof(float));
         token.state = ExecutionCompletion::Completed;
         return true;
     }
