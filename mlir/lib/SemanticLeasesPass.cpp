@@ -861,7 +861,8 @@ bool sameAddress(Value lhsMemref, OperandRange lhsIndices, Value rhsMemref,
 }
 
 bool matchLoop(Operation *loop, Value inductionVar,
-               std::optional<long long> tripCount, DetectedRegion &info) {
+               std::optional<long long> tripCount,
+               std::vector<DetectedRegion> &infos) {
   if (!isa<scf::ForOp, affine::AffineForOp>(loop)) {
     return false;
   }
@@ -881,6 +882,21 @@ bool matchLoop(Operation *loop, Value inductionVar,
   });
 
   bool found = false;
+  // Multi-insert loops: distinct output containers in one loop
+  // body are independent regions (e.g. two accumulator tensors
+  // scattered through one loop). Same-container secondaries stay
+  // first-only: interleaved updates to one buffer cannot be
+  // certified per-region.
+  std::vector<Value> seenRoots;
+  auto containerRoot = [](Value v) {
+    for (int depth = 0; depth < 16; ++depth) {
+      Operation *def = v.getDefiningOp();
+      auto ins = def ? dyn_cast<tensor::InsertOp>(def) : nullptr;
+      if (!ins) break;
+      v = ins.getDest();
+    }
+    return resolveMemrefBase(v);
+  };
   // Walk every block and nested region, not just the first block's
   // top-level operations (BUGS #3). Nested loops are skipped so their
   // stores are attributed to the innermost loop.
@@ -907,6 +923,13 @@ bool matchLoop(Operation *loop, Value inductionVar,
       return WalkResult::advance();
     }
     const OperandRange indices = indicesOpt.value();
+    // Ranked (multi-index) destinations stay refused: the schema
+    // has no row-offset/stride binding, so a flat index stream
+    // would model the wrong cells (same rationale as the
+    // container-indirect refusal in the LLVM frontend).
+    if (indices.size() != 1) {
+      return WalkResult::advance();
+    }
 
     // Stage-15 broadening: binop/min/max RMW or gather overwrite.
     Operation *valDef = storedValue.getDefiningOp();
@@ -1055,6 +1078,12 @@ bool matchLoop(Operation *loop, Value inductionVar,
           continue;
         }
       }
+      const Value root = containerRoot(container);
+      if (llvm::is_contained(seenRoots, root)) {
+        continue;
+      }
+      seenRoots.push_back(root);
+      DetectedRegion info;
       info.loop = loop;
       info.indexBaseValue = indexMemref;
       info.outputBaseValue = container;
@@ -1114,8 +1143,9 @@ bool matchLoop(Operation *loop, Value inductionVar,
       }
       info.unknownCalls = unknownCalls;
       info.tripCount = tripCount.value_or(-1);
+      infos.push_back(info);
       found = true;
-      return WalkResult::interrupt();
+      return WalkResult::advance();
     }
     return WalkResult::advance();
   });
@@ -1260,6 +1290,10 @@ bool matchLinalgGeneric(linalg::GenericOp generic, DetectedRegion &info) {
       return WalkResult::advance();
     }
 
+    if (store.getIndices().size() != 1) {
+      // Ranked destinations refused (see matchLoop).
+      return WalkResult::advance();
+    }
     for (Value indexValue : store.getIndices()) {
       Value indexSubscript;
       Value indexMemref = findIndexLoad(indexValue, &indexSubscript);
@@ -2096,10 +2130,12 @@ struct SemanticLeasesPass
 
       auto consider = [&](Operation *loop, Value inductionVar,
                           std::optional<long long> tripCount) {
-        DetectedRegion info;
-        if (matchLoop(loop, inductionVar, tripCount, info)) {
-          info.functionName = function.getSymName().str();
-          functionRegions.push_back(info);
+        std::vector<DetectedRegion> infos;
+        if (matchLoop(loop, inductionVar, tripCount, infos)) {
+          for (auto &info : infos) {
+            info.functionName = function.getSymName().str();
+            functionRegions.push_back(info);
+          }
         }
       };
 

@@ -117,14 +117,29 @@ Order by prevalence × evidence tractability:
    `wavefront_dynflat`, `wavefront_wide2d`, `wavefront_huge2d`,
    `wavefront_dyn_huge`): rows to ±32 unconditionally, columns
    beyond ±8 only with a no-wrap margin proof (constant-width
-   path). Dynamic-path column widening remains.
+   path). Dynamic-path column widening **DONE 2026-12-13** (flat
+   form): negative offsets to ±32 with multiplier==bound +
+   constant-start margin proof; positive offsets to +32 only
+   with bound slack C ≥ k1 **and** an anti-diagonally earlier
+   read (the detector's dependence check refuses e.g. `(i-1,
+   j+12)` regardless of margin). Corpora `wavefront_dyn_wide`,
+   `wavefront_dyn_widepos` + negatives `*_nomargin`, `*_dep`.
 3. MLIR linalg/tensor patterns. Status 2026-12-13: single-iterator
    parallel `linalg.generic` recognizer done (`linalg_indirect.mlir`,
    LLVM 18 + 20 green); tensor extract/insert recognizer done
    (scf.for iter_args RMW, int + FP32; corpora `tensor_indirect`,
    `tensor_fp`, `tensor_direct` refusal; LLVM 18 verified,
    LLVM 20 via hosted CI). Broader tensor patterns (linalg bodies
-   over tensors, ranked multi-dim) remain.
+   over tensors, ranked multi-dim) **DONE 2026-12-13 (scoped):**
+   multi-insert `scf.for` loops now emit one region per distinct
+   output container (`tensor_multi`, regions=2; same-container
+   secondaries stay first-only); ranked/multi-index destinations
+   are now explicitly refused in both matchers
+   (`tensor_2d_negative` — previously emitted a wrong-model
+   flat-stream region; schema has no row-offset binding);
+   linalg tensor-body RMW assessed and refused (parallel-op
+   semantics exclude shared-tensor writes; the certifiable
+   scatter form is `scf.for`).
 4. Container-indirect forms — only where evidence can be exact.
    Status 2026-12-13: assessed; field/member-array/vector forms
    stay refused (no schema base-offset binding; negative corpus
@@ -164,6 +179,17 @@ Tasks:
   benefit-demo scale — shipped with measured tax documented
   (PERFORMANCE_ANALYSIS §4). NVPTX managed-memory migration
   (~250 ms, driver 621.40) remains environmental.
+- Status 2026-12-13 (P4 reassessment, WSL2 benefit demo via
+  driver + `SL_PROFILE`): naive 27.78 ms vs leased 40.31 ms.
+  Breakdown: prep 9.54 ms, evidence 6.05 ms, validation 1.30 ms,
+  scheduling 0.36 ms, backend apply 17.96 ms (scatter latency),
+  leases 0.04 ms. Validator fusion could recover at most ~1 ms
+  of 40 — it is not the bottleneck; C-API prep (copies +
+  first-touch) and evidence dominate the tax, both already
+  measured/documented. No further P4 code change: closing the
+  benefit-scale gap needs a zero-copy C-API redesign, judged
+  out of proportion; gate disposition stands (met at gate
+  workload x86_64, documented tax elsewhere).
 
 ### P5 — GPU completion (PC-led; Mac findings as constraints)
 - SEG-CERT plan kernels on NVPTX: **DONE 2026-12-13**
@@ -178,8 +204,15 @@ Tasks:
 - MLIR host-launch plumbing (optional; executor embedded-PTX path
   already covers execution): `gpu.module` → cubin needs ptxas —
   prefer the driver-API JIT path already in the NVPTX backend.
+  **Assessed 2026-12-13: deferred.** `mlir/tests/gpu_lowering_check.sh`
+  already passes with host-launch marked future work; a
+  `gpu.launch` host side would duplicate the runtime dispatch
+  path for no measured benefit.
 - TMA bulk-tensor copies: only if a 2-D workload shows the managed
   path is the bottleneck (encode verified, copy deferred).
+  **Assessed 2026-12-13: deferred** — no 2-D workload on this
+  machine shows a managed-path bottleneck (ranked destinations
+  are refused at recognition anyway, see P3).
 - Gate: `nvptx_tests` green in Docker + WSL2 + native Windows;
   no determinism claim without memcmp numbers in HANDOFF.
 

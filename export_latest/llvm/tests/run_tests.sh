@@ -266,6 +266,9 @@ check_wavefront wavefront_wide2d '"width": 64'
 check_wavefront wavefront_huge2d '"width": 64'
 check_wavefront wavefront_dyn_huge '"width": "dynamic"'
 check_wavefront wavefront_dyn_wide '"width": "dynamic"'
+check_wavefront wavefront_dyn_widepos '"width": "dynamic"'
+check_wavefront_negative wavefront_dyn_widepos_nomargin
+check_wavefront_negative wavefront_dyn_widepos_dep
 check_wavefront_negative wavefront_dyn_nomargin
 check_wavefront_negative wavefront_huge_nomargin
 check_wavefront_negative wavefront_bad

@@ -698,6 +698,21 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- P3 tensor breadth + dynamic positive widening (2026-12-13):
+  MLIR `matchLoop` now collects one region per distinct output
+  container (multi-insert loops: `tensor_multi` regions=2 with
+  distinct outputs; same-container secondaries first-only).
+  Ranked/multi-index destinations explicitly refused in both
+  MLIR matchers (`tensor_2d_negative`) — previously a 2-D dest
+  emitted a wrong-model flat-stream region (schema has no
+  row-offset binding). Linalg tensor-body RMW assessed/refused
+  (parallel-op semantics). LLVM dynamic wavefront: positive
+  column offsets to +32 with bound-slack margin proof
+  (`wavefront_dyn_widepos`; negatives for margin and for
+  anti-diagonal dependence). P4 reassessed by fresh WSL2
+  measurement (prep 9.5 ms dominates; validator 1.3 ms — fusion
+  not pursued); P5 host-launch/TMA assessed deferred. Suites
+  green (LLVM + MLIR, WSL2).
 - Windows installer variant + PE embedded metadata (2026-12-13):
   `scripts/install.ps1` wraps `scripts/install.sh` under MSYS2
   (UCRT64 clang/LLVM 23.1.7; discovery incl. `%USERPROFILE%\msys64`).

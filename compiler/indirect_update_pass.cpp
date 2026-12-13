@@ -1676,13 +1676,17 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
   llvm::Value *base = nullptr;
   std::string baseStr;
   // Dynamic-column widening precomputation (flat form): for
-  // negative column offsets beyond the legacy +-8 band, the cell
-  // decomposition stays exact iff (a) the row multiplier SSA is
-  // the loop-bound SSA (so j <= bound-1 < W along the flat form
-  // and j+k1 <= j < W for k1 <= 0) and (b) the inner IV start is
-  // a constant >= |k1| (so j+k1 >= 0). Positive k1 beyond 8 stays
-  // refused: wrap past the row edge is unprovable statically.
+  // column offsets beyond the legacy +-8 band, the cell
+  // decomposition stays exact iff the row multiplier SSA is the
+  // loop-bound SSA and the column stays inside [0, W):
+  //  - k1 < 0: j+k1 <= j <= bound-1 < W, plus a constant start
+  //    >= |k1| keeps j+k1 >= 0.
+  //  - k1 > 0: the bound form W - C (boundSlack C) with C >= k1
+  //    gives j+k1 <= W-C-1+k1 < W, plus a constant start >= 0.
+  // Anything else (bound not keyed to the multiplier, unknown
+  // slack/start) stays refused.
   llvm::Value *boundKey = nullptr;
+  long long boundSlack = -1;  // bound == boundKey-load - boundSlack
   bool startConstOk = false;
   long long dynColStart = 0;
   if (auto *ivAlloca = loopIVAlloca(Inner)) {
@@ -1713,6 +1717,7 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
                 stripCasts(icmp->getOperand(ivLeft ? 1 : 0));
             if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(boundExpr)) {
               boundKey = waveMultKey(ld);
+              boundSlack = 0;
             } else if (auto *bin =
                            llvm::dyn_cast<llvm::BinaryOperator>(boundExpr)) {
               auto *l0 = stripCasts(bin->getOperand(0));
@@ -1725,7 +1730,11 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
                 const bool addOk =
                     bin->getOpcode() == llvm::Instruction::Add && cst &&
                     (cst->isNegative() || cst->isZero());
-                if (subOk || addOk) boundKey = waveMultKey(ld);
+                if (subOk || addOk) {
+                  boundKey = waveMultKey(ld);
+                  boundSlack = subOk ? cst->getSExtValue()
+                                     : -cst->getSExtValue();
+                }
               }
             }
           }
@@ -1764,10 +1773,15 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
       if (flatForm) {
         if (flatK0 < -32 || flatK0 > 32) return false;
         if (flatK1 < -8 || flatK1 > 8) {
-          const bool widened = flatK1 < 0 && flatK1 >= -32 && boundKey &&
-                               flatMult && flatMult == boundKey &&
-                               startConstOk && dynColStart + flatK1 >= 0;
-          if (!widened) return false;
+          const bool negWidened =
+              flatK1 < 0 && flatK1 >= -32 && boundKey && flatMult &&
+              flatMult == boundKey && startConstOk &&
+              dynColStart + flatK1 >= 0;
+          const bool posWidened =
+              flatK1 > 0 && flatK1 <= 32 && boundKey && flatMult &&
+              flatMult == boundKey && boundSlack >= flatK1 &&
+              startConstOk && dynColStart >= 0;
+          if (!negWidened && !posWidened) return false;
         }
         if (rowMultBase && flatMult && rowMultBase != flatMult)
           return false;
