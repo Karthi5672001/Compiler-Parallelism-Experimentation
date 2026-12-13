@@ -9,8 +9,18 @@ set -u
 HERE=$(dirname "$0")
 ROOT=$(cd "$HERE/.." && pwd)
 source "$ROOT/scripts/llvm_env.sh"
-PLUGIN="${PLUGIN:-$ROOT/compiler/IndirectUpdatePass.dylib}"
-[[ -f "$PLUGIN" ]] || PLUGIN="$ROOT/llvm/IndirectUpdatePass.dylib"
+if [[ -z "${PLUGIN:-}" || ! -f "$PLUGIN" ]]; then
+  for cand in "$ROOT/compiler/IndirectUpdatePass.so" \
+              "$ROOT/compiler/IndirectUpdatePass.dylib" \
+              "$ROOT/llvm/IndirectUpdatePass.so" \
+              "$ROOT/llvm/IndirectUpdatePass.dylib"; do
+    if [[ -f "$cand" ]]; then PLUGIN="$cand"; break; fi
+  done
+fi
+if [[ -z "${PLUGIN:-}" || ! -f "$PLUGIN" ]]; then
+  echo "FAIL: IndirectUpdatePass plugin not found (build it with scripts/build_llvm_plugin.sh)"
+  exit 1
+fi
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
