@@ -106,7 +106,31 @@ fix (total below the sequential baseline); missed at
 benefit-demo scale where per-iteration work is minimal —
 shipped with the measured tax documented here, per plan.
 
-## 5. Interpretation
+## 5. PIC deposition workload (2026-12-13, WSL2 x86_64)
+
+`demo/pic_sim/` — particle-in-cell deposition
+(`rho[idx[p]] += w[p]`) with tunable conflict structure
+(λ = mean particles/cell, cluster = Gaussian hot-spot fraction),
+five execution methods (sequential, OpenMP atomic,
+privatisation-and-merge, leased CPU, leased NVPTX), int and float
+weights. Full tables and method in `demo/pic_sim/README.md`.
+
+Headline: correctness exact everywhere (int bitwise; float
+charge-conserved, maxdiff=0 at tested scales). Leased CPU never
+beats the plain sequential loop at tested scales (best ~1.9×
+slower at λ=1 clustered; ~2× at λ=10–100) because windows are
+nearly always Atomic (duplicates even at λ=0.1) and pipeline +
+atomic-pool overhead exceeds the light scatter's parallel gain.
+NVPTX is transfer-bound (7–9× slower at λ≥10, managed-memory
+migration per step). Certified FP leased execution is correct
+but ~11× slower than sequential at λ=10 (per-window segment-plan
+builds dominate — recorded as an optimisation target: plan reuse
+across steps). Privatisation-and-merge only competes at high λ.
+These are the measured negative/break-even regions the proposal's
+criterion 7 asks for; leased wins remain to be demonstrated at
+heavier per-particle work or with cross-step certificate reuse.
+
+## 6. Interpretation
 
 - The substrate tax is ~10% on validation and ~3–4% end-to-end
   on the legacy path — the explicit price for carrying

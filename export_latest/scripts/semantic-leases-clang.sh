@@ -83,7 +83,7 @@ while [[ $# -gt 0 ]]; do
     -o) shift; OUT="${1:?}" ;;
     -o*) OUT="${1#-o}" ;;
     -I|-D) IRFLAGS+=("$1$2"); PASSTHROUGH+=("$1$2"); shift ;;
-    -I*|-D*|-std=*|-g*) IRFLAGS+=("$1"); PASSTHROUGH+=("$1") ;;
+    -I*|-D*|-std=*|-g*|-fopenmp*) IRFLAGS+=("$1"); PASSTHROUGH+=("$1") ;;
     *.c|*.cc|*.cpp|*.cxx) SOURCES+=("$1") ;;
     *) PASSTHROUGH+=("$1") ;;
   esac

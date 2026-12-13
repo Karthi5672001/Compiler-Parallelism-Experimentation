@@ -642,6 +642,20 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   Gate verdict: met at gate workload on x86_64 (total below
   plain sequential), missed at benefit-demo scale — documented
   in PERFORMANCE_ANALYSIS §4 / FULL_COMPILER_PLAN P4.
+- PIC deposition simulation (`demo/pic_sim/`, 2026-12-13):
+  particle-in-cell charge deposition (`rho[idx[p]] += w[p]`,
+  int64 fixed-point + float variants) with tunable conflict
+  structure (λ particles/cell × cluster hot-spot fraction),
+  five methods (seq / OpenMP atomic / privatisation-and-merge /
+  leased CPU / leased NVPTX). Driver fix included: `-fopenmp`
+  now forwarded to the IR compile stage (was silently dropped).
+  Sweep (WSL2, grid 256², 5 steps): correctness exact everywhere;
+  leased CPU never beats sequential at tested scales (~2× slower;
+  windows almost always Atomic), NVPTX transfer-bound (7–9×),
+  certified FP leased correct but ~11× slower at λ=10 (per-window
+  plan builds). Full tables/findings in `demo/pic_sim/README.md`
+  and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
+  NVPTX via WSL libcuda works with exact results.
 - Threat model + mechanisation scoping (2026-12-13):
   `docs/THREAT_MODEL.md` written (T1–T12: forged contract/cert,
   tamper, replay, TOCTOU, lifecycle abuse, numeric forgery,
