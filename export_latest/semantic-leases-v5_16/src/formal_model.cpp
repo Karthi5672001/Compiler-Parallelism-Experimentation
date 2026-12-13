@@ -472,6 +472,12 @@ ModelReport explore_lifecycle(bool allow_unsafe_transitions) {
                     submitted.state[k] = LSubmitted;
                     successors.push_back(submitted);
 
+                    // Stage-15 cancel: production cancel() moves
+                    // Issued (never submitted) leases to Failed.
+                    LifecycleModelState cancelled = s;
+                    cancelled.state[k] = LFailed;
+                    successors.push_back(cancelled);
+
                     LifecycleModelState revoked = s;
                     revoked.state[k] = LRevokedIssued;
                     successors.push_back(revoked);
@@ -512,11 +518,34 @@ ModelReport explore_lifecycle(bool allow_unsafe_transitions) {
                         completed.retired[k] = retire;
                         successors.push_back(completed);
                     }
+                    // WP1 audit finding: production fail() does not
+                    // check the revoked flag, so a revoked in-flight
+                    // lease can still fail terminally.
+                    LifecycleModelState failed = s;
+                    failed.state[k] = LFailed;
+                    successors.push_back(failed);
                 }
                 if (state == LCompleted && !s.retired[k]) {
                     LifecycleModelState reused = s;
                     reused.state[k] = LSubmitted;
                     successors.push_back(reused);
+                    // WP1 audit finding: expire/consume after a
+                    // keep-completion retires the lease in place
+                    // (Completed, retired=true) with no new completion.
+                    LifecycleModelState retired = s;
+                    retired.retired[k] = true;
+                    successors.push_back(retired);
+                }
+                if (state == LExpired || state == LRevokedIssued) {
+                    // WP1 audit finding: production cancel() guards
+                    // only on state==Issued (which Expired under the
+                    // projection still is) and !in_flight, so an
+                    // expired/revoked lease can still be cancelled
+                    // into Failed. Terminal-to-terminal; INV7-10
+                    // unaffected.
+                    LifecycleModelState cancelled = s;
+                    cancelled.state[k] = LFailed;
+                    successors.push_back(cancelled);
                 }
                 if (state == LIssued && allow_unsafe_transitions) {
                     // Deliberately wrong: complete before submission.
@@ -595,6 +624,316 @@ ModelReport explore_deadline_cancel(bool allow_unsafe_transitions) {
     return report;
 }
 
+
+// WP1 lifecycle audit (docs/plans/MECHANISATION_SCOPING.md):
+// drive the real LeaseManager through enumerated operation
+// sequences and check every observed transition against the
+// lifecycle model under an explicit projection -- the same
+// implementation-in-the-loop pattern as check_plan_implementation
+// above, extended from verify_plan to the lease lifecycle.
+namespace {
+
+struct Proj {
+    int state = LUnissued;
+    bool retired = false;
+    bool executed = false;
+};
+
+int proj_key(const Proj& p) {
+    return p.state * 4 + (p.retired ? 2 : 0) + (p.executed ? 1 : 0);
+}
+
+const char* life_name(int s) {
+    static const char* names[] = {"LUnissued", "LIssued",   "LSubmitted",
+                                  "LCompleted", "LFailed",  "LExpired",
+                                  "LRevokedIssued", "LRevokedSubmitted"};
+    return (s >= 0 && s < 8) ? names[s] : "?";
+}
+
+std::string proj_str(const Proj& p) {
+    return std::string(life_name(p.state)) + "/" +
+           (p.retired ? "ret" : "-") + "/" + (p.executed ? "exe" : "-");
+}
+
+// Single-lease projection of explore_lifecycle's successor rules
+// (real model only; the other lease and bad_* flags project away).
+std::set<int> lifecycle_successors_1(const Proj& p) {
+    std::set<int> out;
+    auto add = [&](int state, bool retired, bool executed) {
+        out.insert(proj_key(Proj{state, retired, executed}));
+    };
+    switch (p.state) {
+        case LUnissued:
+            add(LIssued, p.retired, p.executed);
+            break;
+        case LIssued:
+            add(LExpired, p.retired, p.executed);
+            add(LSubmitted, p.retired, p.executed);
+            add(LRevokedIssued, p.retired, p.executed);
+            add(LFailed, p.retired, p.executed);  // cancel
+            break;
+        case LSubmitted:
+            add(LCompleted, false, true);
+            add(LCompleted, true, true);
+            add(LFailed, p.retired, p.executed);
+            add(LRevokedSubmitted, p.retired, p.executed);
+            break;
+        case LRevokedSubmitted:
+            add(LCompleted, false, true);
+            add(LCompleted, true, true);
+            add(LFailed, p.retired, p.executed);
+            break;
+        case LCompleted:
+            if (!p.retired) {
+                add(LSubmitted, p.retired, p.executed);
+                add(LCompleted, true, p.executed);
+            }
+            break;
+        case LExpired:
+        case LRevokedIssued:
+            add(LFailed, p.retired, p.executed);
+            break;
+        default:
+            break;
+    }
+    return out;
+}
+
+std::set<int> lifecycle_reachable_1() {
+    std::set<int> seen;
+    std::vector<Proj> frontier{{LUnissued, false, false}};
+    seen.insert(proj_key(frontier[0]));
+    while (!frontier.empty()) {
+        std::vector<Proj> next;
+        for (const Proj& p : frontier) {
+            for (int key : lifecycle_successors_1(p)) {
+                if (seen.insert(key).second) {
+                    next.push_back(Proj{key / 4, (key % 4) >= 2, (key % 2) == 1});
+                }
+            }
+        }
+        frontier = std::move(next);
+    }
+    return seen;
+}
+
+// Projection from production Lease fields to the lifecycle model.
+// retired := Completed-and-consumed (one-shot window lease retired
+// at completion); executed := completions > 0 (only completion
+// transitions set it in the model). Consume()/expiry on an Issued
+// lease both project to LExpired (indistinguishable in production
+// fields, identical in the model).
+Proj project_lease(const Lease& l) {
+    Proj p{};
+    p.executed = l.completions > 0;
+    if (l.in_flight) {
+        p.state = l.revoked ? LRevokedSubmitted : LSubmitted;
+        p.retired = false;
+    } else if (l.state == ::LeaseState::Completed) {
+        p.state = LCompleted;
+        p.retired = l.consumed;
+    } else if (l.state == ::LeaseState::Failed) {
+        p.state = LFailed;
+        p.retired = false;
+    } else if (l.active) {
+        p.state = LIssued;
+        p.retired = false;
+    } else if (l.revoked) {
+        p.state = LRevokedIssued;
+        p.retired = false;
+    } else {
+        p.state = LExpired;
+        p.retired = false;
+    }
+    return p;
+}
+
+enum AuditOp {
+    AopSubmit,
+    AopSubmitStale,
+    AopCompleteRetire,
+    AopCompleteKeep,
+    AopFail,
+    AopCancel,
+    AopConsume,
+    AopExpireWindow,
+    AopExpireAny,
+    AopExpireAll,
+    AopRevokeWindow,
+    AopRevokeStale,
+    AopRevokeOwnership,
+    kAuditOpCount
+};
+
+const char* audit_op_name(int op) {
+    static const char* names[] = {
+        "submit",          "submit-stale",  "complete-retire",
+        "complete-keep",   "fail",          "cancel",
+        "consume",         "expire-window", "expire-any",
+        "expire-all",      "revoke-window", "revoke-stale",
+        "revoke-ownership"};
+    return (op >= 0 && op < kAuditOpCount) ? names[op] : "?";
+}
+
+struct AuditReport {
+    long long sequences = 0;
+    long long steps = 0;
+    long long mismatches = 0;
+    std::vector<std::string> examples;
+};
+
+const char* kAuditHash = "1111111111111111";
+
+bool audit_setup(LeaseManager& lm, int deadline_ms) {
+    SemanticRequirements req;
+    req.region_id = 1;
+    req.requirements_hash = kAuditHash;
+    Certificate cert;
+    cert.region_id = 1;
+    cert.window_id = 0;
+    cert.window_begin = 0;
+    cert.window_end = 4;
+    cert.object_generations = {1, 1};
+    cert.requirements_hash = kAuditHash;
+    const ObjectGenerations gens{1, 1};
+    return lm.issue(cert, make_cpu_component(),
+                    Permission::ConflictFreeParallel, gens, req,
+                    LeaseScope::Window, LeaseCompute,
+                    ScheduleMode::ConflictFreeParallel, deadline_ms);
+}
+
+void audit_apply(LeaseManager& lm, int op) {
+    const ObjectGenerations cur{1, 1};
+    const ObjectGenerations stale{2, 1};
+    switch (op) {
+        case AopSubmit:
+            lm.submit(1, 0, 0, cur, LeaseCompute, kAuditHash);
+            break;
+        case AopSubmitStale:
+            lm.submit(1, 0, 0, stale, LeaseCompute, kAuditHash);
+            break;
+        case AopCompleteRetire:
+            lm.complete(1, 0, 0, true);
+            break;
+        case AopCompleteKeep:
+            lm.complete(1, 0, 0, false);
+            break;
+        case AopFail:
+            lm.fail(1, 0, 0, "audit");
+            break;
+        case AopCancel:
+            lm.cancel(1, 0, 0, "audit");
+            break;
+        case AopConsume:
+            lm.consume(1, 0, 0, cur, LeaseCompute, kAuditHash);
+            break;
+        case AopExpireWindow:
+            lm.expire_window(1, 0, 0);
+            break;
+        case AopExpireAny:
+            lm.expire_any_component(1, 0);
+            break;
+        case AopExpireAll:
+            lm.expire_all();
+            break;
+        case AopRevokeWindow:
+            lm.revoke_window(1, 0, 0);
+            break;
+        case AopRevokeStale:
+            lm.revoke_stale(stale);
+            break;
+        case AopRevokeOwnership:
+            lm.revoke_ownership_loss();
+            break;
+        default:
+            break;
+    }
+}
+
+// Replay one sequence on a fresh manager, checking every step's
+// projection against the model successors and reachable set.
+void audit_replay(const std::vector<int>& seq, int deadline_ms,
+                  const std::set<int>& reachable, AuditReport& report) {
+    LeaseManager lm;
+    if (!audit_setup(lm, deadline_ms)) {
+        ++report.mismatches;
+        if (report.examples.size() < 12)
+            report.examples.push_back("setup: issue() rejected audit lease");
+        return;
+    }
+    const Lease* first = lm.find(1, 0, 0);
+    if (!first) {
+        ++report.mismatches;
+        if (report.examples.size() < 12)
+            report.examples.push_back("setup: lease missing after issue");
+        return;
+    }
+    Proj prev = project_lease(*first);
+    if (proj_key(prev) != proj_key(Proj{LIssued, false, false})) {
+        ++report.mismatches;
+        if (report.examples.size() < 12)
+            report.examples.push_back("setup: post-issue projection " +
+                                      proj_str(prev) + " != LIssued");
+        return;
+    }
+    std::string trace;
+    for (int op : seq) {
+        if (!trace.empty()) trace += ",";
+        trace += audit_op_name(op);
+        audit_apply(lm, op);
+        ++report.steps;
+        const Lease* l = lm.find(1, 0, 0);
+        if (!l) {
+            ++report.mismatches;
+            if (report.examples.size() < 12)
+                report.examples.push_back("seq=[" + trace + "] lease vanished");
+            return;
+        }
+        const Proj now = project_lease(*l);
+        const int now_key = proj_key(now);
+        const bool step_ok =
+            now_key == proj_key(prev) ||
+            lifecycle_successors_1(prev).count(now_key) > 0;
+        if (!step_ok || reachable.count(now_key) == 0) {
+            ++report.mismatches;
+            if (report.examples.size() < 12) {
+                report.examples.push_back("seq=[" + trace + "] " +
+                                          proj_str(prev) + " -> " +
+                                          proj_str(now) +
+                                          (reachable.count(now_key) == 0
+                                               ? " (unreachable in model)"
+                                               : " (not a model successor)"));
+            }
+            return;
+        }
+        prev = now;
+    }
+}
+
+void audit_enumerate(std::vector<int>& seq, int max_depth, int deadline_ms,
+                     const std::set<int>& reachable, AuditReport& report) {
+    if (!seq.empty()) {
+        ++report.sequences;
+        audit_replay(seq, deadline_ms, reachable, report);
+    }
+    if (static_cast<int>(seq.size()) >= max_depth) return;
+    for (int op = 0; op < kAuditOpCount; ++op) {
+        seq.push_back(op);
+        audit_enumerate(seq, max_depth, deadline_ms, reachable, report);
+        seq.pop_back();
+    }
+}
+
+AuditReport audit_lease_lifecycle(int deadline_ms, int max_depth) {
+    AuditReport report;
+    const std::set<int> reachable = lifecycle_reachable_1();
+    std::vector<int> seq;
+    audit_enumerate(seq, max_depth, deadline_ms, reachable, report);
+    return report;
+}
+
+}  // namespace
+
 int run_formal_model() {
     std::cout << "formal_lease_model: exhaustive state exploration\n";
 
@@ -650,6 +989,23 @@ int run_formal_model() {
     const bool lifecycle_ok = lifecycle.violations == 0;
     const bool lifecycle_checker_sensitive =
         weak_lifecycle.violations > 0;
+    const AuditReport audit = audit_lease_lifecycle(-1, 4);
+    std::cout << "lifecycle_audit,sequences=" << audit.sequences
+              << ",steps=" << audit.steps
+              << ",mismatches=" << audit.mismatches << "\n";
+    for (const auto& ex : audit.examples) {
+        std::cout << "  audit mismatch: " << ex << "\n";
+    }
+    const AuditReport audit_dl = audit_lease_lifecycle(0, 2);
+    std::cout << "lifecycle_audit_deadline,sequences=" << audit_dl.sequences
+              << ",steps=" << audit_dl.steps
+              << ",mismatches=" << audit_dl.mismatches << "\n";
+    for (const auto& ex : audit_dl.examples) {
+        std::cout << "  audit mismatch: " << ex << "\n";
+    }
+    const bool audit_ok =
+        audit.mismatches == 0 && audit_dl.mismatches == 0;
+
     const bool deadline_ok = deadline.violations == 0;
     const bool deadline_checker_sensitive = weak_deadline.violations > 0;
 
@@ -681,6 +1037,11 @@ int run_formal_model() {
                       ? "PASS: real deadline/cancel model satisfies "
                         "submit-before-deadline + no-in-flight-cancel\n"
                       : "FAIL: deadline/cancel model violates invariants\n");
+    std::cout << (audit_ok
+                      ? "PASS: production LeaseManager transitions match "
+                        "the lifecycle model (WP1 audit)\n"
+                      : "FAIL: production LeaseManager transitions diverge "
+                        "from the lifecycle model (see audit above)\n");
     std::cout << (deadline_checker_sensitive
                       ? "PASS: weakened deadline/cancel model is "
                         "correctly rejected\n"
@@ -690,7 +1051,7 @@ int run_formal_model() {
     return (real_ok && checker_sensitive && plans_ok &&
             plan_checker_sensitive && lifecycle_ok &&
             lifecycle_checker_sensitive && deadline_ok &&
-            deadline_checker_sensitive)
+            deadline_checker_sensitive && audit_ok)
                ? 0
                : 1;
 }

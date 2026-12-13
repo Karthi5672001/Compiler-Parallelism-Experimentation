@@ -665,9 +665,14 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   144-state lifecycle / deadline-cancel / plan cross-check,
   weakened variants rejected): WP0 implemented — `--formal-model`
   now runs in `make gate` and CTest (`formal` target/test, gate
-  re-verified green in Docker). WP1 projection+audit, WP2 CBMC,
-  WP3 drift gate, WP4 optional Lean statement remain scoped,
-  not implemented. gem5 explicitly deferred.
+  re-verified green in Docker). WP1 implemented 2026-12-13:
+  lifecycle audit drives the real `LeaseManager` through 30,940
+  operation sequences (121,186 steps, 0 mismatches after extending
+  the model with four adjudicated transitions — cancel from
+  Issued/Expired/RevokedIssued, fail from RevokedSubmitted,
+  retire-in-place after keep-completion). WP2 CBMC, WP3 drift
+  gate, WP4 optional Lean statement remain scoped, not
+  implemented. gem5 explicitly deferred.
 - Cross-platform re-verification + release + nightly
   (2026-12-13): P4 runtime changes rebuilt and gate-green on
   WSL2 (`make gate`) and MSYS2 Windows (fresh Ninja build +

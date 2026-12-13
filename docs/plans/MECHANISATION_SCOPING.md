@@ -21,7 +21,8 @@ that (a) cannot silently drift from production `LeaseManager`, and
 |---|---:|---:|---:|---:|
 | Lease FSM (2 leases, generation/revocation/use) | 692 | 2,010 | 0 | 240 (no generation check at use) |
 | Plan safety cross-check (`verify_plan` vs spec predicate) | 864 cases, 20 accepted | — | 0 | 20 (no alias check) |
-| Lifecycle (submit/complete/retire, 2 leases) | 144 | 408 | 0 | 178 (expiry of in-flight) |
+| Lifecycle (submit/complete/retire, 2 leases) | 144 | 552 | 0 | 247 (expiry of in-flight) |
+| WP1 lifecycle audit (production `LeaseManager` vs model, §5) | 30,940 sequences | 121,186 steps checked | 0 mismatches | deadline variant: 182 seqs, 0 mismatches |
 | Deadline/cancel (1 lease, abstract clock) | 9 | 12 | 0 | 5 (submit-after-deadline, cancel/expire in-flight) |
 
 Invariant catalogue:
@@ -133,7 +134,35 @@ first, mechanisation before safety claims *beyond testing*).
 added to `gate` dependencies, so CI (which runs `make gate`)
 executes it on every push.
 
-**WP1 — projection spec + lifecycle audit (est. 3–5 days).**
+**WP1 — projection spec + lifecycle audit: DONE 2026-12-13.**
+Implemented as `audit_lease_lifecycle` in `formal_model.cpp`
+(run by `--formal-model`, hence by `make gate`): drives the real
+`LeaseManager` through all 13-operation sequences to depth 4
+(30,940 sequences, 121,186 steps) plus a deadline-pressure variant
+(depth 2), projecting each step via the π defined in code
+(`project_lease`) and checking successor/reachability against the
+lifecycle model. Initial run found exactly four mismatch shapes,
+all model-completeness gaps (no production unsoundness), now
+adjudicated by extending the real-model successors:
+
+1. `cancel()` transitions Issued→Failed were missing from the
+   lifecycle model (only the deadline model had them).
+2. `cancel()` also succeeds from Expired/RevokedIssued projections
+   (production guards only `state==Issued && !in_flight`, not
+   `active`) — terminal-to-terminal, INV7–10 unaffected. Noted
+   wart: cancel on an inactive lease records failed/revoked
+   counters; tightening the guard is a maintainer decision, not
+   made here.
+3. `fail()` from a revoked-in-flight lease (LRevokedSubmitted →
+   LFailed) was missing.
+4. Expire/consume after a keep-completion retires in place
+   (LCompleted → LCompleted/retired) was missing.
+
+Post-fix: lifecycle counts 144 states / 552 transitions (weakened
+391 / 1,454 / 247 violations), audit 0 mismatches, `make gate`
+green in WSL2. Original WP1 scope text follows for reference.
+
+**WP1 (original scope, for reference).**
 Define π and the op×guard matrix for all 16 operations; adjudicate
 §3 mismatches (model `consume`/`expire_window` or exclude with
 rationale; unify revoked-flag vs revoked-state via π). Add an
@@ -172,6 +201,6 @@ if a thesis examinable proof artifact is required beyond WP2.
 
 Met when: spec + audit + CBMC harness are in the repo, `make gate`
 runs the audit (WP0/WP1), and CI runs the checker (WP2/WP3).
-Current status: WP0 done; WP1–WP3 scoped above, not yet
-implemented. Threat model: `docs/THREAT_MODEL.md` (done
-2026-12-13).
+Current status: WP0 done; WP1 done (audit green, findings above);
+WP2–WP3 scoped above, not yet implemented. Threat model:
+`docs/THREAT_MODEL.md` (done 2026-12-13).

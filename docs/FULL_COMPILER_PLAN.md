@@ -190,11 +190,13 @@ Tasks:
   current exhaustive C++ models inventoried (692-state FSM,
   144-state lifecycle, 9-state deadline/cancel, 864-case plan
   cross-check — all weakened variants rejected); WP0 done
-  (formal model wired into `make gate` + CTest); WP1 (projection
-  spec + implementation-in-the-loop lifecycle audit) → WP2
-  (CBMC over generated C model) → WP3 (drift gate) → WP4
-  (optional Lean executor-equivalence statement) scoped with
-  estimates.
+  (formal model wired into `make gate` + CTest); WP1 **DONE
+  2026-12-13** (lifecycle audit: real `LeaseManager` driven over
+  30,940 op sequences / 121,186 steps vs the model under an
+  explicit projection, 0 mismatches after adjudicating four
+  model-completeness transitions) → WP2 (CBMC over generated C
+  model) → WP3 (drift gate) → WP4 (optional Lean
+  executor-equivalence statement) scoped with estimates.
 - Mutation fuzz at 10^6 tier nightly: **DONE 2026-12-13**
   (`.github/workflows/nightly-mutation.yml`, daily 03:17 UTC +
   manual dispatch with trial override; deterministic seed;
