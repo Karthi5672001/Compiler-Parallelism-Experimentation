@@ -2145,6 +2145,10 @@ void detectWavefrontMLIR(func::FuncOp function,
 // conservative: no results, known positive trip, no nested
 // loops or calls in the body.
 void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
+  // TEMP DEBUG (LLVM 23 macOS segfault localisation; remove).
+  std::fprintf(stdout, "[gpu-outline] enter trip=%lld results=%u\n", trip,
+               loop.getNumResults());
+  std::fflush(stdout);
   if (trip <= 0 || loop.getNumResults() != 0) return;
   loop.getContext()->getOrLoadDialect<gpu::GPUDialect>();
   if (loop.getBodyRegion().empty()) return;
@@ -2156,6 +2160,9 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
       bad = true;
   });
   if (bad) return;
+  std::fprintf(stdout, "[gpu-outline] body ok, blocks=%zu\n",
+               loop.getBodyRegion().size());
+  std::fflush(stdout);
 
   OpBuilder builder(loop);
   Location loc = loop.getLoc();
@@ -2172,9 +2179,16 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   // CI); create it when absent. No-op on LLVM 18. (getRegion(0)
   // is the version-stable accessor; LaunchOp has no
   // getBodyRegion() on LLVM 18.)
+  std::fprintf(stdout, "[gpu-outline] launch created\n");
+  std::fflush(stdout);
   Region &launchRegion = launch.getOperation()->getRegion(0);
+  std::fprintf(stdout, "[gpu-outline] region0 blocks=%zu\n",
+               launchRegion.size());
+  std::fflush(stdout);
   if (launchRegion.empty()) launchRegion.push_back(new Block());
   Block &launchBody = launchRegion.front();
+  std::fprintf(stdout, "[gpu-outline] launchBody ok\n");
+  std::fflush(stdout);
   builder.setInsertionPointToStart(&launchBody);
   Value tid = builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
   Value bid = builder.create<gpu::BlockIdOp>(loc, gpu::Dimension::x);
@@ -2184,7 +2198,12 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   Value inRange = builder.create<arith::CmpIOp>(loc,
                                         arith::CmpIPredicate::ult, iv,
                                         cTrip);
+  std::fprintf(stdout, "[gpu-outline] thread ops ok\n");
+  std::fflush(stdout);
   auto ifOp = builder.create<scf::IfOp>(loc, inRange, false);
+  std::fprintf(stdout, "[gpu-outline] if created then-blocks=%zu\n",
+               ifOp.getThenRegion().size());
+  std::fflush(stdout);
   if (ifOp.getThenRegion().empty())
     ifOp.getThenRegion().push_back(new Block());
   // scf.if builder pre-creates region terminators; drop the
@@ -2195,15 +2214,25 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   builder.setInsertionPointToStart(&thenBlock);
   IRMapping mapping;
   mapping.map(loop.getInductionVar(), iv);
+  int cloneIdx = 0;
   for (Operation &op : body) {
     if (isa<scf::YieldOp>(op)) continue;
+    std::fprintf(stdout, "[gpu-outline] clone %d %s\n", cloneIdx++,
+                 op.getName().getStringRef().data());
+    std::fflush(stdout);
     builder.clone(op, mapping);
   }
+  std::fprintf(stdout, "[gpu-outline] clones done\n");
+  std::fflush(stdout);
   builder.setInsertionPointToEnd(&ifOp.getThenRegion().front());
   builder.create<scf::YieldOp>(loc);
   builder.setInsertionPointToEnd(&launchBody);
   builder.create<gpu::TerminatorOp>(loc);
+  std::fprintf(stdout, "[gpu-outline] erasing loop\n");
+  std::fflush(stdout);
   loop.erase();
+  std::fprintf(stdout, "[gpu-outline] done\n");
+  std::fflush(stdout);
 }
 
 struct SemanticLeasesPass
