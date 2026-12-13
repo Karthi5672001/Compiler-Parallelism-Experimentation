@@ -77,3 +77,44 @@ Two runtime findings from Phase 0, both fixed same-day:
    `work()` deltas): executor now fails closed when
    uncertified + caller deltas are combined instead of
    silently misexecuting.
+
+## Phase 1 results: feedback policy vs random search (K3)
+
+`policy.py` (reason-directed repair) + `run_policy.py`
+(budget 12 evals/workload, separate verdict caches per arm,
+samples-to-first-win primary metric, censored at 13):
+
+| workload | policy outcome | policy steps | random steps-to-profitable | random best |
+|---|---|---:|---|---:|
+| int_cf | profitable | 2 | [3,1,1] median 1 | – |
+| int_dup | profitable | 2 | [3,1,1] median 1 | – |
+| fp_zipf | exhausted (no profitable exists) | 5 (first accept at eval 2) | first-accept [1,3,1] | – |
+
+**K3 verdict (pre-registered: beats random search on median
+steps-to-first-win): NOT met** on these small proposal
+spaces — random samples land on profitable proposals
+immediately with decent probability, while policy starts
+deliberately wrong. Policy value shown instead: deterministic
+bounded repair (profitable in exactly 2 steps from a refuted
+start on both int workloads; guaranteed termination with a
+diagnosed outcome). K3 should be re-measured in Phase 3's
+larger transform space, where random hit-rates fall (cf.
+ComPilot's 36% runnable rate). Measurement caveats (cache
+separation, censoring) are in `run_policy.py`.
+
+## Phase 2 smoke: session-LLM proposals
+
+One-shot proposals by the session agent from Phase 0/1
+verdicts (`llm_proposals.py`), judged by the same verifier:
+- Round 1 (windows 8192/16384): **0/4 accepted** — all
+  `region_rejected`: window sizes exceed the contract
+  evidence budget (4096). The verifier caught what the
+  proposer missed; the Phase 0 grid had shown this already.
+- Round 2 (window 4096): **4/4 accepted**, int_cf cf 1.56x
+  profitable, int_dup atomic 3.20x profitable, both FP
+  certified-legal (unprofitable vs bare loop at this scale,
+  as in Phase 0). 0 oracle violations throughout.
+
+Single-session smoke only — not a benchmark. External-model
+comparison (frontier vs flash-class vs open-weights) under
+the identical protocol is future work.

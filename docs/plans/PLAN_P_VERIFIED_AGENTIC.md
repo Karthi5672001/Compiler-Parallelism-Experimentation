@@ -5,6 +5,14 @@ Status: concept expanded 2026-12-13 (user-selected next feature).
 mutator + summarizer; 65 proposals, 0 oracle violations;
 surfaced and fixed two runtime issues - multi-window FP
 preflight simulation and the legacy-delta fail-closed guard).
+**Phase 1 DONE 2026-12-13** (reason-directed repair policy:
+profitable in 2 steps from refuted starts on both int
+workloads; K3 not met on median steps-to-first-win in these
+small spaces - random median 1 - recorded honestly in the
+demo README; re-measure in Phase 3's larger space).
+**Phase 2 smoke DONE 2026-12-13** (session-LLM one-shot
+proposals: round 1 0/4 region_rejected on window>budget,
+round 2 4/4 accepted, 2 profitable, 0 violations).
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).
 

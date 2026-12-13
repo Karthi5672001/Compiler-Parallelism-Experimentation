@@ -950,6 +950,20 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   kernels silently ignore caller deltas — executor now fails
   closed (uncertified + deltas). Executor 165 + NVPTX 67
   PASS. Phase 1 (feedback policy) is next when resumed.
+- Plan P Phases 1-2 (2026-12-13): Phase 1 feedback policy
+  (`demo/agentic/policy.py` reason-directed repair +
+  verdict memoisation) reaches profitable accepts in exactly
+  2 steps from refuted starts on both int workloads, but
+  **K3 not met as pre-registered**: random search median
+  steps-to-first-profitable is 1 on these small spaces
+  (policy worst-case bounded at 2; random has censored tails
+  on int_dup in earlier runs). Phase 2 smoke (session LLM
+  as proposer, one-shot from Phase 0/1 verdicts): round 1
+  0/4 (window > contract evidence budget, region_rejected),
+  round 2 4/4 accepted (int profitable 1.56x/3.20x, FP
+  certified-legal), 0 oracle violations throughout.
+  Next: Phase 3 gated-clone transforms (fusion first) or
+  external-LLM benchmarking under the same protocol.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
