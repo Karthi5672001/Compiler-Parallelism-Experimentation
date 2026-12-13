@@ -53,6 +53,10 @@ class SemanticLeases < Formula
     # The driver script is 0644 in git/tarball; the bin symlink
     # target must be executable (test block caught this).
     chmod 0755, libexec/"scripts/semantic-leases-clang.sh"
+    # The driver sources llvm_env.sh from its own directory; via
+    # the bin symlink that resolves to bin/, so install a copy
+    # there too (mirrors install.sh's $PREFIX/bin/llvm_env.sh).
+    bin.install libexec/"scripts/llvm_env.sh"
     bin.install_symlink libexec/"scripts/semantic-leases-clang.sh" => "semantic-leases-clang"
   end
 
