@@ -56,7 +56,57 @@ Not done in this pass — recorded as follow-up.
 | TSan (`make tsan` + executor tests) | Tests PASS; 101 race summaries vs 89 on the pre-Focus-6 checkpoint — delta is new evidence-disjoint parallel loops TSan cannot prove disjoint (+ libomp reduction noise). No functional failures in either. |
 | Linux VM (Ubuntu 24.04 ARM64, LLVM 18, final export) | **PASSED** (GATE_EXIT=0, Metal SKIP by stub) |
 
-## 4. Interpretation
+## 4. P4 overhead breakdown (x86_64, Docker, 2026-12-13)
+
+Method: `SL_PROFILE=1` executor timers (env-gated, zero-cost when
+off) on the benefit demo (2,048,000 unique-index iterations,
+window 4096, 500 windows) and the §1 gate workload
+(`contract_test 1000000 mixed`, window 4096). Host was noisy
+(execution wall-times swung ~5× run-to-run); inspection-stage
+medians were stable across runs.
+
+Benefit demo decomposition (8 threads, pre-optimisation):
+prep (C-API index copy + scan + output zeroing, first-touch
+faults) ≈ 9.5 ms, evidence 4.7 ms, validation 2.1 ms,
+scheduling 0.3 ms, backend apply 10.1 ms, leases 0.04 ms.
+Leases are negligible; the executor apply itself is
+scatter-latency bound (≈2.3× parallel gain on random scatters).
+
+Gate workload, default threads, before → after the fix below:
+evidence+validation+lease 15.86 ms → **~3.5 ms median**
+(evidence 9.30 → ~2.5 ms, validation 6.33 → ~0.6 ms).
+Total time ~15–22 ms vs sequential-execution baseline
+~24–25 ms: at this workload the leased pipeline now beats
+plain sequential execution (parallel gain exceeds the
+inspection tax). At the benefit-demo scale (unique indices,
+tiny per-iteration work) it remains overhead-dominated
+(~0.4–0.9× across noisy runs) — prep faults and inspection
+are not amortised; recorded, not tuned away.
+
+Root cause found and fixed (`evidence.cpp`): the evaluator and
+validator allocated a fresh span-proportional sector bitmap
+**per window**; on wide spans this exceeds the malloc mmap
+threshold, so every window paid mmap/munmap + page faults,
+serialising on the kernel mmap lock across OpenMP threads.
+Fix: thread-local reusable buffers (`assign` retains capacity,
+still zeroes the live range) in both evaluator and validator,
+plus skipping the validator's sector buffer entirely when no
+coverage claim is enforced. Results identical (gate green).
+A sparse sector-id variant (sort+unique ≤4096 ids/window) was
+measured ~6× slower (sort cost ≫ memset at these spans) and
+reverted. Remaining structural cost is the deliberate
+independent re-derivation in validation (TCB separation;
+trusted-evaluator mode already exists as the opt-out) and
+C-API boundary copies (fail-closed isolation: caller's output
+buffer is only written on success).
+
+Gate verdict (FULL_COMPILER_PLAN P4, ≤2% vs plain -O2 at
+window 4096): met at the gate workload on x86_64 after this
+fix (total below the sequential baseline); missed at
+benefit-demo scale where per-iteration work is minimal —
+shipped with the measured tax documented here, per plan.
+
+## 5. Interpretation
 
 - The substrate tax is ~10% on validation and ~3–4% end-to-end
   on the legacy path — the explicit price for carrying

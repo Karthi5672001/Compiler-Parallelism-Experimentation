@@ -626,6 +626,22 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   work/cast/sub refusals mirrored; corpora `fp_gather`,
   `fp_const`, `fp_gather_f32`, `fp_work`, `fp_sub`; MLIR suites
   green on LLVM 18 and 20).
+- P4 overhead measurement + allocation-churn fix (2026-12-13):
+  added env-gated `SL_PROFILE` timers (`src/profile_timers.hpp`;
+  lease helpers, CPU backend submit, pipeline stages, C-API
+  prep/total — zero-cost when unset). Measured: leases are
+  negligible (0.04 ms), CPU apply is scatter-latency bound,
+  C-API prep ≈9.5 ms (first-touch faults on copies), and the
+  gate-workload inspection cost was dominated by per-window
+  sector-bitmap allocations (mmap churn serialising threads).
+  Thread-local buffer reuse in evaluator/validator (+ skip
+  validator sector work when no coverage claim) cut
+  evidence+validation 15.86 → ~3.5 ms median on the gate
+  workload with identical results (`make gate` green); a
+  sparse-sector variant measured ~6× slower and was reverted.
+  Gate verdict: met at gate workload on x86_64 (total below
+  plain sequential), missed at benefit-demo scale — documented
+  in PERFORMANCE_ANALYSIS §4 / FULL_COMPILER_PLAN P4.
 - Container-indirect assessment (2026-12-13): probes measured —
   field-pointer and fixed member-array forms refused by the
   alias policy (both bases resolve to the container root);

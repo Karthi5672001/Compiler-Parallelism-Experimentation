@@ -1,4 +1,5 @@
 #include "semantic_leases.hpp"
+#include "profile_timers.hpp"
 
 #include <unordered_set>
 
@@ -498,6 +499,8 @@ bool submit_leases(LeaseManager& manager,
                    unsigned actions,
                    const std::string& requirements_hash,
                    std::vector<std::size_t>& submitted) {
+    slprof::Scoped _prof(&slprof::counters().lease_ms);
+    if (slprof::enabled()) ++slprof::counters().lease_calls;
     submitted.clear();
     for (std::size_t k = begin; k < end; ++k) {
         if (!manager.submit(certs[k].region_id, static_cast<int>(k),
@@ -514,7 +517,9 @@ void fail_submitted_leases(LeaseManager& manager,
                            const std::vector<Certificate>& certs,
                            const std::vector<std::size_t>& submitted,
                            int component_id,
-                           const std::string& why) {
+                                                const std::string& why) {
+    slprof::Scoped _prof(&slprof::counters().lease_ms);
+    if (slprof::enabled()) ++slprof::counters().lease_calls;
     for (std::size_t k : submitted) {
         manager.fail(certs[k].region_id, static_cast<int>(k),
                      component_id, why);
@@ -526,7 +531,9 @@ void complete_submitted_leases(LeaseManager& manager,
                                const std::vector<std::size_t>& submitted,
                                int component_id,
                                bool retire,
-                               bool& all_completed) {
+                                                            bool& all_completed) {
+    slprof::Scoped _prof(&slprof::counters().lease_ms);
+    if (slprof::enabled()) ++slprof::counters().lease_calls;
     all_completed = true;
     for (std::size_t k : submitted) {
         if (!manager.complete(certs[k].region_id, static_cast<int>(k),
@@ -558,6 +565,10 @@ void execute_region_v5(
     const unsigned char* predicate
 ) {
     application_work_started = false;
+    struct ProfileDump {
+        ~ProfileDump() { slprof::dump("execute_region_v5"); }
+    } profile_dump;
+    slprof::Scoped profile_total(&slprof::counters().executor_ms);
     SignpostInterval region_interval(SignpostKind::Region);
     // Stage-15 lease deadline (0 = none): wall-clock budget for the
     // whole region execution; checked before every batch/window
@@ -592,6 +603,18 @@ void execute_region_v5(
 
     if (schedules.size() != certs.size()) {
         return;  // defensive: caller must supply one decision per window
+    }
+    if (slprof::enabled()) {
+        long long hist[5] = {0, 0, 0, 0, 0};
+        for (const auto& d : schedules) {
+            const int m = static_cast<int>(d.mode);
+            if (m >= 0 && m < 5) ++hist[m];
+        }
+        std::fprintf(stderr,
+                     "[SL_PROFILE] modes CF=%lld Atomic=%lld "
+                     "NearMem=%lld Seq=%lld Wave=%lld (of %zu)\n",
+                     hist[0], hist[1], hist[2], hist[3], hist[4],
+                     schedules.size());
     }
 
     const int cpu_component_id = 0;

@@ -304,7 +304,12 @@ Certificate evaluate_window(
     bool has_duplicate = false;
 
     const long long kSectorElems = 4;
-    std::vector<unsigned char> sect_seen;
+    // P4: thread-local reuse avoids per-window allocation churn
+    // (sectors buffer exceeds the malloc mmap threshold on wide
+    // spans). assign() below still zeroes exactly the live range;
+    // results are identical.
+    static thread_local std::vector<unsigned char> sect_seen_tls;
+    std::vector<unsigned char>& sect_seen = sect_seen_tls;
     if (span > 0)
         sect_seen.assign(static_cast<std::size_t>(
                              (span + kSectorElems - 1) / kSectorElems), 0);
@@ -312,8 +317,9 @@ Certificate evaluate_window(
     if (iterations > 0 && use_dense_staging(span, iterations) &&
         cert.destination_min >= 0) {
 
-        std::vector<unsigned char> seen(
-            static_cast<std::size_t>(span), 0);
+        static thread_local std::vector<unsigned char> seen_tls;
+        seen_tls.assign(static_cast<std::size_t>(span), 0);
+        std::vector<unsigned char>& seen = seen_tls;
 
         for (long long i = begin; i < end; ++i) {
             const std::size_t off = static_cast<std::size_t>(
@@ -678,10 +684,19 @@ bool validate_certificate(
 
         const long long kSectorElemsV = 4;
         const long long actual_span_v = actual_max - actual_min + 1;
-        std::vector<unsigned char> sect_seen_v;
-        if (actual_span_v > 0)
-            sect_seen_v.assign(static_cast<std::size_t>(
-                (actual_span_v + kSectorElemsV - 1) / kSectorElemsV), 0);
+        // P4: the sector buffer is only read when a coverage
+        // claim is enforced below (coverage_status != Unknown);
+        // skip its allocation/marking otherwise. Thread-local
+        // reuse avoids per-window allocation churn when active.
+        static thread_local std::vector<unsigned char> sect_seen_tls_v;
+        const bool sector_active =
+            cert.coverage_status != EvidenceStatus::Unknown;
+        if (sector_active)
+            sect_seen_tls_v.assign(
+                static_cast<std::size_t>(
+                    (actual_span_v + kSectorElemsV - 1) / kSectorElemsV),
+                0);
+        std::vector<unsigned char>& sect_seen_v = sect_seen_tls_v;
         for (long long i = cert.window_begin; i < cert.window_end; ++i) {
             const int destination =
                 index[static_cast<std::size_t>(i)];
@@ -689,7 +704,7 @@ bool validate_certificate(
                 ++actual_destinations;
                 const long long off =
                     static_cast<long long>(destination) - actual_min;
-                if (off >= 0 && off < actual_span_v)
+                if (sector_active && off >= 0 && off < actual_span_v)
                     sect_seen_v[static_cast<std::size_t>(off / kSectorElemsV)] = 1;
             }
             else {

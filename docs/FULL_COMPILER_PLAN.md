@@ -143,17 +143,23 @@ Tasks:
 - Gate: ≤2% end-to-end overhead vs plain `-O2` execution at
   window 4096 on gate workloads, on both M4 and x86_64; if missed,
   ship with the measured tax documented (no silent weakening).
-- Status 2026-12-13 (measured): pipeline stages are NOT the
-  bottleneck — benefit-demo breakdown (2M iters): evidence
-  4.5 ms + validation 1.1 ms + scheduling 0.4 ms ≈ 6 ms of the
-  46 ms CPU runtime; the remainder is executor per-batch slice
-  copies + lease operations, and on NVPTX ~250 ms of managed-
-  memory page migration (environmental on driver 621.40).
-  The validator already uses an epoch-stamped open-addressing
-  table (V5.9b) with fused bounds/span and in-pass sector
-  marking; further fusion assessed and rejected (would add
-  table scans). Remaining P4 levers: executor copy/lease cost
-  at large batch counts, then the ≤2% gate on gate workloads.
+- Status 2026-12-13 (measured, `SL_PROFILE` timers; supersedes
+  the earlier slice-copy/lease attribution, which direct
+  measurement refuted — leases cost 0.04 ms and the CPU path
+  has no per-batch slice copies): benefit demo (2M iters,
+  8 threads) prep ≈9.5 ms (C-API copies/first-touch faults),
+  evidence 4.7 ms, validation 2.1 ms, scheduling 0.3 ms,
+  backend apply 10.1 ms (scatter-latency bound). Gate workload
+  inspection was dominated by per-window sector-bitmap
+  allocation churn (mmap/munmap serialising across threads);
+  thread-local buffer reuse + conditional sector work cut
+  evidence+validation 15.86 ms → ~3.5 ms median (results
+  identical, gate green; sparse-sector variant measured and
+  reverted). Gate verdict: met at the gate workload on x86_64
+  (total below plain sequential); still missed at
+  benefit-demo scale — shipped with measured tax documented
+  (PERFORMANCE_ANALYSIS §4). NVPTX managed-memory migration
+  (~250 ms, driver 621.40) remains environmental.
 
 ### P5 — GPU completion (PC-led; Mac findings as constraints)
 - SEG-CERT plan kernels on NVPTX: **DONE 2026-12-13**

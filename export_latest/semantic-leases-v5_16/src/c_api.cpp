@@ -2,6 +2,7 @@
 
 #include "semantic_leases_c.h"
 #include "semantic_leases.hpp"
+#include "profile_timers.hpp"
 
 #include <cstring>
 #include <string>
@@ -54,6 +55,7 @@ int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
         return set_error("sl_run_workload: null argument");
     }
     try {
+        const auto prof_t0 = Clock::now();
         std::vector<int> idx(index, index + n);
         long long max_dest = -1;
         for (int dest : idx) {
@@ -69,8 +71,20 @@ int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
         }
         Data A(needed, 0);
         const ObjectGenerations generations{1, 1};
+        if (slprof::enabled()) {
+            std::fprintf(stderr, "[SL_PROFILE] c_api prep=%.2fms\n",
+                         milliseconds(prof_t0, Clock::now()));
+        }
         V5RunResult pipeline = run_v5_pipeline(ctx->req, idx, A, generations,
                                                ctx->model);
+        if (slprof::enabled()) {
+            std::fprintf(stderr,
+                         "[SL_PROFILE] pipeline evidence=%.2fms "
+                         "validation=%.2fms scheduling=%.2fms\n",
+                         pipeline.evidence_ms,
+                         pipeline.certificate_validation_ms,
+                         pipeline.permission_and_scheduling_ms);
+        }
         if (pipeline.rejected_region) {
             sl_error_storage = "region rejected by contract evidence";
             return -2;
@@ -117,6 +131,10 @@ int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
             return set_error("execution did not start (lease/backend check)");
         }
         std::memcpy(output, A.data(), needed * sizeof(std::uint64_t));
+        if (slprof::enabled()) {
+            std::fprintf(stderr, "[SL_PROFILE] c_api total=%.2fms\n",
+                         milliseconds(prof_t0, Clock::now()));
+        }
         sl_error_storage.clear();
         return 0;
     } catch (const std::exception& e) {

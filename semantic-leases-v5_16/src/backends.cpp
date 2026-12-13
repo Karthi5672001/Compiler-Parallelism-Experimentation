@@ -6,6 +6,7 @@
 // remains in execute_region_v5() after completion.
 
 #include "semantic_leases.hpp"
+#include "profile_timers.hpp"
 
 #include <condition_variable>
 #include <mutex>
@@ -555,6 +556,8 @@ public:
 
     bool submit(const ExecutionRequest& request, CompletionToken& token,
                 std::string& why) override {
+        slprof::Scoped _prof(&slprof::counters().backend_ms);
+        if (slprof::enabled()) ++slprof::counters().backend_calls;
         token = CompletionToken{};
         if (!supports(request.mode) || !valid_request(request, why)) {
             if (why.empty()) {
