@@ -82,9 +82,9 @@ Tasks:
 - Wavefront at `-O2`: **measured 2026-12-12** — a PipelineStartEP
   wavefront-only instance finds 0 regions on pre-mem2reg IR
   (allocas break the affine analysis, LLVM 18), so detection
-  remains standalone-mode only (`-passes=indirect-update` on
+  remained standalone-mode only (`-passes=indirect-update` on
   `-O0` IR), documented in the pass registration comment.
-  Revisit only with a post-unroll shape recognizer (new matcher,
+  **DONE 2026-12-13** (superseding the standalone-only note above): recognizers hardened for promoted IR (PHI IVs incl. multi-IV candidate trials, GEP-chain accumulation, shl/or-disjoint decomposition, symbolic multipliers, PHI latch bound-peel); in-pipeline emission moved to PipelineStartEP. Verified in `default<O2>` and on scalar `-O2` IR; gates `check_wavefront_o2[_scalar]`. Original note: revisit only with a post-unroll shape recognizer (new matcher,
   not an EP move).
 - Lock `-O2` parity corpus (`compiler/tests/o2/`, `o2_parity.sh`)
   into both CI jobs; ≥90% of `-O0` positive corpus recognised at

@@ -1245,6 +1245,53 @@ struct WaveAccess {
 
 llvm::Value *waveFindIV(llvm::Loop *L, llvm::ScalarEvolution &SE) {
   if (auto *iv = L->getInductionVariable(SE)) return iv;
+  // Fallback for promoted IR: getInductionVariable returns null
+  // on multi-IV loops (and some canonical trip-count forms).
+  // Collect header PHIs with affine addrec SCEVs of this loop;
+  // if several, pick the one the loop's GEP indices actually
+  // reference (trip-counter PHIs are not indexed with).
+  {
+    std::vector<llvm::PHINode *> cands;
+    for (auto &Phi : L->getHeader()->phis()) {
+      auto *AR = llvm::dyn_cast<llvm::SCEVAddRecExpr>(SE.getSCEV(&Phi));
+      if (AR && AR->getLoop() == L && AR->isAffine())
+        cands.push_back(&Phi);
+    }
+    if (std::getenv("SL_WAVE_DEBUG"))
+      llvm::errs() << "waveFindIV fallback: cands=" << cands.size() << "\n";
+    if (cands.size() == 1) return cands[0];
+    if (cands.size() > 1) {
+      llvm::PHINode *found = nullptr;
+      int hits = 0;
+      // Per-candidate reference scan (GEP index operands).
+      for (auto *cand : cands) {
+        std::function<bool(llvm::Value *, int)> refs =
+            [&](llvm::Value *v, int depth) -> bool {
+          if (!v || depth > 8) return false;
+          v = stripCasts(v);
+          if (v == cand) return true;
+          if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(v))
+            return refs(bin->getOperand(0), depth + 1) ||
+                   refs(bin->getOperand(1), depth + 1);
+          return false;
+        };
+        bool used = false;
+        for (auto *bb : L->blocks()) {
+          for (auto &I : *bb) {
+            auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(&I);
+            if (!g) continue;
+            for (unsigned oi = 1; oi < g->getNumOperands(); ++oi)
+              if (refs(g->getOperand(oi), 0)) used = true;
+          }
+          if (used) break;
+        }
+        if (used) { found = cand; ++hits; }
+      }
+      if (std::getenv("SL_WAVE_DEBUG"))
+        llvm::errs() << "waveFindIV fallback: hits=" << hits << "\n";
+      if (hits == 1) return found;
+    }
+  }
   llvm::AllocaInst *alloca = loopIVAlloca(L);
   if (!alloca) return nullptr;
   for (auto *bb : L->blocks())
@@ -1252,6 +1299,30 @@ llvm::Value *waveFindIV(llvm::Loop *L, llvm::ScalarEvolution &SE) {
       if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I))
         if (ld->getPointerOperand() == alloca) return ld;
   return nullptr;
+}
+
+// Candidate IVs for trial detection: the SE induction variable
+// if unique, else every affine-addrec header PHI (promoted IR
+// often has a trip-counter PHI beside the real IV), else the
+// alloca-load form. Detection accepts a candidate only when it
+// is the unambiguous single successful interpretation.
+std::vector<llvm::Value *> waveIVCandidates(llvm::Loop *L,
+                                            llvm::ScalarEvolution &SE) {
+  if (auto *iv = L->getInductionVariable(SE)) return {iv};
+  std::vector<llvm::Value *> cands;
+  for (auto &Phi : L->getHeader()->phis()) {
+    auto *AR = llvm::dyn_cast<llvm::SCEVAddRecExpr>(SE.getSCEV(&Phi));
+    if (AR && AR->getLoop() == L && AR->isAffine())
+      cands.push_back(&Phi);
+  }
+  if (!cands.empty()) return cands;
+  if (auto *alloca = loopIVAlloca(L)) {
+    for (auto *bb : L->blocks())
+      for (auto &I : *bb)
+        if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I))
+          if (ld->getPointerOperand() == alloca) return {ld};
+  }
+  return {};
 }
 
 bool waveIsIV(llvm::Value *v, llvm::Value *iv, llvm::AllocaInst *alloca) {
@@ -1296,6 +1367,33 @@ bool waveDecompose(llvm::Value *v, llvm::Value *ivo, llvm::Value *ivi,
       return waveDecompose(y, ivo, ivi, scale * k->getSExtValue(), a, b, c, depth + 1, allo, alli);
     return false;
   }
+  // Optimized IR: strength reduction turns `x * 64` into `x << 6`
+  // and combine-disjoint bitfields into `or disjoint` (which is
+  // exactly addition on every non-poison execution).
+  if (bin->getOpcode() == llvm::Instruction::Shl) {
+    auto *k = llvm::dyn_cast<llvm::ConstantInt>(
+        stripCasts(bin->getOperand(1)));
+    if (!k || k->isNegative()) return false;
+    const unsigned sh = k->getZExtValue();
+    if (sh > 30) return false;
+    const __int128 ns = static_cast<__int128>(scale) * (1LL << sh);
+    if (ns > INT32_MAX || ns < -INT32_MAX) return false;
+    return waveDecompose(bin->getOperand(0), ivo, ivi,
+                         static_cast<long long>(ns), a, b, c, depth + 1,
+                         allo, alli);
+  }
+  if (bin->getOpcode() == llvm::Instruction::Or) {
+    bool disjoint = false;
+#if LLVM_VERSION_MAJOR >= 20
+    disjoint = bin->isDisjoint();
+#else
+    auto *pd = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bin);
+    disjoint = pd && pd->isDisjoint();
+#endif
+    if (!disjoint) return false;
+    return waveDecompose(bin->getOperand(0), ivo, ivi, scale, a, b, c, depth + 1, allo, alli) &&
+           waveDecompose(bin->getOperand(1), ivo, ivi, scale, a, b, c, depth + 1, allo, alli);
+  }
   return false;
 }
 
@@ -1313,9 +1411,13 @@ bool waveHasCall(llvm::Loop *L) {
 // IVi=nullptr; offsets returned in dO=coeff, dI=const).
 bool waveCollect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
                    llvm::Function &F, std::vector<WaveAccess> &out,
-                   llvm::Value *&base, std::string &baseStr) {
-  llvm::Value *iv = waveFindIV(L, SE);
-  if (!iv || waveHasCall(L)) { return false; }
+                   llvm::Value *&base, std::string &baseStr,
+                   llvm::Value *ivOverride = nullptr) {
+  const bool dbg = std::getenv("SL_WAVE_DEBUG") != nullptr;
+  llvm::Value *iv = ivOverride ? ivOverride : waveFindIV(L, SE);
+  if (dbg) llvm::errs() << "wave1d entry: iv=" << (iv ? "found" : "null")
+                        << " hasCall=" << (waveHasCall(L) ? "yes" : "no") << "\n";
+  if (!iv || waveHasCall(L)) { if (dbg) llvm::errs() << "wave1d fail: iv/call\n"; return false; }
   base = nullptr;
   long long coeff = -1;  // uniform IV coefficient across accesses
   for (auto *bb : L->blocks()) {
@@ -1330,17 +1432,38 @@ bool waveCollect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
       } else continue;
       llvm::Value *sptr0 = stripCasts(ptr);
       if (llvm::isa<llvm::AllocaInst>(sptr0)) continue;  // scalar local
-      if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) { return false; }
+      if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) { if (dbg) llvm::errs() << "wave1d fail: elemTy\n"; return false; }
       llvm::Value *sptr = stripCasts(ptr);
-      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(sptr);
-      if (!gep || gep->getNumOperands() != 2) return false;
+      // GEP chains (optimized IR): accumulate all operands.
       long long a = 0, b = 0, c = 0;
-      if (!waveDecompose(gep->getOperand(1), iv, nullptr, 1, a, b, c, 0,
-                         loopIVAlloca(L)) ||
-          a < 1) return false;
+      llvm::Value *cur = sptr;
+      llvm::Type *chainTy = nullptr;
+      bool sawGep = false;
+      for (int depth = 0; depth < 16; ++depth) {
+        auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(stripCasts(cur));
+        if (!g) break;
+        sawGep = true;
+        if (!chainTy) {
+          chainTy = g->getSourceElementType();
+        } else if (g->getSourceElementType() != chainTy) {
+          return false;
+        }
+        for (unsigned oi = 1; oi < g->getNumOperands(); ++oi) {
+          long long ia = 0, ib = 0, ic = 0;
+          if (!waveDecompose(g->getOperand(oi), iv, nullptr, 1, ia, ib, ic, 0,
+                             loopIVAlloca(L))) {
+            if (dbg) llvm::errs() << "wave1d fail: decompose\n";
+            return false;
+          }
+          a += ia; c += ic;
+        }
+        cur = g->getPointerOperand();
+      }
+      if (!sawGep || !cur) { if (dbg) llvm::errs() << "wave1d fail: no gep\n"; return false; }
+      if (a < 1) { if (dbg) llvm::errs() << "wave1d fail: a<1 a=" << a << "\n"; return false; }
       if (coeff < 0) coeff = a;
-      else if (a != coeff) return false;
-      llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
+      else if (a != coeff) { if (dbg) llvm::errs() << "wave1d fail: coeff\n"; return false; }
+      llvm::Value *b0 = resolveUnderlying(cur, F);
       if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
       else if (b0 != base) { return false; }
       out.push_back(WaveAccess{a, 0, c, isWrite, b0});
@@ -1358,19 +1481,20 @@ void computeMemoryClasses(llvm::Function &F, RegionInfo &info);
 // differ by a constant; carried dependences jump >= min positive
 // delta. Emits wavefront {width:0, min_distance:minDelta}.
 bool waveDetect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
-                  llvm::Function &F, RegionInfo &info) {
+                  llvm::Function &F, RegionInfo &info,
+                  llvm::Value *ivOverride = nullptr) {
   std::vector<WaveAccess> acc;
   llvm::Value *base = nullptr;
   std::string baseStr;
-  if (!waveCollect1D(L, SE, F, acc, base, baseStr)) return false;
+  if (!waveCollect1D(L, SE, F, acc, base, baseStr, ivOverride)) return false;
   bool hasR = false, hasW = false;
   long long best = -1;
   for (auto &wa : acc) {
     hasR |= !wa.isWrite; hasW |= wa.isWrite;
   }
-  if (!hasR || !hasW) return false;
+  if (!hasR || !hasW) { if (std::getenv("SL_WAVE_DEBUG")) llvm::errs() << "wave1d fail: hasRW\n"; return false; }
   const long long coeff = acc[0].dO;  // uniform stride (validated)
-  if (coeff < 1) return false;
+  if (coeff < 1) { if (std::getenv("SL_WAVE_DEBUG")) llvm::errs() << "wave1d fail: coeff<1\n"; return false; }
   for (auto &src : acc) for (auto &snk : acc) {
     // Flow: write -> read. Anti: read -> write. Element offsets
     // convert to iteration lag by the uniform coefficient; pairs
@@ -1383,7 +1507,7 @@ bool waveDetect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
       best = best < 0 ? lag : std::min(best, lag);
     }
   }
-  if (best < 1) return false;
+  if (best < 1) { if (std::getenv("SL_WAVE_DEBUG")) llvm::errs() << "wave1d fail: best<1 acc=" << acc.size() << "\n"; return false; }
   info.kind = "wavefront_direct";
   info.wavefront = true;
   info.waveWidth = 0;
@@ -1400,11 +1524,13 @@ bool waveDetect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
 // forward dependence must have level sum >= 1 under (1,1).
 bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
                   llvm::ScalarEvolution &SE, llvm::Function &F,
-                  RegionInfo &info) {
-  if (waveHasCall(Outer)) { return false; }
-  llvm::Value *ivo = waveFindIV(Outer, SE);
-  llvm::Value *ivi = waveFindIV(Inner, SE);
-  if (!ivo || !ivi) { return false; }
+                  RegionInfo &info, llvm::Value *ivoOverride = nullptr,
+                  llvm::Value *iviOverride = nullptr) {
+  const bool dbg = std::getenv("SL_WAVE_DEBUG") != nullptr;
+  if (waveHasCall(Outer)) { if (dbg) llvm::errs() << "wave2d fail: call\n"; return false; }
+  llvm::Value *ivo = ivoOverride ? ivoOverride : waveFindIV(Outer, SE);
+  llvm::Value *ivi = iviOverride ? iviOverride : waveFindIV(Inner, SE);
+  if (!ivo || !ivi) { if (dbg) llvm::errs() << "wave2d fail: no IV\n"; return false; }
   std::vector<WaveAccess> acc;
   llvm::Value *base = nullptr;
   std::string baseStr;
@@ -1429,30 +1555,50 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
       if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) return false;
       llvm::Value *sptr = stripCasts(ptr);
       if (llvm::isa<llvm::AllocaInst>(sptr)) continue;  // scalar local
-      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(sptr);
-      if (!gep) { return false; }
-      long long A = 0, B = 0, C = 0, stride = 1;
-      llvm::Type *ty = gep->getSourceElementType();
-      for (unsigned oi = 1; oi < gep->getNumOperands(); ++oi) {
-        long long ia = 0, ib = 0, ic = 0;
-        if (!waveDecompose(gep->getOperand(oi), ivo, ivi, 1, ia, ib, ic, 0,
-                           loopIVAlloca(Outer), loopIVAlloca(Inner))) {
+      // GEP chains: optimized IR hoists row bases into separate
+      // GEPs (gep(gep(base, row), col)); accumulate every operand
+      // in the chain. All chain GEPs must share the source
+      // element type so offsets are in common element units.
+      long long A = 0, B = 0, C = 0;
+      llvm::Value *cur = sptr;
+      llvm::Type *chainTy = nullptr;
+      bool sawGep = false;
+      for (int depth = 0; depth < 16; ++depth) {
+        auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(stripCasts(cur));
+        if (!g) break;
+        sawGep = true;
+        if (!chainTy) {
+          chainTy = g->getSourceElementType();
+        } else if (g->getSourceElementType() != chainTy) {
+          if (dbg) llvm::errs() << "wave2d fail: chainTy mismatch\n";
           return false;
         }
-        A += ia * stride; B += ib * stride; C += ic * stride;
-        if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
-          stride *= static_cast<long long>(arr->getNumElements());
-          ty = arr->getElementType();
-        } else if (auto *vec = llvm::dyn_cast<llvm::VectorType>(ty)) {
-          stride *= static_cast<long long>(vec->getElementCount().getKnownMinValue());
-          ty = vec->getElementType();
+        long long stride = 1;
+        llvm::Type *ty = g->getSourceElementType();
+        for (unsigned oi = 1; oi < g->getNumOperands(); ++oi) {
+          long long ia = 0, ib = 0, ic = 0;
+          if (!waveDecompose(g->getOperand(oi), ivo, ivi, 1, ia, ib, ic, 0,
+                             loopIVAlloca(Outer), loopIVAlloca(Inner))) {
+            if (dbg) llvm::errs() << "wave2d fail: decompose operand\n";
+            return false;
+          }
+          A += ia * stride; B += ib * stride; C += ic * stride;
+          if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+            stride *= static_cast<long long>(arr->getNumElements());
+            ty = arr->getElementType();
+          } else if (auto *vec = llvm::dyn_cast<llvm::VectorType>(ty)) {
+            stride *= static_cast<long long>(vec->getElementCount().getKnownMinValue());
+            ty = vec->getElementType();
+          }
         }
+        cur = g->getPointerOperand();
       }
-      if (B < 1) { return false; }
+      if (!sawGep || !cur) { if (dbg) llvm::errs() << "wave2d fail: no gep\n"; return false; }
+      if (B < 1) { if (dbg) llvm::errs() << "wave2d fail: B<1 A=" << A << " B=" << B << " C=" << C << "\n"; return false; }
       if (colCoeff < 0) colCoeff = B;
-      else if (B != colCoeff) { return false; }  // uniform column stride
+      else if (B != colCoeff) { if (dbg) llvm::errs() << "wave2d fail: colCoeff\n"; return false; }  // uniform column stride
       if (width < 0) width = A;
-      if (A != width || width <= 1) { return false; }
+      if (A != width || width <= 1) { if (dbg) llvm::errs() << "wave2d fail: width A=" << A << " width=" << width << "\n"; return false; }
       // Cell decomposition of C: choose row quotient q (floor or
       // ceil) minimising |column residual|; stencil offsets need
       // |residual| <= 1 (e.g. C=63,W=64 -> (+1,-1); C=-1 -> (0,-1)).
@@ -1477,7 +1623,7 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
           dI = candDI;
         }
       }
-      if (!haveCell) return false;
+      if (!haveCell) { if (dbg) llvm::errs() << "wave2d fail: no cell\n"; return false; }
       // Residual bounds. Row offsets never wrap (rows are
       // unbounded), so |dO| <= 32 keeps the cell decomposition
       // exact at any magnitude up to the cap. Column offsets
@@ -1485,9 +1631,9 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
       // margin proof at emission below: a wrapped column would
       // change the true cell coordinates (and level delta by
       // width-1), which the runtime level check cannot see.
-      if (dO < -32 || dO > 32 || dI < -32 || dI > 32) return false;
+      if (dO < -32 || dO > 32 || dI < -32 || dI > 32) { if (dbg) llvm::errs() << "wave2d fail: cell bounds dO=" << dO << " dI=" << dI << "\n"; return false; }
       if (std::llabs(dI) > maxAbsDI) maxAbsDI = std::llabs(dI);
-      llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
+      llvm::Value *b0 = resolveUnderlying(cur, F);
       if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
       else if (b0 != base) return false;
       acc.push_back(WaveAccess{dO, dI, 0, isWrite, b0});
@@ -1500,7 +1646,7 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
   }
   bool hasR = false, hasW = false;
   for (auto &wa : acc) { hasR |= !wa.isWrite; hasW |= wa.isWrite; }
-  if (!hasR || !hasW || width <= 1) { return false; }
+  if (!hasR || !hasW || width <= 1) { if (dbg) llvm::errs() << "wave2d fail: hasRW acc=" << acc.size() << "\n"; return false; }
   // Every forward dependence (lex-positive delta) needs level>=1.
   bool carried = false;
   for (auto &src : acc) for (auto &snk : acc) {
@@ -1510,9 +1656,9 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
     const bool lexPos = dO > 0 || (dO == 0 && dI > 0);
     if (!lexPos) continue;
     carried = true;
-    if (dO + dI < 1) { return false; }
+    if (dO + dI < 1) { if (dbg) llvm::errs() << "wave2d fail: dep level dO=" << dO << " dI=" << dI << "\n"; return false; }
   }
-  if (!carried) { return false; }
+  if (!carried) { if (dbg) llvm::errs() << "wave2d fail: not carried\n"; return false; }
   long long claimWidth = width;
   if (colCoeff > 1) {
     // Strided columns: the runtime partitions by iteration index,
@@ -1581,6 +1727,23 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
 
 
 
+// Does v reference iv (directly, via binop tree, or via an
+// alloca load)? Unknown shapes conservatively count as mentions.
+bool waveMentionsIV(llvm::Value *v, llvm::Value *ivo,
+                    llvm::AllocaInst *allo, int depth = 0) {
+  if (!v || depth > 12) return true;
+  v = stripCasts(v);
+  if (waveIsIV(v, ivo, allo)) return true;
+  if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(v))
+    return waveMentionsIV(bin->getOperand(0), ivo, allo, depth + 1) ||
+           waveMentionsIV(bin->getOperand(1), ivo, allo, depth + 1);
+  if (llvm::isa<llvm::PHINode>(v)) return true;
+  if (llvm::isa<llvm::LoadInst>(v) || llvm::isa<llvm::Argument>(v) ||
+      llvm::isa<llvm::Constant>(v))
+    return false;
+  return true;
+}
+
 // Match (IVo + k0) * mult  or bare (IVo + k0) [mult=nullptr].
 bool waveMatchRowTerm(llvm::Value *v, llvm::Value *ivo,
                       llvm::AllocaInst *allo, long long &k0,
@@ -1599,15 +1762,11 @@ bool waveMatchRowTerm(llvm::Value *v, llvm::Value *ivo,
       long long ta = 0, tb = 0, tc = 0;
       if (!waveDecompose(term, ivo, nullptr, 1, ta, tb, tc, 0, allo, nullptr) ||
           ta != 1 || tb != 0) continue;
-      // Multiplier must not itself mention the IVs.
-      long long oa = 0, ob = 0, oc = 0;
+      // Multiplier must not itself mention the IV. Symbolic
+      // multipliers (width argument/load, promoted or alloca
+      // form) are fine; constants via decompose also pass.
       llvm::Value *ostripped = stripCasts(other);
-      const bool otherIsLoad =
-          llvm::isa<llvm::LoadInst>(ostripped);
-      if (!otherIsLoad &&
-          (!waveDecompose(other, ivo, nullptr, 1, oa, ob, oc, 0, allo,
-                          nullptr) || oa != 0 || ob != 0))
-        continue;
+      if (waveMentionsIV(other, ivo, allo)) continue;
       k0 = tc;
       mult = ostripped;
       return true;
@@ -1658,6 +1817,104 @@ bool waveFlatDecomp(llvm::Value *v, llvm::Value *ivo, llvm::Value *ivi,
   return true;
 }
 
+// Constant IV start, either form: alloca-form init store
+// (-O0 IR) or PHI incoming value from outside the loop
+// (promoted -O2 IR).
+bool waveIVStartConst(llvm::Loop *Inner, llvm::Value *iv,
+                      llvm::AllocaInst *ivAlloca, llvm::Function &F,
+                      long long &start) {
+  if (ivAlloca) {
+    if (auto *init = firstStoredValue(ivAlloca, F)) {
+      if (auto *cst =
+              llvm::dyn_cast<llvm::ConstantInt>(stripCasts(init))) {
+        start = cst->getSExtValue();
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto *phi = llvm::dyn_cast<llvm::PHINode>(stripCasts(iv))) {
+    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+      if (Inner->contains(phi->getIncomingBlock(i))) continue;
+      if (auto *cst = llvm::dyn_cast<llvm::ConstantInt>(
+              stripCasts(phi->getIncomingValue(i)))) {
+        start = cst->getSExtValue();
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Peel the latch compare for bound == key - slack (slack >= 0):
+// bound may be the multiplier load/value itself (slack 0) or
+// `value - C` / `value + (-C)` (one binop level). The IV side
+// matches by alloca load or by PHI value identity; the key is
+// the multiplier SSA (load pointer for loads, the value itself
+// otherwise) -- soundness comes from the exact SSA equality
+// check against each access's row multiplier.
+bool waveBoundPeel(llvm::Loop *Inner, llvm::Value *iv,
+                   llvm::AllocaInst *ivAlloca, llvm::Value *&key,
+                   long long &slack) {
+  auto *exiting = Inner->getExitingBlock();
+  if (!exiting) return false;
+  auto *br = llvm::dyn_cast<llvm::BranchInst>(exiting->getTerminator());
+  auto *icmp = (br && br->isConditional())
+                   ? llvm::dyn_cast<llvm::ICmpInst>(br->getCondition())
+                   : nullptr;
+  if (!icmp) return false;
+  auto isIVSide = [&](llvm::Value *v) {
+    v = stripCasts(v);
+    if (iv && v == stripCasts(iv)) return true;
+    // Promoted latch form: `icmp eq (phi + step), bound`.
+    if (iv) {
+      if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+        if (bin->getOpcode() == llvm::Instruction::Add) {
+          auto *o0 = stripCasts(bin->getOperand(0));
+          auto *o1 = stripCasts(bin->getOperand(1));
+          const llvm::Value *ivs = stripCasts(iv);
+          if ((o0 == ivs &&
+               llvm::isa<llvm::ConstantInt>(o1)) ||
+              (o1 == ivs &&
+               llvm::isa<llvm::ConstantInt>(o0)))
+            return true;
+        }
+      }
+    }
+    return ivAlloca && isLoadFromAlloca(v, ivAlloca);
+  };
+  const bool left = isIVSide(icmp->getOperand(0));
+  const bool right = isIVSide(icmp->getOperand(1));
+  if (left == right) return false;
+  llvm::Value *boundExpr = stripCasts(icmp->getOperand(left ? 1 : 0));
+  if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(boundExpr)) {
+    key = waveMultKey(ld);
+    slack = 0;
+    return true;
+  }
+  if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(boundExpr)) {
+    auto *l0 = stripCasts(bin->getOperand(0));
+    auto *cst = llvm::dyn_cast<llvm::ConstantInt>(
+        stripCasts(bin->getOperand(1)));
+    const bool subOk = bin->getOpcode() == llvm::Instruction::Sub && cst &&
+                       !cst->isNegative();
+    const bool addOk = bin->getOpcode() == llvm::Instruction::Add && cst &&
+                       (cst->isNegative() || cst->isZero());
+    if (subOk || addOk) {
+      key = waveMultKey(l0);
+      slack = subOk ? cst->getSExtValue() : -cst->getSExtValue();
+      return true;
+    }
+  }
+  // Promoted form: bound is the argument value itself.
+  if (!llvm::isa<llvm::BinaryOperator>(boundExpr)) {
+    key = waveMultKey(boundExpr);
+    slack = 0;
+    return true;
+  }
+  return false;
+}
+
 // Dynamic-width 2-D nest via nested GEPs a[i+k0][j+k1]: cell
 // offsets come straight from the two indices (no width needed).
 // Row offsets widen to +-32 (rows never wrap, regardless of the
@@ -1666,11 +1923,12 @@ bool waveFlatDecomp(llvm::Value *v, llvm::Value *ivo, llvm::Value *ivi,
 // proved statically.
 bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
                          llvm::ScalarEvolution &SE, llvm::Function &F,
-                         RegionInfo &info) {
+                         RegionInfo &info, llvm::Value *ivoOverride = nullptr,
+                         llvm::Value *iviOverride = nullptr) {
   llvm::Value *rowMultBase = nullptr;
   if (waveHasCall(Outer)) return false;
-  llvm::Value *ivo = waveFindIV(Outer, SE);
-  llvm::Value *ivi = waveFindIV(Inner, SE);
+  llvm::Value *ivo = ivoOverride ? ivoOverride : waveFindIV(Outer, SE);
+  llvm::Value *ivi = iviOverride ? iviOverride : waveFindIV(Inner, SE);
   if (!ivo || !ivi) return false;
   std::vector<WaveAccess> acc;
   llvm::Value *base = nullptr;
@@ -1686,61 +1944,13 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
   // Anything else (bound not keyed to the multiplier, unknown
   // slack/start) stays refused.
   llvm::Value *boundKey = nullptr;
-  long long boundSlack = -1;  // bound == boundKey-load - boundSlack
+  long long boundSlack = -1;  // bound == boundKey - boundSlack
   bool startConstOk = false;
   long long dynColStart = 0;
-  if (auto *ivAlloca = loopIVAlloca(Inner)) {
-    if (auto *init = firstStoredValue(ivAlloca, F)) {
-      if (auto *cst =
-              llvm::dyn_cast<llvm::ConstantInt>(stripCasts(init))) {
-        startConstOk = true;
-        dynColStart = cst->getSExtValue();
-      }
-    }
-    if (auto *exiting = Inner->getExitingBlock()) {
-      if (auto *br = llvm::dyn_cast<llvm::BranchInst>(
-              exiting->getTerminator())) {
-        auto *icmp = br->isConditional()
-                         ? llvm::dyn_cast<llvm::ICmpInst>(br->getCondition())
-                         : nullptr;
-        if (icmp) {
-          const bool ivLeft = isLoadFromAlloca(icmp->getOperand(0), ivAlloca);
-          const bool ivRight =
-              isLoadFromAlloca(icmp->getOperand(1), ivAlloca);
-          if (ivLeft != ivRight) {
-            // Bound may be `n - 1` (a subtraction of the multiplier
-            // load): peel one binop level looking for the load
-            // whose alloca is the multiplier key, requiring the
-            // bound to be <= that load (sub of a non-negative
-            // constant, or add of a non-positive constant).
-            llvm::Value *boundExpr =
-                stripCasts(icmp->getOperand(ivLeft ? 1 : 0));
-            if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(boundExpr)) {
-              boundKey = waveMultKey(ld);
-              boundSlack = 0;
-            } else if (auto *bin =
-                           llvm::dyn_cast<llvm::BinaryOperator>(boundExpr)) {
-              auto *l0 = stripCasts(bin->getOperand(0));
-              auto *cst = llvm::dyn_cast<llvm::ConstantInt>(
-                  stripCasts(bin->getOperand(1)));
-              if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(l0)) {
-                const bool subOk =
-                    bin->getOpcode() == llvm::Instruction::Sub && cst &&
-                    !cst->isNegative();
-                const bool addOk =
-                    bin->getOpcode() == llvm::Instruction::Add && cst &&
-                    (cst->isNegative() || cst->isZero());
-                if (subOk || addOk) {
-                  boundKey = waveMultKey(ld);
-                  boundSlack = subOk ? cst->getSExtValue()
-                                     : -cst->getSExtValue();
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+  {
+    llvm::AllocaInst *ivAlloca = loopIVAlloca(Inner);
+    startConstOk = waveIVStartConst(Inner, ivi, ivAlloca, F, dynColStart);
+    waveBoundPeel(Inner, ivi, ivAlloca, boundKey, boundSlack);
   }
   for (auto *bb : Inner->blocks()) {
     for (auto &I : *bb) {
@@ -1766,9 +1976,17 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
       }
       long long flatK0 = 0, flatK1 = 0;
       llvm::Value *flatMult = nullptr;
-      const bool flatForm = chain.size() == 1 &&
-          waveFlatDecomp(chain[0], ivo, ivi, loopIVAlloca(Outer),
-                         loopIVAlloca(Inner), 1, flatK0, flatK1, flatMult);
+      // Fold every GEP-chain operand (optimized IR splits the
+      // flat index across chained GEPs); each must decompose.
+      bool flatForm = !chain.empty();
+      for (auto *opnd : chain) {
+        if (!waveFlatDecomp(opnd, ivo, ivi, loopIVAlloca(Outer),
+                            loopIVAlloca(Inner), 1, flatK0, flatK1,
+                            flatMult)) {
+          flatForm = false;
+          break;
+        }
+      }
       if (chain.size() != 2 && !flatForm) return false;
       if (flatForm) {
         if (flatK0 < -32 || flatK0 > 32) return false;
@@ -1841,11 +2059,47 @@ void collectWavefrontRegions(llvm::Function &F, llvm::LoopInfo &LI,
   for (llvm::Loop *L : LI) {
     RegionInfo info;
     bool ok = false;
+    // Promoted IR can carry several affine PHIs per loop (real IV
+    // beside a trip counter). Trial each candidate pair; accept
+    // only an unambiguous single distinct detection.
+    auto acceptUnique = [](std::vector<RegionInfo> &oks,
+                           RegionInfo &out) -> bool {
+      std::vector<RegionInfo> uniq;
+      for (auto &t : oks) {
+        bool dup = false;
+        for (auto &u : uniq)
+          if (u.kind == t.kind && u.waveWidth == t.waveWidth &&
+              u.waveMinDistance == t.waveMinDistance &&
+              u.indexBase == t.indexBase && u.outputBase == t.outputBase)
+            dup = true;
+        if (!dup) uniq.push_back(t);
+      }
+      if (uniq.size() != 1) return false;
+      out = uniq[0];
+      return true;
+    };
     if (L->getSubLoops().size() == 1 && L->getSubLoops()[0]->getSubLoops().empty()) {
-      ok = waveDetect2D(L, L->getSubLoops()[0], SE, F, info);
-      if (!ok) ok = waveDetect2DDynamic(L, L->getSubLoops()[0], SE, F, info);
+      llvm::Loop *sub = L->getSubLoops()[0];
+      std::vector<RegionInfo> oks;
+      for (auto *co : waveIVCandidates(L, SE))
+        for (auto *ci : waveIVCandidates(sub, SE)) {
+          RegionInfo t;
+          if (waveDetect2D(L, sub, SE, F, t, co, ci)) {
+            oks.push_back(t);
+          } else if (waveDetect2DDynamic(L, sub, SE, F, t, co, ci)) {
+            oks.push_back(t);
+          }
+        }
+      ok = acceptUnique(oks, info);
     }
-    if (!ok) ok = waveDetect1D(L, SE, F, info);
+    if (!ok) {
+      std::vector<RegionInfo> oks;
+      for (auto *c : waveIVCandidates(L, SE)) {
+        RegionInfo t;
+        if (waveDetect1D(L, SE, F, t, c)) oks.push_back(t);
+      }
+      ok = acceptUnique(oks, info);
+    }
     if (!ok) continue;
     // One wavefront region per (function, base).
     bool dup = false;
@@ -2605,34 +2859,32 @@ bool registerPass(const llvm::StringRef &name,
 
 void registerPlugin(llvm::PassBuilder &PB) {
   PB.registerPipelineParsingCallback(registerPass);
-  // Scaling S0: also run at the scalar-optimizer-last extension
-  // point so default<O2>/<O3> pipelines that load this plugin get
-  // contract emission in-pipeline (after mem2reg/sccp/gvn, before
-  // loop-vectorize). The pass only adds a signed metadata global
-  // and writes JSON; it never transforms code, so downstream
-  // passes are unaffected. Standalone -passes=indirect-update
-  // remains available and is what the test suites use.
+  // Scaling S0: also run at the pipeline-start extension point
+  // so default<O2>/<O3> pipelines that load this plugin get
+  // contract emission in-pipeline before unrolling/vectorization
+  // destroy the scalar loop nests the recognizers match. The
+  // pass only adds a signed metadata global and writes JSON; it
+  // never transforms code, so downstream passes are unaffected.
+  // Standalone -passes=indirect-update remains available and is
+  // what the test suites use. (History: PipelineStartEP found
+  // nothing on LLVM 18 in an early experiment and OptimizerLastEP
+  // -- after vectorization -- missed every wavefront nest; the
+  // recognizers now handle both alloca and promoted PHI/GEP-chain
+  // IR forms, so pipeline-start emission is verified for both
+  // families in default<O2>.)
 #if LLVM_VERSION_MAJOR >= 19
-  PB.registerOptimizerLastEPCallback(
+  PB.registerPipelineStartEPCallback(
       [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel,
          llvm::ThinOrFullLTOPhase) {
         MPM.addPass(IndirectUpdateModulePass());
       });
 #else
   // LLVM <=18: EP callback has no ThinOrFullLTOPhase parameter.
-  PB.registerOptimizerLastEPCallback(
+  PB.registerPipelineStartEPCallback(
       [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel) {
         MPM.addPass(IndirectUpdateModulePass());
       });
 #endif
-  // NOTE (Scaling S0, measured 2026-12-12): a PipelineStartEP
-  // wavefront-only instance was tried so stencil shapes could be
-  // caught before unrolling; it found no regions on pre-mem2reg IR
-  // (allocas break the affine analysis) on LLVM 18, so wavefront
-  // detection remains standalone-mode only (`-passes=
-  // indirect-update` on -O0 IR). The OptimizerLastEP registration
-  // above covers the indirect family in-pipeline (79% parity;
-  // wavefront cases are the documented O0-only remainder).
 }
 
 } // namespace

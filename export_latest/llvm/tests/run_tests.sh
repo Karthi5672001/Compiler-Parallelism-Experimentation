@@ -287,6 +287,47 @@ check_o2() {
 }
 check_o2 indirect_add '"kind": "indirect_update"'
 check_o2 sparse_axpy '"kind": "indirect_update"'
+
+# Wavefront at -O2 (P2 remainder, closed 2026-12-13): recognizers
+# handle promoted PHI/GEP-chain/shl/or-disjoint IR; in-pipeline
+# emission runs at PipelineStartEP. Standalone pass on scalar
+# -O2 IR (-fno-vectorize) is locked too. Fully vectorized -O2 IR
+# has no scalar nest left to match (by construction, not a miss).
+check_wavefront_o2() {
+  local name="$1" expect_wave="$2"
+  local out="$TMP/wfo2_$name.json"
+  rm -f "$out"
+  local ll="$TMP/wfo2_$name.ll"
+  "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -fno-discard-value-names -Xclang -disable-O0-optnone -emit-llvm -S "$HERE/positive/$(basename $name).cpp" -o "$ll" 2>/dev/null
+  INDIRECT_UPDATE_REQUIREMENTS_OUT="$out" \
+    "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" -passes='default<O2>' "$ll" -o /dev/null 2>/dev/null
+  local ok=1
+  grep -q '"kind": "wavefront_direct"' "$out" 2>/dev/null || ok=0
+  grep -q "$expect_wave" "$out" 2>/dev/null || ok=0
+  if [[ $ok -eq 1 ]]; then echo "PASS: $name (wavefront O2 pipeline)"; else
+    echo "FAIL: $name (wavefront O2 pipeline)"; cat "$out" 2>/dev/null; failures=$((failures+1)); fi
+}
+check_wavefront_o2 wavefront_gs2 '"width": 64'
+check_wavefront_o2 wavefront_dynflat '"width": "dynamic"'
+
+check_wavefront_o2_scalar() {
+  local name="$1" expect_wave="$2"
+  local out="$TMP/wfo2s_$name.json"
+  rm -f "$out"
+  local ll="$TMP/wfo2s_$name.ll"
+  "${CLANGXX:-$LLVM_BIN/clang++}" -O2 -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-discard-value-names -emit-llvm -S "$HERE/positive/$(basename $name).cpp" -o "$ll" 2>/dev/null
+  INDIRECT_UPDATE_REQUIREMENTS_OUT="$out" \
+    "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" -passes=indirect-update "$ll" -disable-output 2>/dev/null
+  local ok=1
+  grep -q '"kind": "wavefront_direct"' "$out" 2>/dev/null || ok=0
+  grep -q "$expect_wave" "$out" 2>/dev/null || ok=0
+  if [[ $ok -eq 1 ]]; then echo "PASS: $name (wavefront scalar -O2 IR)"; else
+    echo "FAIL: $name (wavefront scalar -O2 IR)"; cat "$out" 2>/dev/null; failures=$((failures+1)); fi
+}
+check_wavefront_o2_scalar wavefront_gs2 '"width": 64'
+check_wavefront_o2_scalar wavefront_dyn_wide '"width": "dynamic"'
+check_wavefront_o2_scalar wavefront_dyn_widepos '"width": "dynamic"'
+check_wavefront_o2_scalar wavefront_1d '"min_distance": 4'
 check_positive indirect_add_cast index
 check_positive indirect_add_variable_names idx
 check_positive indirect_add_scaled_index index

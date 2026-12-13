@@ -31,7 +31,15 @@
 # intermediate .ll targets.
 set -euo pipefail
 
-HERE=$(cd "$(dirname "$0")" && pwd)
+# Resolve symlinks in $0 (Homebrew bin/ symlinks into libexec/)
+# so HERE/ROOT name the real install/repo layout.
+DRIVER_PATH="$0"
+while [[ -L "$DRIVER_PATH" ]]; do
+  link_dir=$(cd "$(dirname "$DRIVER_PATH")" && pwd)
+  DRIVER_PATH=$(readlink "$DRIVER_PATH")
+  [[ "$DRIVER_PATH" != /* ]] && DRIVER_PATH="$link_dir/$DRIVER_PATH"
+done
+HERE=$(cd "$(dirname "$DRIVER_PATH")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 source "$HERE/llvm_env.sh"
 

@@ -698,6 +698,21 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- Wavefront at `-O2` (P2 remainder closed, 2026-12-13): LLVM
+  wavefront recognizers hardened for promoted IR — PHI IVs
+  (multi-IV candidate trials, unambiguous-success acceptance),
+  GEP-chain accumulation, `shl`/`or disjoint` decomposition,
+  symbolic row multipliers, PHI-latch bound peeling
+  (`icmp eq (phi+step), bound`). In-pipeline emission moved
+  OptimizerLastEP → PipelineStartEP (VectorizerStartEP is
+  function-level on LLVM 18): `default<O2>` on `-O0` IR emits
+  wavefront (const + dynamic) and indirect regions; standalone
+  pass works on scalar `-O2` IR. Gates `check_wavefront_o2*` in
+  the compiler suite; `SL_WAVE_DEBUG=1` prints recognizer
+  refusal reasons. Fully vectorized IR legitimately matches
+  nothing (no scalar nest). Driver: symlink canonicalisation
+  so brew `bin/` symlinks resolve to the real layout (plugin
+  discovery on Mac). Suites green (LLVM WSL2).
 - P3 tensor breadth + dynamic positive widening (2026-12-13):
   MLIR `matchLoop` now collects one region per distinct output
   container (multi-insert loops: `tensor_multi` regions=2 with
