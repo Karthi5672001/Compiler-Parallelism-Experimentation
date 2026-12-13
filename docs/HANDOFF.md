@@ -936,6 +936,20 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   `demo/pic_sim/README.md` (scale-sweep extension section);
   EVIDENCE §5 updated. Criterion-7 systematic table complete
   as a documented negative for scatter-deposit speed.
+- Plan P Phase 0 done + two runtime fixes (2026-12-13):
+  `demo/agentic/` harness (scripted mutator, no LLM) drives
+  the real pipeline/executors with proposal JSON; 65
+  proposals over 5 workloads, **0 oracle violations**.
+  Mode adaptation verified by data (cf/atomic by content);
+  FP certified accepted (unprofitable vs bare loop at
+  n=200k, as expected). Findings fixed: (1) multi-window FP
+  preflight planned against initial state — bounds violated
+  when destinations grow across windows; fixed by scratch
+  simulation preflight with shared `fp_apply_segment_plan`
+  + `test_fp_multiwindow_growth` regression. (2) Legacy tree
+  kernels silently ignore caller deltas — executor now fails
+  closed (uncertified + deltas). Executor 165 + NVPTX 67
+  PASS. Phase 1 (feedback policy) is next when resumed.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

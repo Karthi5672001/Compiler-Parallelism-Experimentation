@@ -1221,6 +1221,13 @@ struct FpSegmentPlan {
 double fp_mode_bound(FpMode mode, long long n, double S, double exact_abs,
                      bool fp64_supported);
 
+// Apply a certified segment plan to `A` in place (CPU association
+// semantics; the reference every backend mirrors bitwise).
+// `begin` is the window's iteration offset in the full stream.
+bool fp_apply_segment_plan(const FpSegmentPlan& plan,
+                           const std::vector<float>* deltas, long long begin,
+                           float* A, int work_scale, std::string& why);
+
 // Builds segments+stats+selection for [begin,end). deltas==nullptr
 // materialises the legacy work() deltas. Tolerances both zero =>
 // legacy mirror (all Tree, certified=false, returns true).

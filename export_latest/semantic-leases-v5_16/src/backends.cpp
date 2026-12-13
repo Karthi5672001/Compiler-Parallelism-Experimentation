@@ -879,91 +879,8 @@ inline void fp_tree_apply_range(const int* index,
     }
 }
 
-// Plan D Phase 2: execute a certified segment plan on CPU.
-// Modes follow THEORY_B_D D.2 exactly (pure adds/subs/selects;
-// no FP contraction possible in the certified kernels).
-// plan.order holds window-relative offsets in segment order.
-inline bool fp_apply_plan_range(const std::vector<float>* deltas,
-                                long long begin,
-                                float* A,
-                                int work_scale,
-                                const FpSegmentPlan& plan,
-                                std::string& why) {
-    if (plan.seg_starts.size() != plan.seg_dest.size() + 1 ||
-        plan.seg_mode.size() != plan.seg_dest.size()) {
-        why = "malformed FP segment plan";
-        return false;
-    }
-    auto delta_at = [&](std::uint32_t off) {
-        const long long i = begin + off;
-        return deltas ? (*deltas)[static_cast<std::size_t>(i)]
-                      : static_cast<float>(work(i, work_scale)) *
-                            0.0009765625f;
-    };
-    for (std::size_t s = 0; s < plan.seg_dest.size(); ++s) {
-        const std::size_t dest =
-            static_cast<std::size_t>(plan.seg_dest[s]);
-        const std::uint32_t b = plan.seg_starts[s];
-        const std::uint32_t e = plan.seg_starts[s + 1];
-        const float x0 = A[dest];
-        float result = x0;
-        switch (plan.seg_mode[s]) {
-            case FpMode::Sequential: {
-                float acc = x0;
-                for (std::uint32_t k = b; k < e; ++k)
-                    acc += delta_at(plan.order[k]);
-                result = acc;
-                break;
-            }
-            case FpMode::Tree: {
-                std::vector<float> w;
-                w.reserve(e - b);
-                for (std::uint32_t k = b; k < e; ++k)
-                    w.push_back(delta_at(plan.order[k]));
-                for (std::size_t off = 1; off < w.size(); off <<= 1)
-                    for (std::size_t p = 0; p + off < w.size(); p += 2 * off)
-                        w[p] += w[p + off];
-                result = w.empty() ? x0 : x0 + w[0];
-                break;
-            }
-            case FpMode::Partial4: {
-                float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-                for (std::uint32_t k = b; k < e; ++k) {
-                    const float d = delta_at(plan.order[k]);
-                    switch ((k - b) & 3u) {
-                        case 0: a0 += d; break;
-                        case 1: a1 += d; break;
-                        case 2: a2 += d; break;
-                        default: a3 += d; break;
-                    }
-                }
-                result = x0 + ((a0 + a1) + (a2 + a3));
-                break;
-            }
-            case FpMode::Neumaier: {
-                float sum = 0, c = 0;
-                for (std::uint32_t k = b; k < e; ++k) {
-                    const float d = delta_at(plan.order[k]);
-                    const float t = sum + d;
-                    if (std::fabs(sum) >= std::fabs(d)) c += (sum - t) + d;
-                    else c += (d - t) + sum;
-                    sum = t;
-                }
-                result = x0 + (sum + c);
-                break;
-            }
-            case FpMode::Fp64Accum: {
-                double t = 0;
-                for (std::uint32_t k = b; k < e; ++k)
-                    t += static_cast<double>(delta_at(plan.order[k]));
-                result = static_cast<float>(static_cast<double>(x0) + t);
-                break;
-            }
-        }
-        A[dest] = result;
-    }
-    return true;
-}
+// Plan application now lives in fp_segment.cpp (fp_apply_segment_plan),
+// shared with the executor preflight simulation.
 
 }  // namespace
 
@@ -1025,9 +942,9 @@ public:
             // planned request routed here is a hard failure on
             // backends that do not implement it (handled by the
             // caller failing closed, never a silent downgrade).
-            if (!fp_apply_plan_range(
-                    request.deltas, request.begin, request.output.data,
-                    request.requirements->work_scale, *request.plan,
+            if (!fp_apply_segment_plan(
+                    *request.plan, request.deltas, request.begin,
+                    request.output.data, request.requirements->work_scale,
                     why)) {
                 token.state = ExecutionCompletion::Failed;
                 return false;

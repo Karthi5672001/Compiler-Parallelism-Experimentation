@@ -2007,6 +2007,96 @@ void test_fp_c_api() {
     fs::remove(path, ec);
 }
 
+// Regression (found by the Plan P Phase 0 harness): multi-window
+// certified plans must be built against evolved state, not the
+// initial state. Destination grows to 1e9 in window 1; window 2
+// deltas are +-1 netting +1. Planned against initial (0), the
+// window-2 Fp64 bound is ~1e-7 while the true segment error is
+// 1 (one ulp of 1e9). With simulation preflight the window-2
+// plan sees the 1e9 start value and bounds honestly.
+void test_fp_multiwindow_growth() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.fp_error_tolerance_rel = 1e-4;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.work_scale = 1;
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.window_size = 1000;
+    req.max_inspected_elements = 100000;
+    req.max_certificate_bytes = 1 << 20;
+
+    const long long span = 64;
+    const long long W1 = 1000, W2 = 1000;
+    std::vector<int> index(static_cast<std::size_t>(W1 + W2), 0);
+    std::vector<float> deltas(static_cast<std::size_t>(W1 + W2));
+    for (long long i = 0; i < W1; ++i) deltas[static_cast<std::size_t>(i)] = 1e6f;
+    for (long long i = 0; i < W2; ++i) {
+        deltas[static_cast<std::size_t>(W1 + i)] = (i % 2 == 0) ? 1.0f : -1.0f;
+    }
+    deltas[static_cast<std::size_t>(W1 + W2 - 1)] = 0.0f;  // net +1
+    std::vector<float> initial(static_cast<std::size_t>(span), 0.0f);
+    const ObjectGenerations gens{1, 1};
+
+    // Old (unsound) window-2 bound: plan against initial state.
+    FpSegmentPlan old_plan;
+    std::string why;
+    const bool old_ok = build_fp_segment_plan(
+        req, index, &deltas, initial, W1, W1 + W2, true, old_plan, why,
+        true, true);
+    double old_bound = 0.0;
+    if (old_ok) {
+        for (std::size_t s = 0; s < old_plan.seg_dest.size(); ++s) {
+            if (old_plan.seg_dest[s] == 0) old_bound = old_plan.seg_bound_abs[s];
+        }
+    }
+    check(old_ok && old_bound < 1.0,
+          "multiwindow growth: initial-based window2 bound is tiny (old bug)");  
+
+    std::vector<Certificate> certs{
+        evaluate_window(req, index, initial.size(), 0, 0, W1, gens),
+        evaluate_window(req, index, initial.size(), 0, W1, W1 + W2, gens)};
+    std::vector<ScheduleDecision> schedules{
+        {ScheduleMode::Sequential, "growth w1"},
+        {ScheduleMode::Sequential, "growth w2"}};
+    auto backend = make_cpu_fp_backend();
+    LeaseManager leases;
+    std::vector<float> A = initial;
+    bool started = false;
+    const bool ok = execute_region_fp(req, index, A, certs, schedules,
+                                      leases, gens, started, backend.get(),
+                                      true, &deltas);
+    check(ok && started, "multiwindow growth: executor completes");
+
+    // Exact total: 1000*1e6 + 1 = 1000000001 (double-exact).
+    const double exact = 1000.0 * 1e6 + 1.0;
+    const double err = std::fabs(static_cast<double>(A[0]) - exact);
+    check(err == 1.0,
+          "multiwindow growth: window2 segment error is 1 ulp of 1e9");
+
+    // Simulated (sound) window-2 bound: plan against evolved state.
+    std::vector<float> simA = initial;
+    FpSegmentPlan p1;
+    check(build_fp_segment_plan(req, index, &deltas, simA, 0, W1, true,
+                                p1, why, true, true) &&
+              fp_apply_segment_plan(p1, &deltas, 0, simA.data(), 1, why),
+          "multiwindow growth: simulated window1 plan applies");
+    FpSegmentPlan p2;
+    const bool sim_ok = build_fp_segment_plan(
+        req, index, &deltas, simA, W1, W1 + W2, true, p2, why, true, true);
+    double new_bound = 0.0;
+    if (sim_ok) {
+        for (std::size_t s = 0; s < p2.seg_dest.size(); ++s) {
+            if (p2.seg_dest[s] == 0) new_bound = p2.seg_bound_abs[s];
+        }
+    }
+    check(sim_ok && err <= new_bound * (1.0 + 1e-9),
+          "multiwindow growth: simulated bound covers the true error");
+    check(old_bound < err && err <= new_bound,
+          "multiwindow growth: old bound violated, new bound sound");
+}
+
 int run_stage6_tests() {
     std::cout << "Stage 6 executor tests (V6.0)\n";
     test_cpu_backend_preserves_behaviour();
@@ -2038,6 +2128,7 @@ int run_stage6_tests() {
     test_ranked_row_stride();
     test_fp_stream_budget();
     test_fp_c_api();
+    test_fp_multiwindow_growth();
 
     if (failures == 0) {
         std::cout << "ALL STAGE 6 EXECUTOR TESTS PASSED\n";

@@ -1676,12 +1676,18 @@ bool execute_region_fp(const SemanticRequirements& req,
     // Plan D Phase 3 preflight: when tolerances are set, build and
     // deeply validate a certified segment plan for EVERY window
     // before any lease is issued (fail-closed: nothing executed,
-    // application_work_started stays false). A is still the
-    // untouched initial state here.
+    // application_work_started stays false). Plans are built and
+    // simulated against a scratch copy (simA below) so each
+    // window is planned from its true starting values; A itself
+    // stays untouched until execution.
     std::vector<FpSegmentPlan> plans;
     const bool fp_certified_req =
         req.fp_error_tolerance_rel > 0.0 ||
         req.fp_error_tolerance_abs_ulps > 0.0;
+    // Fail closed: the legacy (uncertified) tree kernels recompute
+    // work() deltas and would silently ignore caller deltas.
+    // Array-delta workloads must go through the certified planner.
+    if (!fp_certified_req && deltas != nullptr) return false;
     if (fp_certified_req) {
         if (req.fp_deterministic_cross_device &&
             !backend->fp_bitwise_deterministic()) {
@@ -1696,11 +1702,20 @@ bool execute_region_fp(const SemanticRequirements& req,
         const bool p4_ok = backend->supports_fp_partial4() &&
                            !req.fp_deterministic_cross_device;
         const bool tree_ok = backend->supports_fp_tree();
+        // Simulate execution on a scratch copy so each window is
+        // planned against its true starting values. Planning all
+        // windows against the untouched initial state underestimates
+        // segment scales when a destination accumulates across
+        // windows (found by the Plan P Phase 0 harness: planned
+        // bounds violated on zipf dests); the simulated plans are
+        // the ones executed below, preserving the fail-closed
+        // preflight property (nothing executed on any failure).
+        std::vector<float> simA = A;
         for (std::size_t w = 0; w < certs_owned.size(); ++w) {
             std::string pwhy;
             const std::vector<double> credits_in = local_credits;
             if (!build_fp_segment_plan(
-                    req, index, deltas, A, certs_owned[w].window_begin,
+                    req, index, deltas, simA, certs_owned[w].window_begin,
                     certs_owned[w].window_end, fp64_ok, plans[w], pwhy,
                     p4_ok, tree_ok, &local_credits)) {
                 return false;
@@ -1717,8 +1732,15 @@ bool execute_region_fp(const SemanticRequirements& req,
             c.certificate_bytes = measure_certificate_bytes(c);
             std::string vwhy;
             if (!validate_fp_certification(
-                    c, req, index, deltas, A, c.window_begin, c.window_end,
-                    fp64_ok, plans[w], vwhy, p4_ok, tree_ok, &credits_in)) {
+                    c, req, index, deltas, simA, c.window_begin,
+                    c.window_end, fp64_ok, plans[w], vwhy, p4_ok, tree_ok,
+                    &credits_in)) {
+                return false;
+            }
+            std::string swhy;
+            if (!fp_apply_segment_plan(plans[w], deltas,
+                                       certs_owned[w].window_begin,
+                                       simA.data(), req.work_scale, swhy)) {
                 return false;
             }
         }
