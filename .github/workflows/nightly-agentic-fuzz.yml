@@ -1,0 +1,26 @@
+name: nightly-agentic-fuzz
+
+# Plan P proposal fuzz tier: mutated proposals must never crash
+# the harness, never violate an oracle, and always verdict.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Mutated proposals to evaluate"
+        default: "20000"
+        type: string
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm llvm-dev libomp-dev \
+              nlohmann-json3-dev make cmake ninja-build python3
+      - name: Build harness + contracts
+        run: bash demo/agentic/run_fuzz.sh --count "${{ inputs.count || '20000' }}" --seed 20261213

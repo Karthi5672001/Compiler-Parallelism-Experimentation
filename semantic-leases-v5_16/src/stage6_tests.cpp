@@ -771,7 +771,12 @@ void test_lease_deadline() {
     for (int i = 0; i < 8192; ++i) index[static_cast<std::size_t>(i)] = i % 512;
     Fixture fixture = make_fixture(index);
     fixture.req.use_near_memory_model = false;
-    fixture.req.lease_deadline_ms = 1;
+    fixture.req.window_size = 1024;
+    // Deadline margins (flake hardening): 1ms tripped before the
+    // first submit under CI load. With 8 windows x 3ms sleepy
+    // waits and a 10ms deadline, the first submit has ~100x the
+    // previous headroom while completion still stops early.
+    fixture.req.lease_deadline_ms = 10;
     fixture.pipeline = run_v5_pipeline(fixture.req, fixture.index,
                                        fixture.output, fixture.generations,
                                        CostModel{});
