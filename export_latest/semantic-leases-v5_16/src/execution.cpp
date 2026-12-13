@@ -1648,8 +1648,17 @@ bool execute_region_fp(const SemanticRequirements& req,
                        bool& application_work_started,
                        FloatExecutionBackend* backend,
                        bool expire_after_use,
-                       const std::vector<float>* deltas) {
+                       const std::vector<float>* deltas,
+                       std::vector<double>* fp_budget_credits) {
     std::vector<Certificate> certs_owned = certs;
+    // Stream-budget credit state (see build_fp_segment_plan):
+    // per-destination vector seeded from caller state (resized
+    // to the destination count, zero-filled), written back on
+    // success. Threaded across windows of this call and across
+    // calls when the caller supplies persistent state.
+    std::vector<double> local_credits;
+    if (fp_budget_credits) local_credits = *fp_budget_credits;
+    local_credits.resize(A.size(), 0.0);
     const std::vector<Certificate>& certs_ref = certs_owned;
     application_work_started = false;
     if (!backend || schedules.size() != certs_ref.size()) return false;
@@ -1689,10 +1698,11 @@ bool execute_region_fp(const SemanticRequirements& req,
         const bool tree_ok = backend->supports_fp_tree();
         for (std::size_t w = 0; w < certs_owned.size(); ++w) {
             std::string pwhy;
+            const std::vector<double> credits_in = local_credits;
             if (!build_fp_segment_plan(
                     req, index, deltas, A, certs_owned[w].window_begin,
                     certs_owned[w].window_end, fp64_ok, plans[w], pwhy,
-                    p4_ok, tree_ok)) {
+                    p4_ok, tree_ok, &local_credits)) {
                 return false;
             }
             Certificate& c = certs_owned[w];
@@ -1708,7 +1718,7 @@ bool execute_region_fp(const SemanticRequirements& req,
             std::string vwhy;
             if (!validate_fp_certification(
                     c, req, index, deltas, A, c.window_begin, c.window_end,
-                    fp64_ok, plans[w], vwhy, p4_ok, tree_ok)) {
+                    fp64_ok, plans[w], vwhy, p4_ok, tree_ok, &credits_in)) {
                 return false;
             }
         }
@@ -1806,6 +1816,7 @@ bool execute_region_fp(const SemanticRequirements& req,
     if (expire_after_use) {
         lease_manager.expire_invocation_scoped();
     }
+    if (fp_budget_credits) *fp_budget_credits = local_credits;
     return true;
 }
 

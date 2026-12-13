@@ -192,7 +192,8 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                            long long begin, long long end,
                            bool fp64_supported,
                            FpSegmentPlan& plan, std::string& why,
-                           bool partial4_supported, bool tree_supported) {
+                           bool partial4_supported, bool tree_supported,
+                           std::vector<double>* budget_credits) {
     plan = FpSegmentPlan{};
     why.clear();
     if (begin < 0 || end < begin ||
@@ -212,12 +213,37 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
         return false;
     }
     const bool legacy = (rel_tol == 0.0 && abs_ulps == 0.0);
+    // Stream budget (opt-in): unused tolerance carries over as
+    // PER-DESTINATION credit. Invariant per segment:
+    // bound(dest) <= allowed(dest) + pool(dest),
+    // pool(dest) += allowed(dest) - bound(dest) (>= 0 preserved),
+    // so per destination over any window sequence
+    // sum(bounds) <= sum(allowed) + credit_in(dest). Credit
+    // never crosses destinations: each element's cumulative
+    // error stays within its cumulative allowance.
+    const bool use_pool =
+        budget_credits != nullptr && req.fp_error_stream_budget && !legacy;
+    std::vector<double> pool;
+    if (use_pool) {
+        if (budget_credits->size() != initial.size()) {
+            why = "FP stream budget credit vector must match the "
+                  "destination count";
+            return false;
+        }
+        pool = *budget_credits;
+        for (double c : pool) {
+            if (!std::isfinite(c) || c < 0.0) {
+                why = "FP stream budget credit must be finite and >= 0";
+                return false;
+            }
+        }
+    }
 
     // F2 cache lookup (after cheap validation): identical key ==
     // identical inputs, so the memoised plan is exact.
     std::string cache_key;
     bool use_cache = false;
-    if (plan_cache_enabled()) {
+    if (plan_cache_enabled() && !use_pool) {
         bool usable = false;
         cache_key = fp_plan_cache_key(req, index, deltas, initial, begin,
                                       end, fp64_supported, partial4_supported,
@@ -328,6 +354,9 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
         } else {
             const double allowed =
                 rel_tol * exact_abs + abs_ulps * kU32 * S;
+            const double limit =
+                allowed + (use_pool ? pool[static_cast<std::size_t>(dest)]
+                                    : 0.0);
             bool found = false;
             for (int li = 0; li < ladder_n; ++li) {
                 const FpMode mode = ladder[li];
@@ -344,7 +373,7 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                                  acc_scale[ai];
                     b = tight + est_err;
                 }
-                if (b <= allowed) {
+                if (b <= limit) {
                     chosen = mode;
                     chosen_bound = b;
                     found = true;
@@ -352,10 +381,16 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                 }
             }
             if (!found) {
-                why = "no FP mode meets contract bound for destination " +
-                      std::to_string(dest);
+                why = use_pool
+                          ? "FP stream budget exhausted for destination " +
+                                std::to_string(dest)
+                          : "no FP mode meets contract bound for destination " +
+                                std::to_string(dest);
                 return false;
             }
+            if (use_pool)
+                pool[static_cast<std::size_t>(dest)] +=
+                    allowed - chosen_bound;
         }
 
         plan.seg_dest.push_back(dest);
@@ -372,6 +407,7 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
     plan.seg_starts.push_back(static_cast<std::uint32_t>(plan.order.size()));
     plan.segment_count = static_cast<long long>(plan.seg_dest.size());
     plan.certified = !legacy;
+    if (use_pool) *budget_credits = pool;
     if (use_cache) {
         PlanCache& cache = plan_cache();
         std::lock_guard<std::mutex> lock(cache.mu);
@@ -413,12 +449,16 @@ bool validate_fp_certification(const Certificate& cert,
                                bool fp64_supported,
                                const FpSegmentPlan& plan,
                                std::string& why,
-                               bool partial4_supported, bool tree_supported) {
+                               bool partial4_supported, bool tree_supported,
+                               const std::vector<double>* budget_credits_in) {
     FpSegmentPlan rebuilt;
     std::string bwhy;
+    std::vector<double> rebuild_credits =
+        budget_credits_in ? *budget_credits_in : std::vector<double>{};
     if (!build_fp_segment_plan(req, index, deltas, initial, begin, end,
                                fp64_supported, rebuilt, bwhy,
-                               partial4_supported, tree_supported)) {
+                               partial4_supported, tree_supported,
+                               &rebuild_credits)) {
         why = "FP plan does not rebuild: " + bwhy;
         return false;
     }

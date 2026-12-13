@@ -119,6 +119,14 @@ int main(int argc, char* argv[]) {
             return run_nvptx_tests();
         }
 
+        if (argc > 1 && std::string(argv[1]) == "--fp-stream") {
+            const long long fs_N = argc > 2 ? std::stoll(argv[2]) : 1000000;
+            const std::string fs_contract =
+                argc > 3 ? argv[3] : contract_filename;
+            const long long fs_W = argc > 4 ? std::stoll(argv[4]) : 65536;
+            return run_fp_stream(fs_contract, fs_N, fs_W);
+        }
+
         if (argc > 1 && std::string(argv[1]) == "--fp-certified") {
             const long long fc_N = argc > 2 ? std::stoll(argv[2]) : 1000000;
             const std::string fc_contract =

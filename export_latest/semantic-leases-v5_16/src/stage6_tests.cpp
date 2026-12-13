@@ -1814,6 +1814,126 @@ void test_ranked_row_stride() {
           "ranked with unknown trip is rejected fail-closed");
 }
 
+// FP stream budget: benign windows accumulate PER-DESTINATION
+// credit that lets a later harsh window certify a cheaper rung.
+// Invariant per destination:
+//   bound(dest) <= allowed(dest) + credit_in(dest), and
+//   sum_t bounds(dest,t) <= sum_t allowed(dest,t) + credit0(dest)
+// with credit0 = 0 here. Flag-off behaviour is identical to
+// legacy and the credit vector is untouched.
+void test_fp_stream_budget() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.fp_error_tolerance_rel = 1e-4;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.work_scale = 1;
+    req.fp_error_stream_budget = true;
+
+    const long long span = 64;
+    // Large initial magnitude: the benign window's per-destination
+    // allowance (rel_tol * |exact| ~ 10) dwarfs its bound (~0.012),
+    // banking ~10 credit per destination.
+    std::vector<float> initial(static_cast<std::size_t>(span), 100000.0f);
+    std::vector<int> idx1, idx2;
+    std::vector<float> d1, d2;
+    for (long long i = 0; i < 4096; ++i) {
+        idx1.push_back(static_cast<int>(i % span));
+        d1.push_back(1e-3f);
+        idx2.push_back(static_cast<int>(i % span));
+        // Harsh window, per destination: first delta -95000,
+        // then alternating -5000/+5000 (32/31 split), summing to
+        // exactly -100000, so the exact result is ~0 while the
+        // scale S ~ 510000. Allowance ~0.12 but the Partial4
+        // bound ~0.50, so legacy must promote every segment to
+        // Fp64Accum; banked per-destination credit (~10) lets
+        // the stream planner keep Partial4 everywhere.
+        const long long block = i / span;
+        d2.push_back(block == 0 ? -95000.0f
+                                : ((block % 2) ? -5000.0f : 5000.0f));
+    }
+    auto build = [](const SemanticRequirements& r,
+                    const std::vector<int>& idx,
+                    const std::vector<float>& d,
+                    const std::vector<float>& init, FpSegmentPlan& plan,
+                    std::vector<double>* credits) {
+        std::string why;
+        return build_fp_segment_plan(r, idx, &d, init, 0,
+                                     static_cast<long long>(idx.size()),
+                                     true, plan, why, true, true, credits);
+    };
+    std::vector<double> credits(static_cast<std::size_t>(span), 0.0);
+    FpSegmentPlan p1;
+    check(build(req, idx1, d1, initial, p1, &credits) &&
+              !credits.empty() &&
+              *std::min_element(credits.begin(), credits.end()) > 0.0,
+          "stream budget banks per-destination slack credit");
+
+    FpSegmentPlan legacy_plan;
+    SemanticRequirements legacy_req = req;
+    legacy_req.fp_error_stream_budget = false;
+    check(build(legacy_req, idx2, d2, initial, legacy_plan, nullptr),
+          "legacy window2 plan builds");
+
+    const std::vector<double> credits_in = credits;
+    FpSegmentPlan stream_plan;
+    check(build(req, idx2, d2, initial, stream_plan, &credits),
+          "stream window2 plan builds with credit");
+    check(!credits.empty() &&
+              *std::min_element(credits.begin(), credits.end()) >= 0.0,
+          "stream credit stays non-negative per destination");
+
+    // Per-destination invariants over both windows.
+    const double kU32 = 5.960464477539063e-8;
+    auto allowed_of = [&](const FpSegmentPlan& plan, std::size_t s) {
+        return req.fp_error_tolerance_rel * plan.seg_exact_abs[s] +
+               req.fp_error_tolerance_abs_ulps * kU32 *
+                   plan.seg_scale[s];
+    };
+    std::vector<double> cum_bound(static_cast<std::size_t>(span), 0.0);
+    std::vector<double> cum_allowed(static_cast<std::size_t>(span), 0.0);
+    bool seg_invariant = true;
+    for (std::size_t s = 0; s < stream_plan.seg_dest.size(); ++s) {
+        const std::size_t dest =
+            static_cast<std::size_t>(stream_plan.seg_dest[s]);
+        if (!(stream_plan.seg_bound_abs[s] <=
+              allowed_of(stream_plan, s) + credits_in[dest] * (1.0 + 1e-9) +
+                  1e-300))
+            seg_invariant = false;
+        cum_bound[dest] += stream_plan.seg_bound_abs[s];
+        cum_allowed[dest] += allowed_of(stream_plan, s);
+    }
+    for (std::size_t s = 0; s < p1.seg_dest.size(); ++s) {
+        const std::size_t dest = static_cast<std::size_t>(p1.seg_dest[s]);
+        cum_bound[dest] += p1.seg_bound_abs[s];
+        cum_allowed[dest] += allowed_of(p1, s);
+    }
+    bool cum_invariant = true;
+    for (long long d = 0; d < span; ++d) {
+        const std::size_t dd = static_cast<std::size_t>(d);
+        if (!(cum_bound[dd] <= cum_allowed[dd] * (1.0 + 1e-9) + 1e-300))
+            cum_invariant = false;
+    }
+    check(seg_invariant,
+          "stream invariant: bound(dest) <= allowed(dest) + credit_in(dest)");
+    check(cum_invariant,
+          "stream invariant: cumulative bounds <= cumulative allowed per dest");
+    check(stream_plan.promoted_iterations <
+              legacy_plan.promoted_iterations,
+          "banked credit strictly reduces promotion vs legacy");
+
+    // Flag off: credit vector is ignored (legacy plans identical,
+    // vector untouched).
+    FpSegmentPlan off_plan;
+    std::vector<double> ignored(static_cast<std::size_t>(span), 7.0);
+    const std::vector<double> ignored_before = ignored;
+    SemanticRequirements off_req = req;
+    off_req.fp_error_stream_budget = false;
+    check(build(off_req, idx2, d2, initial, off_plan, &ignored) &&
+              off_plan.seg_mode == legacy_plan.seg_mode &&
+              ignored == ignored_before,
+          "flag off: credits ignored, legacy plan preserved");
+}
+
 int run_stage6_tests() {
     std::cout << "Stage 6 executor tests (V6.0)\n";
     test_cpu_backend_preserves_behaviour();
@@ -1843,6 +1963,7 @@ int run_stage6_tests() {
     test_cert_mutation_fuzz();
     test_dispatcher();
     test_ranked_row_stride();
+    test_fp_stream_budget();
 
     if (failures == 0) {
         std::cout << "ALL STAGE 6 EXECUTOR TESTS PASSED\n";

@@ -3690,6 +3690,151 @@ int run_fp_certified(const std::string& contract_filename, long long N) {
     return 0;
 }
 
+// FP stream-budget evaluation: multi-window stream with and
+// without error-budget carry-over. Same generated stream and
+// oracle as --fp-certified; windows execute sequentially with
+// planner credit threaded across them (stream) or reset per
+// window (legacy). Prints promotion + violations vs the
+// double-double oracle; the stream invariant is per
+// destination: sum(seg_bounds) <= sum(allowed) + credit_in(dest),
+// checked via the end-of-stream bound accumulation. The span
+// is small (512) so windows contain long segments where
+// promotion actually occurs; with a large span segments are
+// tiny and Partial4 always certifies (no credit needed).
+int run_fp_stream(const std::string& contract_filename, long long N,
+                  long long window_iters) {
+    if (N <= 0) { std::cout << "FAIL: N must be positive\n"; return 1; }
+    SemanticRequirements req = load_requirements(contract_filename);
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.work_scale = 1;
+    auto backend = make_cpu_fp_backend();
+    std::uint64_t rs = 0xFEEDFACEULL;
+    auto nu32 = [&]() {
+        rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(rs >> 32);
+    };
+    const long long span = 512;
+    const long long W = window_iters > 0 ? window_iters : 65536;
+    bool any_fail = false;
+    std::cout << "pattern,impl,ms,violations,promotion_pct,credit_sum,build_ok\n";
+    for (const char* pattern : {"uniform", "zipf"}) {
+        std::vector<int> index(static_cast<std::size_t>(N));
+        std::vector<float> deltas(static_cast<std::size_t>(N));
+        for (long long i = 0; i < N; ++i) {
+            const double u = nu32() / 4294967296.0;
+            index[static_cast<std::size_t>(i)] =
+                std::string(pattern) == "zipf"
+                    ? static_cast<int>(span * u * u)
+                    : static_cast<int>(nu32() % static_cast<std::uint32_t>(span));
+            const double e = static_cast<int>(nu32() % 13) - 6;
+            deltas[static_cast<std::size_t>(i)] = static_cast<float>(
+                (nu32() & 1 ? -1.0 : 1.0) * std::pow(2.0, e) *
+                (0.5 + nu32() / 4294967296.0));
+        }
+        std::vector<float> initial(static_cast<std::size_t>(span));
+        for (auto& v : initial)
+            v = static_cast<float>((nu32() / 4294967296.0 - 0.5) * 2000.0);
+        std::vector<double> exact(static_cast<std::size_t>(span));
+        {
+            std::vector<std::vector<float>> segs(static_cast<std::size_t>(span));
+            for (long long i = 0; i < N; ++i)
+                segs[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])]
+                    .push_back(deltas[static_cast<std::size_t>(i)]);
+            for (long long d = 0; d < span; ++d) {
+                double hi = initial[static_cast<std::size_t>(d)], lo = 0.0;
+                for (float fv : segs[static_cast<std::size_t>(d)]) {
+                    const double xv = fv;
+                    const double t = hi + xv;
+                    const double bb = t - hi;
+                    lo += (hi - (t - bb)) + (xv - bb);
+                    hi = t;
+                }
+                exact[static_cast<std::size_t>(d)] = hi + lo;
+            }
+        }
+        for (double tol : {1e-3, 1e-4}) {
+            for (int impl = 0; impl < 2; ++impl) {
+                const bool stream = impl == 0;
+                SemanticRequirements treq = req;
+                treq.fp_error_tolerance_rel = tol;
+                treq.fp_error_tolerance_abs_ulps = 4.0;
+                treq.fp_error_stream_budget = stream;
+                std::vector<float> cur = initial;
+                std::vector<double> bound_sum(
+                    static_cast<std::size_t>(span), 0.0);
+                std::vector<double> credit(
+                    static_cast<std::size_t>(span), 0.0);
+                long long promo = 0;
+                bool ok = true;
+                const auto t0 = Clock::now();
+                for (long long b = 0; b < N && ok; b += W) {
+                    const long long e = std::min(b + W, N);
+                    FpSegmentPlan plan;
+                    std::string why;
+                    if (!build_fp_segment_plan(
+                            treq, index, &deltas, cur, b, e, true, plan,
+                            why, true, true,
+                            stream ? &credit : nullptr)) {
+                        ok = false;
+                        break;
+                    }
+                    promo += plan.promoted_iterations;
+                    for (std::size_t sgi = 0;
+                         sgi < plan.seg_dest.size(); ++sgi) {
+                        bound_sum[static_cast<std::size_t>(plan.seg_dest[sgi])] +=
+                            plan.seg_bound_abs[sgi];
+                    }
+                    FpExecutionRequest rq;
+                    rq.requirements = &treq;
+                    rq.index = {index.data(), index.size()};
+                    rq.deltas = &deltas;
+                    rq.plan = &plan;
+                    rq.output = {cur.data(), cur.size()};
+                    rq.begin = b;
+                    rq.end = e;
+                    CompletionToken tok;
+                    std::string w2;
+                    if (!backend->submit_fp(rq, tok, w2) ||
+                        !backend->wait_fp(tok, w2)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                const double ms = milliseconds(t0, Clock::now());
+                long long viol = 0;
+                if (ok) {
+                    for (long long d = 0; d < span; ++d) {
+                        const double err = std::fabs(
+                            static_cast<double>(cur[static_cast<std::size_t>(d)]) -
+                            exact[static_cast<std::size_t>(d)]);
+                        if (!(err <= bound_sum[static_cast<std::size_t>(d)] *
+                                         (1.0 + 1e-9) +
+                                     1e-300))
+                            ++viol;
+                    }
+                }
+                const double promo_pct =
+                    N > 0 ? 100.0 * static_cast<double>(promo) /
+                                static_cast<double>(N)
+                          : 0.0;
+                std::cout << pattern << ","
+                          << (stream ? "stream" : "legacy") << "," << ms
+                          << "," << viol << "," << promo_pct << ","
+                          << (stream ? std::accumulate(credit.begin(),
+                                                       credit.end(), 0.0)
+                                     : 0.0)
+                          << ","
+                          << (ok ? 1 : 0) << "\n";
+                std::fflush(stdout);
+                if (!ok || viol > 0) any_fail = true;
+            }
+        }
+    }
+    return any_fail ? 1 : 0;
+}
+
 // Plan N evaluation: coverage statistics + modelled RFO savings.
 int run_write_coverage(const std::string& contract_filename, long long N) {
     SemanticRequirements req = load_requirements(contract_filename);

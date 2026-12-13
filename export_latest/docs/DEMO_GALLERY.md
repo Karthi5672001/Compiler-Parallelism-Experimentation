@@ -63,6 +63,17 @@ $CT --fp-certified 1000000 contract_from_llvm.json
 (M4 reference: ≈2.5 ms vs ≈69 ms; randomised soundness harness
 100k configs, 0 violations.)
 
+Stream budget (opt-in `fp_error_stream_budget`): unused tolerance
+carries over as per-destination credit across windows, so cumulative
+per-element bounds stay within cumulative allowances while later
+harsh windows keep cheaper rungs (`--fp-stream`, W=65536 default):
+
+```bash
+$CT --fp-stream 1000000 contract_from_llvm.json
+# zipf,legacy,…,0,10.68,0,1   (tol 1e-4, promotion %)
+# zipf,stream,…,0,5.56,…,1    (0 violations vs oracle)
+```
+
 ## 4. P3.2 — Stencil generality / DISTANCE wavefront
 
 Benefit: dependence-carrying loops that atomics cannot parallelise

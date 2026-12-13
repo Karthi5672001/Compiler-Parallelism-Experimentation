@@ -846,6 +846,25 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   chain contains a field GEP, preserving argument-slot naming
   for OpenMP-outlined and `**` bases (compiler suite +
   `omp_parallel_for` green, indirect parity unchanged 100%).
+- FP error-budget carry-over (stream budget, 2026-12-13):
+  opt-in `fp_error_stream_budget` contract flag (parsed from
+  dependence JSON). SEG-CERT planner carries unused tolerance
+  as PER-DESTINATION credit (`std::vector<double>` invariant:
+  bound(dest) <= allowed(dest) + credit_in(dest), credit never
+  crosses destinations, so cumulative per-element bounds stay
+  within cumulative allowances). Cache bypassed while credit is
+  active (F2 key has no credit state); `validate_fp_certification`
+  rebuilds with the same credit-in; `execute_region_fp` threads
+  credit across windows and across calls via caller state.
+  Stage-6 test: benign window banks ~10/destination, harsh
+  cancelling window (exact ~0, S ~510000) keeps Partial4 under
+  stream (promoted 0) vs all-promoted legacy, per-destination
+  cumulative invariant checked, flag-off bit-identical.
+  Harness `--fp-stream`: W=65536, zipf tol 1e-4 promotion
+  10.68% legacy -> 5.56% stream, uniform 2.41% -> 0.25%,
+  0 violations vs double-double oracle (WSL2). Not yet wired
+  into the C-API `SlContext` (planner/executor/dispatcher APIs
+  only); PIC `--freeze` streams are the natural next consumer.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
