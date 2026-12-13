@@ -139,12 +139,28 @@ Order by prevalence × evidence tractability:
    flat-stream region; schema has no row-offset binding);
    linalg tensor-body RMW assessed and refused (parallel-op
    semantics exclude shared-tensor writes; the certifiable
-   scatter form is `scf.for`).
+   scatter form is `scf.for`; locked in by
+   `linalg_tensor_negative.mlir`, regions=0 on a parseable
+   generic). **Schema v2 ranked destinations DONE 2026-12-13:**
+   additive `row_stride_elems` (flat = row·stride + idx,
+   row = iter/trip) with MLIR emission for static dim-1 +
+   known trip (`tensor_2d`) and runtime materialisation in
+   pipeline/executor/inspector cores (alias verdict preserved
+   on the caller's buffer); dynamic-shape ranked stays refused
+   (`tensor_2d_dynamic_negative`).
 4. Container-indirect forms — only where evidence can be exact.
    Status 2026-12-13: assessed; field/member-array/vector forms
    stay refused (no schema base-offset binding; negative corpus
    `container_*`), and one false container-naming emission fixed
-   via `baseChainIsExact`.
+   via `baseChainIsExact`. **Schema v2 base offsets DONE
+   2026-12-13:** `containerBaseInfo` resolves (root, byte
+   offset, known extent) through struct-GEP/pointer-field
+   chains; member arrays emit with proved-disjoint extents
+   (`container_member_array`), distinct pointer fields emit
+   with required alias (`container_two_fields`); same-root
+   pointer fields (`container_field_ptr`, pointers may alias)
+   and `-O0` vector-op calls (`container_vector_op`) stay
+   refused with precise reasons.
 Per family: corpus first (positive + negative + `-O2` parity),
 then recognizer, then runtime smoke. Exit gate per family: corpus
 green, zero new false-positive emissions, runtime disproof rate
@@ -190,6 +206,17 @@ Tasks:
   benefit-scale gap needs a zero-copy C-API redesign, judged
   out of proportion; gate disposition stands (met at gate
   workload x86_64, documented tax elsewhere).
+- **Zero-copy span path DONE 2026-12-13** (superseding the
+  "out of proportion" note): pipeline/evidence/executor cores
+  are span-based (`const int*` + sizes) with vector wrappers
+  preserving public APIs; the C API now validates and executes
+  directly on caller buffers (no index copy, no internal
+  output allocation/copy-back; legacy zero-init memset
+  in place), plus additive `sl_run_workload_inplace`
+  (caller-initial-values semantics, no memset). Measured
+  prep (showcase, WSL2): legacy 6–15 ms warm variance vs
+  inplace ~5 ms stable (scan-only); pipeline dominates
+  thereafter. Suites green incl. NVPTX span requests.
 
 ### P5 — GPU completion (PC-led; Mac findings as constraints)
 - SEG-CERT plan kernels on NVPTX: **DONE 2026-12-13**
@@ -204,15 +231,23 @@ Tasks:
 - MLIR host-launch plumbing (optional; executor embedded-PTX path
   already covers execution): `gpu.module` → cubin needs ptxas —
   prefer the driver-API JIT path already in the NVPTX backend.
-  **Assessed 2026-12-13: deferred.** `mlir/tests/gpu_lowering_check.sh`
-  already passes with host-launch marked future work; a
-  `gpu.launch` host side would duplicate the runtime dispatch
-  path for no measured benefit.
+  **DONE 2026-12-13 (scoped):** with
+  `SEMANTIC_LEASES_MLIR_GPU_LAUNCH=1` the pass outlines
+  recognised plain memref loops into inline `gpu.launch` form
+  (grid from the known trip count, cloned body under a bounds
+  if); `gpu_lowering_check.sh` proof 3 verifies the emitted
+  launch outlines and lowers to a PTX `.entry`. Cubin
+  production (`gpu-module-to-binary` via ptxas) remains future
+  work; the executor's embedded-PTX backend remains the
+  execution path.
 - TMA bulk-tensor copies: only if a 2-D workload shows the managed
   path is the bottleneck (encode verified, copy deferred).
-  **Assessed 2026-12-13: deferred** — no 2-D workload on this
-  machine shows a managed-path bottleneck (ranked destinations
-  are refused at recognition anyway, see P3).
+  **Probed 2026-12-13:** `cuTensorMapEncodeTiled` resolves on
+  this driver (621.40) and a 2-D UINT64 tensormap encodes
+  successfully (NVPTX suite check `tma=yes`); the data path
+  still stages through global scratch with async copies, so
+  TMA remains capability surface pending a shared-memory
+  staged kernel family (recorded, not faked).
 - Gate: `nvptx_tests` green in Docker + WSL2 + native Windows;
   no determinism claim without memcmp numbers in HANDOFF.
 

@@ -223,3 +223,21 @@ SEMANTIC_LEASES_DISABLE=1 /tmp/auto_demo           # falls back to the original 
 Benefit: unmodified loops dispatch through the verified pipeline
 (hash-keyed, embedded contract) with fail-closed fallback — the
 compiler extracts the parallelism; the source never mentions leases.
+
+## 16. Schema v2, zero-copy C-API, GPU launch emission (2026-12-13)
+
+```bash
+# Ranked 2-D tensor scatter (MLIR): regions=1, row_stride_elems: 64
+SEMANTIC_LEASES_MLIR_OUT=- semantic-leases-opt mlir/tests/tensor_2d.mlir \
+  -pass-pipeline='builtin.module(semantic-leases)' -o /dev/null
+# Container fields (LLVM): member arrays proved_disjoint, distinct
+# pointer fields emitted with offsets -- see compiler/tests/run_tests.sh
+# Zero-copy inplace path (showcase 4th line; prep ~halved warm):
+SL_PROFILE=1 /tmp/showcase showcase_contract.json   # leased-inplace row
+# MLIR host-launch plumbing: pass-emitted gpu.launch -> PTX .entry
+SEMANTIC_LEASES_MLIR_GPU_LAUNCH=1 semantic-leases-opt mlir/tests/indirect_update.mlir \
+  -pass-pipeline='builtin.module(semantic-leases)'   # contains gpu.launch
+bash mlir/tests/gpu_lowering_check.sh               # proof 3 PASS
+# NVPTX TMA probe: backend description carries tma=yes on this driver
+./semantic-leases-v5_16/contract_test --nvptx-tests
+```

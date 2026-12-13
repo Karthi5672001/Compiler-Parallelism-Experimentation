@@ -174,6 +174,12 @@ void test_capability_declaration(ExecutionBackend& nvptx) {
           "NVPTX backend reports CUDA graph capture support");
     check(nvptx_backend_description().find(", pdl") != std::string::npos,
           "NVPTX backend reports programmatic dependent launch support");
+    // TMA probe: this WSL2 driver (621.40) exposes
+    // cuTensorMapEncodeTiled; the assertion is the probe's own
+    // tagged outcome either way (yes = encode succeeded here).
+    check(nvptx_backend_description().find("tma=yes") !=
+              std::string::npos,
+          "NVPTX driver accepts TMA tensormap encode (probe)");
 }
 
 void test_staged_capability(ExecutionBackend& staged) {

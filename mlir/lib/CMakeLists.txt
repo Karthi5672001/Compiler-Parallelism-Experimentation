@@ -10,6 +10,7 @@ add_mlir_library(SemanticLeasesPass
   MLIRTensorDialect
   MLIRMemRefDialect
   MLIRSCFDialect
+  MLIRGPUDialect
   MLIRIR
   MLIRPass
   MLIRSupport

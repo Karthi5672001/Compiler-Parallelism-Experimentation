@@ -698,6 +698,23 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- Deferred-items batch (2026-12-13): P4 zero-copy span refactor
+  (pipeline/execution/request spans, vector wrappers kept;
+  C-API in-place + new `sl_run_workload_inplace`; prep ~halved
+  warm); schema v2 additive fields (`row_stride_elems`,
+  `index/output_base_offset_elems`, `trip_count` parsed):
+  MLIR ranked 2-D emission + runtime materialisation
+  (alias verdict on caller's buffer), LLVM container bases
+  (member arrays proved-disjoint, distinct pointer fields
+  required-alias; field_ptr/vector_op stay refused);
+  MLIR gpu.launch emission (env-gated outlining of memref
+  loops, lowering proof 3 green); NVPTX TMA probe
+  (`cuTensorMapEncodeTiled` resolves + encodes on driver
+  621.40, capability token in backend description; data path
+  unchanged pending shared-memory staged kernels); linalg
+  tensor-body refusal corpus. Suites green (LLVM/MLIR/stage6/
+  NVPTX/PIC, WSL2). Fully-vectorized-IR wavefront remains
+  refused by construction (PipelineStartEP covers in-pipeline).
 - Wavefront at `-O2` (P2 remainder closed, 2026-12-13): LLVM
   wavefront recognizers hardened for promoted IR — PHI IVs
   (multi-IV candidate trials, unambiguous-success acceptance),

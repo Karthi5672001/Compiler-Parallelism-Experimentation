@@ -16,10 +16,12 @@
 #      conversions), extracted kernel-only (mlir-translate skips
 #      gpu.module contents), and reaches a PTX .visible .entry.
 #
-# Remaining limitation: host launch plumbing from MLIR (gpu.module
-# -> cubin via gpu-module-to-binary needs ptxas/a CUDA toolkit) is
-# NOT proven here; the executor's embedded-PTX NVPTX backend remains
-# the execution path today.
+# Remaining limitation: gpu.module -> cubin via gpu-module-to-binary
+# needs ptxas/a CUDA toolkit and is NOT proven here; the executor's
+# embedded-PTX NVPTX backend remains the execution path today.
+# Proof 3 (below) covers the pass-emitted host-launch plumbing:
+# with SEMANTIC_LEASES_MLIR_GPU_LAUNCH=1 the pass outlines a
+# recognised memref loop into gpu.launch form itself.
 #
 # Prints SKIP and exits 0 when any tool is unavailable.
 
@@ -172,8 +174,71 @@ python3 "$TMP/extract_kernel.py" "$TMP/kernel_lowered.mlir" \
   }
 
 if grep -q '.visible .entry launch_indirect_update_kernel(' "$TMP/kernel.ptx"; then
-  echo "PASS: MLIR->NVPTX kernel-only outlined lowering (.visible .entry via gpu-kernel-outlining + NVVM; host launch plumbing future work)"
+  echo "PASS: MLIR->NVPTX kernel-only outlined lowering (.visible .entry via gpu-kernel-outlining + NVVM)"
+else
+  echo "FAIL: kernel PTX missing .visible .entry launch_indirect_update_kernel"
+  exit 1
+fi
+
+# --- Pass-emitted gpu.launch (host-launch plumbing proof) ------------------
+# With SEMANTIC_LEASES_MLIR_GPU_LAUNCH=1 the semantic-leases pass
+# itself outlines recognised memref loops into gpu.launch form;
+# gpu-kernel-outlining + NVVM lowering then produce the kernel.
+SEMANTIC_LEASES_MLIR_GPU_LAUNCH=1 SEMANTIC_LEASES_MLIR_OUT="$TMP/glaunch.json" "$BIN" \
+  "$HERE/indirect_update.mlir" \
+  -pass-pipeline='builtin.module(semantic-leases)' \
+  -o "$TMP/glaunch.mlir" 2>/dev/null || {
+    echo "FAIL: pass run with GPU launch emission failed"
+    exit 1
+  }
+grep -q 'gpu.launch' "$TMP/glaunch.mlir" || {
+  echo "FAIL: pass did not emit gpu.launch under SEMANTIC_LEASES_MLIR_GPU_LAUNCH=1"
+  exit 1
+}
+
+"$MLIR_OPT" "$TMP/glaunch.mlir" -gpu-kernel-outlining \
+  -o "$TMP/glaunch_outlined.mlir" 2>"$TMP/glaunch_outline.log" || {
+    echo "FAIL: outlining pass-emitted gpu.launch failed"
+    sed -n '1,5p' "$TMP/glaunch_outline.log"
+    exit 1
+  }
+KERNEL_NAME=$(grep -o 'gpu.func @[A-Za-z0-9_]*' "$TMP/glaunch_outlined.mlir" | head -1 | sed 's/gpu.func @//')
+if [[ -z "$KERNEL_NAME" ]]; then
+  echo "FAIL: pass-emitted launch did not outline to a gpu.func kernel"
+  exit 1
+fi
+
+"$MLIR_OPT" "$TMP/glaunch_outlined.mlir" \
+  --pass-pipeline='builtin.module(gpu.module(convert-scf-to-cf,convert-gpu-to-nvvm,convert-nvvm-to-llvm,convert-index-to-llvm,convert-arith-to-llvm),convert-cf-to-llvm,finalize-memref-to-llvm,reconcile-unrealized-casts)' \
+  -o "$TMP/glaunch_lowered.mlir" 2>"$TMP/glaunch_lower.log" || {
+    echo "FAIL: pass-emitted kernel NVVM lowering failed"
+    sed -n '1,5p' "$TMP/glaunch_lower.log"
+    exit 1
+  }
+
+python3 "$TMP/extract_kernel.py" "$TMP/glaunch_lowered.mlir" \
+  "$TMP/glaunch_kernel_only.mlir" || {
+    echo "FAIL: pass-emitted kernel extraction failed"
+    exit 1
+  }
+
+"$MLIR_TRANSLATE" --mlir-to-llvmir "$TMP/glaunch_kernel_only.mlir" \
+  -o "$TMP/glaunch_kernel.ll" 2>"$TMP/glaunch_translate.log" || {
+    echo "FAIL: pass-emitted kernel mlir-translate failed"
+    sed -n '1,5p' "$TMP/glaunch_translate.log"
+    exit 1
+  }
+
+"$LLC" -march=nvptx64 -mcpu=sm_90 "$TMP/glaunch_kernel.ll" \
+  -o "$TMP/glaunch_kernel.ptx" 2>"$TMP/glaunch_llc.log" || {
+    echo "FAIL: pass-emitted kernel llc NVPTX codegen failed"
+    sed -n '1,5p' "$TMP/glaunch_llc.log"
+    exit 1
+  }
+
+if grep -q ".visible .entry $KERNEL_NAME(" "$TMP/glaunch_kernel.ptx"; then
+  echo "PASS: MLIR pass-emitted gpu.launch outlines and lowers to PTX .entry $KERNEL_NAME (host-launch plumbing)"
   exit 0
 fi
-echo "FAIL: kernel PTX missing .visible .entry launch_indirect_update_kernel"
+echo "FAIL: pass-emitted kernel PTX missing .visible .entry $KERNEL_NAME"
 exit 1

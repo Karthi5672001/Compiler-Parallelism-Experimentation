@@ -28,6 +28,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/AsmState.h"
@@ -2135,6 +2136,66 @@ void detectWavefrontMLIR(func::FuncOp function,
   });
 }
 
+// Optional host-launch plumbing (P5, env-gated
+// SEMANTIC_LEASES_MLIR_GPU_LAUNCH=1): rewrite a recognised plain
+// memref scf.for loop into an inline gpu.launch (one thread per
+// iteration, cloned body under a bounds if). Detection/emission
+// already happened against the original loop; downstream
+// gpu-kernel-outlining extracts the kernel. Eligibility is
+// conservative: no results, known positive trip, no nested
+// loops or calls in the body.
+void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
+  if (trip <= 0 || loop.getNumResults() != 0) return;
+  loop.getContext()->getOrLoadDialect<gpu::GPUDialect>();
+  Block &body = loop.getBodyRegion().front();
+  bool bad = false;
+  body.walk([&](Operation *op) {
+    if (isa<scf::ForOp, affine::AffineForOp, func::CallOp,
+            func::CallIndirectOp>(op))
+      bad = true;
+  });
+  if (bad) return;
+
+  OpBuilder builder(loop);
+  Location loc = loop.getLoc();
+  auto c1 = builder.create<arith::ConstantIndexOp>(loc, 1);
+  auto c256 = builder.create<arith::ConstantIndexOp>(loc, 256);
+  auto cTrip = builder.create<arith::ConstantIndexOp>(loc, trip);
+  auto c255 = builder.create<arith::ConstantIndexOp>(loc, 255);
+  Value gridX = builder.create<arith::DivUIOp>(loc,
+      builder.create<arith::AddIOp>(loc, cTrip, c255), c256);
+  auto launch = builder.create<gpu::LaunchOp>(loc, gridX, c1, c1, c256,
+                                      c1, c1);
+  Block &launchBody = launch.getBody().front();
+  builder.setInsertionPointToStart(&launchBody);
+  Value tid = builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
+  Value bid = builder.create<gpu::BlockIdOp>(loc, gpu::Dimension::x);
+  Value bdx = builder.create<gpu::BlockDimOp>(loc, gpu::Dimension::x);
+  Value iv = builder.create<arith::AddIOp>(
+      loc, builder.create<arith::MulIOp>(loc, bid, bdx), tid);
+  Value inRange = builder.create<arith::CmpIOp>(loc,
+                                        arith::CmpIPredicate::ult, iv,
+                                        cTrip);
+  auto ifOp = builder.create<scf::IfOp>(loc, inRange, false);
+  // scf.if builder pre-creates region terminators; drop the
+  // then-region yield so cloned ops do not land after it.
+  Block &thenBlock = ifOp.getThenRegion().front();
+  if (!thenBlock.empty() && isa<scf::YieldOp>(thenBlock.back()))
+    thenBlock.back().erase();
+  builder.setInsertionPointToStart(&thenBlock);
+  IRMapping mapping;
+  mapping.map(loop.getInductionVar(), iv);
+  for (Operation &op : body) {
+    if (isa<scf::YieldOp>(op)) continue;
+    builder.clone(op, mapping);
+  }
+  builder.setInsertionPointToEnd(&ifOp.getThenRegion().front());
+  builder.create<scf::YieldOp>(loc);
+  builder.setInsertionPointToEnd(&launchBody);
+  builder.create<gpu::TerminatorOp>(loc);
+  loop.erase();
+}
+
 struct SemanticLeasesPass
     : public PassWrapper<SemanticLeasesPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SemanticLeasesPass)
@@ -2187,6 +2248,21 @@ struct SemanticLeasesPass
       });
 
       detectWavefrontMLIR(function, functionRegions);
+
+      // P5 host-launch plumbing (opt-in): outline recognised
+      // plain memref loops into gpu.launch form. Runs after
+      // detection/emission data is collected; emission below
+      // uses the stored outside-loop SSA values only.
+      if (std::getenv("SEMANTIC_LEASES_MLIR_GPU_LAUNCH") != nullptr) {
+        for (DetectedRegion &info : functionRegions) {
+          if (info.kind != "indirect_update" || info.wavefront) continue;
+          if (!info.loop || !isa<scf::ForOp>(info.loop)) continue;
+          if (!isa<MemRefType>(info.outputBaseValue.getType())) continue;
+          if (info.tripCount <= 0) continue;
+          outlineMemrefLoopToGpuLaunch(
+              cast<scf::ForOp>(info.loop), info.tripCount);
+        }
+      }
 
       // Resolve real buffer names from the SSA values matched above.
       AsmState asmState(function);

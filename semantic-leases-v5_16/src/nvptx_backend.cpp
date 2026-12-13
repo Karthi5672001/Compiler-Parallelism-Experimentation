@@ -159,6 +159,15 @@ using PFN_cuGraphExecDestroy = CUresult (*)(CUgraphExec);
 // programmatic-stream-serialization attribute ID is 6.
 using PFN_cuLaunchKernelEx = CUresult (*)(const void*, CUfunction, void**,
                                          void**);
+// TMA (tensor memory accelerator) tensormap encode: host-side
+// pure computation over a 128-byte opaque descriptor. Probed
+// optionally; the data path currently stages through global
+// scratch, so this is capability surface for a future
+// shared-memory staged kernel family (see docs).
+using PFN_cuTensorMapEncodeTiled = CUresult (*)(
+    void*, int, unsigned int, void*, const std::uint64_t*,
+    const std::uint64_t*, const std::uint32_t*, const std::uint32_t*,
+    int, int, int, int);
 constexpr std::uint32_t kCuLaunchAttributeProgrammaticStreamSerialization = 6;
 
 struct DriverApi {
@@ -195,6 +204,27 @@ struct DriverApi {
     PFN_cuGraphDestroy cuGraphDestroy = nullptr;
     PFN_cuGraphExecDestroy cuGraphExecDestroy = nullptr;
     PFN_cuLaunchKernelEx cuLaunchKernelEx = nullptr;
+    PFN_cuTensorMapEncodeTiled cuTensorMapEncodeTiled = nullptr;
+
+    bool has_tma_api() const { return cuTensorMapEncodeTiled != nullptr; }
+
+    // Host-side tensormap encode smoke: a 2-D UINT64 box
+    // (64x1 elements, 512B row stride). ~Free; validates that
+    // this driver accepts TMA descriptors on this device.
+    bool tma_encode_probe() const {
+        if (!has_tma_api()) return false;
+        alignas(64) unsigned char tm[128];
+        const std::uint64_t dims[2] = {64, 64};
+        const std::uint64_t strides[1] = {64 * sizeof(std::uint64_t)};
+        const std::uint32_t box[2] = {64, 1};
+        const std::uint32_t estrides[2] = {1, 1};
+        // DataType UINT64=4 in CUtensorMapDataType (driver 12+).
+        return cuTensorMapEncodeTiled(tm, 4, 2,
+                                      reinterpret_cast<void*>(
+                                          static_cast<std::uintptr_t>(0x1000)),
+                                      dims, strides, box, estrides,
+                                      0, 0, 0, 0) == kCudaSuccess;
+    }
 
     bool has_graph_api() const {
         return cuStreamBeginCapture && cuStreamEndCapture &&
@@ -275,6 +305,7 @@ struct DriverApi {
         load("cuGraphDestroy", cuGraphDestroy);
         load("cuGraphExecDestroy", cuGraphExecDestroy);
         load("cuLaunchKernelEx", cuLaunchKernelEx);
+        load("cuTensorMapEncodeTiled", cuTensorMapEncodeTiled);
         if (!ok) {
             why = "libcuda is missing required driver-API entry points";
             close();
@@ -3680,6 +3711,7 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                                : std::string()) +
                           (graphs_enabled ? ", graphs" : ", direct launches") +
                           (api.cuLaunchKernelEx ? ", pdl" : "") +
+                          (api.tma_encode_probe() ? ", tma=yes" : ", tma=no") +
                           (kernels.cf_vec4 ? ", vec4" : "") + ")";
     return std::unique_ptr<ExecutionBackend>(new NvptxBackend(
         std::move(api), module, vec4_module, kernels, std::move(streams),
