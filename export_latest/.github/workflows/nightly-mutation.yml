@@ -1,0 +1,45 @@
+name: Nightly mutation fuzz
+
+# P6 (FULL_COMPILER_PLAN): certificate-mutation fuzz at the 10^6
+# tier. The per-commit gate runs 5,000 trials (CERT_MUTATION_TRIALS
+# default); nightly extends the same deterministic stream (fixed
+# seed in stage6_tests.cpp) to 1e6 trials (~5 s measured). Any
+# accepted mutation fails the run.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      trials:
+        description: "Mutation trials"
+        required: true
+        default: "1000000"
+
+jobs:
+  mutation-1m:
+    name: Certificate mutation fuzz (10^6 tier)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (apt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm llvm-dev libomp-dev \
+            nlohmann-json3-dev make cmake ninja-build python3
+
+      - name: Build LLVM pass plugin
+        run: bash scripts/build_llvm_plugin.sh
+
+      - name: Build runtime tests
+        run: make -C semantic-leases-v5_16 contract_test -j
+
+      - name: Run mutation tier
+        env:
+          CERT_MUTATION_TRIALS: ${{ inputs.trials || '1000000' }}
+        run: |
+          echo "trials=$CERT_MUTATION_TRIALS"
+          ./semantic-leases-v5_16/contract_test --executor-tests 2>&1 | tee /tmp/mutation.log
+          grep -E "mutations all rejected|ALL STAGE 6" /tmp/mutation.log

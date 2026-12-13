@@ -185,7 +185,11 @@ Tasks:
   never commit keys).
 - Mechanised executor semantics (Coq/Lean/CBMC harness on the
   lease lifecycle) before safety claims beyond testing.
-- Mutation fuzz at 10^6 tier nightly (currently 5k in gate, clean).
+- Mutation fuzz at 10^6 tier nightly: **DONE 2026-12-13**
+  (`.github/workflows/nightly-mutation.yml`, daily 03:17 UTC +
+  manual dispatch with trial override; deterministic seed;
+  1e6 trials ≈3.4 s locally, 0 accepted; per-commit gate still
+  runs 5k via `CERT_MUTATION_TRIALS` default).
 - Gate: proof/checker artifacts in repo + CI runs the checker.
 
 ### P7 — Platform completion (S5 remainder)

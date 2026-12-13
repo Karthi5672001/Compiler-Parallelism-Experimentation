@@ -642,6 +642,18 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   Gate verdict: met at gate workload on x86_64 (total below
   plain sequential), missed at benefit-demo scale — documented
   in PERFORMANCE_ANALYSIS §4 / FULL_COMPILER_PLAN P4.
+- Cross-platform re-verification + release + nightly
+  (2026-12-13): P4 runtime changes rebuilt and gate-green on
+  WSL2 (`make gate`) and MSYS2 Windows (fresh Ninja build +
+  ctest 4/4). Release tarball regenerated from current
+  `export_latest` (`dist/semantic-leases-20261212.tar.gz`,
+  sha256 `9fcadd5e…`, fresh-extract RELEASE VERIFIED in
+  Docker) and Homebrew formula SHA updated to match; asset
+  upload to the existing `v2026.12.12` tag remains the user's
+  step. Nightly 10^6 mutation tier added
+  (`.github/workflows/nightly-mutation.yml`): deterministic
+  seed, `CERT_MUTATION_TRIALS=1000000` verified locally
+  (0 accepted, 3.4 s).
 - Container-indirect assessment (2026-12-13): probes measured —
   field-pointer and fixed member-array forms refused by the
   alias policy (both bases resolve to the container root);
