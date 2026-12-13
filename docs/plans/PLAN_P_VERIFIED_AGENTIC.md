@@ -13,6 +13,11 @@ demo README; re-measure in Phase 3's larger space).
 **Phase 2 smoke DONE 2026-12-13** (session-LLM one-shot
 proposals: round 1 0/4 region_rejected on window>budget,
 round 2 4/4 accepted, 2 profitable, 0 violations).
+**Phase 3 DONE (scoped) 2026-12-13**: executor-level fusion
+(`fuse` proposal kind on the dual_fp harness workload) -
+CPU fused/unfused total 0.942x (gate met), NVPTX 1.029x
+(no win, transfer-bound), 0 oracle violations. IR-level
+body fusion deferred.
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).
 

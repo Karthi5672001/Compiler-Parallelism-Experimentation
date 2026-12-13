@@ -46,10 +46,12 @@ std::string arg_value(int argc, char** argv, const char* name,
 }
 
 struct Workload {
-    std::string kind;  // fp_uniform/fp_zipf/fp_cancel/int_cf/int_dup
+    std::string kind;  // fp_uniform/fp_zipf/fp_cancel/int_cf/int_dup/dual_fp
     std::vector<int> index;
     std::vector<float> deltas;       // FP workloads only
     std::vector<float> initial_f;    // FP workloads only
+    std::vector<float> deltas2;      // dual_fp second output
+    std::vector<float> initial_f2;   // dual_fp second output
     std::vector<std::uint64_t> initial_i;  // int workloads only
     long long span = 0;
 };
@@ -63,6 +65,35 @@ Workload make_workload(const std::string& kind, long long n,
         rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
         return static_cast<std::uint32_t>(rs >> 32);
     };
+    if (kind == "dual_fp") {
+        // Two FP outputs sharing one index stream (fusion target):
+        // A[idx]+=d1, B[idx]+=d2 per iteration.
+        w.span = span_arg > 0 ? span_arg : 8192;
+        w.index.resize(static_cast<std::size_t>(n));
+        w.deltas.resize(static_cast<std::size_t>(n));
+        w.deltas2.resize(static_cast<std::size_t>(n));
+        auto next_delta = [&]() {
+            const double e = static_cast<int>(nu32() % 13) - 6;
+            return static_cast<float>(
+                (nu32() & 1 ? -1.0 : 1.0) * std::pow(2.0, e) *
+                (0.5 + nu32() / 4294967296.0));
+        };
+        for (long long i = 0; i < n; ++i) {
+            w.index[static_cast<std::size_t>(i)] = static_cast<int>(
+                nu32() % static_cast<std::uint32_t>(w.span));
+            w.deltas[static_cast<std::size_t>(i)] = next_delta();
+            w.deltas2[static_cast<std::size_t>(i)] = next_delta();
+        }
+        w.initial_f.resize(static_cast<std::size_t>(w.span));
+        w.initial_f2.resize(static_cast<std::size_t>(w.span));
+        for (long long d = 0; d < w.span; ++d) {
+            w.initial_f[static_cast<std::size_t>(d)] = static_cast<float>(
+                (nu32() / 4294967296.0 - 0.5) * 2000.0);
+            w.initial_f2[static_cast<std::size_t>(d)] = static_cast<float>(
+                (nu32() / 4294967296.0 - 0.5) * 2000.0);
+        }
+        return w;
+    }
     if (kind == "fp_cancel") {
         w.span = 64;
         w.index.resize(static_cast<std::size_t>(n));
@@ -121,6 +152,7 @@ Workload make_workload(const std::string& kind, long long n,
 struct Baseline {
     double seq_ms = 0.0;
     std::vector<double> exact_f;          // FP double-double oracle
+    std::vector<double> exact_f2;         // dual_fp second output
     std::vector<std::uint64_t> exact_i;   // int exact oracle
     std::vector<double> scale_f;          // FP per-dest S = |x0|+sum|d|
     std::vector<long long> count_f;       // FP per-dest segment length
@@ -130,36 +162,61 @@ Baseline compute_baseline(const Workload& w, int work_scale) {
     Baseline b;
     const long long n = static_cast<long long>(w.index.size());
     if (!w.initial_f.empty()) {
-        std::vector<std::vector<float>> segs(
-            static_cast<std::size_t>(w.span));
-        for (long long i = 0; i < n; ++i) {
-            segs[static_cast<std::size_t>(w.index[static_cast<std::size_t>(i)])]
-                .push_back(w.deltas[static_cast<std::size_t>(i)]);
-        }
-        b.exact_f.resize(static_cast<std::size_t>(w.span));
-        b.scale_f.resize(static_cast<std::size_t>(w.span));
-        b.count_f.resize(static_cast<std::size_t>(w.span));
-        for (long long d = 0; d < w.span; ++d) {
-            const std::size_t dd = static_cast<std::size_t>(d);
-            double hi = w.initial_f[dd], lo = 0.0;
-            double S = std::fabs(hi);
-            for (float fv : segs[dd]) {
-                const double xv = fv;
-                S += std::fabs(xv);
-                const double t = hi + xv;
-                const double bb = t - hi;
-                lo += (hi - (t - bb)) + (xv - bb);
-                hi = t;
+        auto compute_exact = [&](const std::vector<float>& deltas,
+                                 const std::vector<float>& initial,
+                                 std::vector<double>& exact,
+                                 std::vector<double>* scale,
+                                 std::vector<long long>* count) {
+            std::vector<std::vector<float>> segs(
+                static_cast<std::size_t>(w.span));
+            for (long long i = 0; i < n; ++i) {
+                segs[static_cast<std::size_t>(
+                         w.index[static_cast<std::size_t>(i)])]
+                    .push_back(deltas[static_cast<std::size_t>(i)]);
             }
-            b.exact_f[dd] = hi + lo;
-            b.scale_f[dd] = S;
-            b.count_f[dd] = static_cast<long long>(segs[dd].size());
+            exact.resize(static_cast<std::size_t>(w.span));
+            if (scale) scale->resize(static_cast<std::size_t>(w.span));
+            if (count) count->resize(static_cast<std::size_t>(w.span));
+            for (long long d = 0; d < w.span; ++d) {
+                const std::size_t dd = static_cast<std::size_t>(d);
+                double hi = initial[dd], lo = 0.0;
+                double S = std::fabs(hi);
+                for (float fv : segs[dd]) {
+                    const double xv = fv;
+                    S += std::fabs(xv);
+                    const double t = hi + xv;
+                    const double bb = t - hi;
+                    lo += (hi - (t - bb)) + (xv - bb);
+                    hi = t;
+                }
+                exact[dd] = hi + lo;
+                if (scale) (*scale)[dd] = S;
+                if (count) (*count)[dd] =
+                    static_cast<long long>(segs[dd].size());
+            }
+        };
+        compute_exact(w.deltas, w.initial_f, b.exact_f, &b.scale_f,
+                      &b.count_f);
+        const bool dual = !w.initial_f2.empty();
+        if (dual) {
+            compute_exact(w.deltas2, w.initial_f2, b.exact_f2, nullptr,
+                          nullptr);
         }
         std::vector<float> A = w.initial_f;
+        std::vector<float> B = w.initial_f2;
         const auto t0 = std::chrono::steady_clock::now();
-        for (long long i = 0; i < n; ++i) {
-            A[static_cast<std::size_t>(w.index[static_cast<std::size_t>(i)])] +=
-                w.deltas[static_cast<std::size_t>(i)];
+        if (dual) {
+            for (long long i = 0; i < n; ++i) {
+                const std::size_t dest =
+                    static_cast<std::size_t>(w.index[static_cast<std::size_t>(i)]);
+                A[dest] += w.deltas[static_cast<std::size_t>(i)];
+                B[dest] += w.deltas2[static_cast<std::size_t>(i)];
+            }
+        } else {
+            for (long long i = 0; i < n; ++i) {
+                A[static_cast<std::size_t>(w.index[static_cast<std::size_t>(i)])] +=
+                    w.deltas[static_cast<std::size_t>(i)];
+            }
         }
         b.seq_ms = now_ms(t0);
     } else {
@@ -209,7 +266,8 @@ int main(int argc, char** argv) {
                      "--out O --workload KIND [--n N --span S --seed S]\n");
         return 2;
     }
-    const bool is_fp = kind.rfind("fp_", 0) == 0;
+    const bool is_dual = kind == "dual_fp";
+    const bool is_fp = is_dual || kind.rfind("fp_", 0) == 0;
     Workload w = make_workload(kind, n, span_arg, seed);
 
     SemanticRequirements base_req;
@@ -270,6 +328,7 @@ int main(int argc, char** argv) {
         SemanticRequirements req = base_req;
         std::string backend_pref = "cpu";
         std::string mode_hint = "auto";
+        bool fuse = false;
         bool clamped = false;
         bool bad_param = false;
         for (const json& tr : prop["transforms"]) {
@@ -349,6 +408,12 @@ int main(int argc, char** argv) {
                     invalid = "backend_bad_value";
                     break;
                 }
+            } else if (tk == "fuse") {
+                if (!closed_keys(tr, {"kind"})) {
+                    invalid = "fuse_unknown_key";
+                    break;
+                }
+                fuse = true;
             } else if (tk == "window") {
                 if (!closed_keys(tr, {"kind", "size"})) {
                     invalid = "window_unknown_key";
@@ -373,6 +438,7 @@ int main(int argc, char** argv) {
         verdict["clamped"] = clamped;
         verdict["backend"] = backend_pref;
         verdict["mode_hint"] = mode_hint;
+        verdict["fuse"] = fuse;
 
         if (is_fp &&
             req.reduction_semantics !=
@@ -391,9 +457,12 @@ int main(int argc, char** argv) {
         const CostModel model;
         const long long needed = w.span;
         Data dummy(static_cast<std::size_t>(needed), 0);
+        const auto t_pipe0 = std::chrono::steady_clock::now();
         V5RunResult pipe = run_v5_pipeline(
             req, w.index.data(), w.index.size(), dummy.data(), dummy.size(),
             gens, model);
+        const double pipeline_ms = now_ms(t_pipe0);
+        verdict["pipeline_ms"] = pipeline_ms;
         verdict["windows"] = static_cast<long long>(pipe.certs.size());
         if (pipe.rejected_region) {
             verdict["oracle_ok"] = false;
@@ -407,6 +476,169 @@ int main(int argc, char** argv) {
                 : mode_hint == "staged" ? ScheduleMode::NearMemoryStaged
                                         : ScheduleMode::Sequential;
             for (auto& s : pipe.schedules) s.mode = m;
+        }
+
+        if (is_dual) {
+            // Phase 3 fusion: two FP outputs share one index
+            // stream. Fused proposals share ONE pipeline pass
+            // (evidence/validation/scheduling) across both
+            // outputs; unfused proposals pay two pipelines.
+            // Per-output bounds are still simulated and certified
+            // separately by the executor preflight.
+            std::unique_ptr<FloatExecutionBackend> backend;
+            std::string why;
+            if (backend_pref == "cpu") {
+                backend = make_cpu_fp_backend();
+            } else if (backend_pref == "metal") {
+                backend = make_metal_fp_backend(why);
+            } else {
+                backend = make_nvptx_fp_backend(why);
+            }
+            if (!backend) {
+                verdict["oracle_ok"] = false;
+                emit("REFUTED_RUNTIME",
+                     "backend_unavailable:" + slug(why));
+                continue;
+            }
+            const bool fp64_ok_d = backend->supports_fp64_accum() &&
+                                   !req.fp_deterministic_cross_device;
+            const bool p4_ok_d = backend->supports_fp_partial4() &&
+                                 !req.fp_deterministic_cross_device;
+            const bool tree_ok_d = backend->supports_fp_tree();
+            const bool certified_d = req.fp_error_tolerance_rel > 0.0 ||
+                                     req.fp_error_tolerance_abs_ulps > 0.0;
+            if (!certified_d) {
+                verdict["oracle_ok"] = false;
+                emit("REFUTED_RUNTIME",
+                     "legacy_tree_ignores_caller_deltas");
+                continue;
+            }
+            std::vector<Certificate> certs_b;
+            std::vector<ScheduleDecision> schedules_b = pipe.schedules;
+            double pipeline_total_ms = pipeline_ms;
+            if (fuse) {
+                for (std::size_t i = 0; i < pipe.certs.size(); ++i) {
+                    certs_b.push_back(evaluate_window(
+                        req, w.index.data(), w.index.size(),
+                        static_cast<std::size_t>(needed), static_cast<int>(i),
+                        pipe.certs[i].window_begin, pipe.certs[i].window_end,
+                        gens));
+                }
+            } else {
+                const auto tp0 = std::chrono::steady_clock::now();
+                V5RunResult pipe_b = run_v5_pipeline(
+                    req, w.index.data(), w.index.size(), dummy.data(),
+                    dummy.size(), gens, model);
+                pipeline_total_ms += now_ms(tp0);
+                if (pipe_b.rejected_region) {
+                    verdict["oracle_ok"] = false;
+                    emit("REFUTED_RUNTIME", "region_rejected_b");
+                    continue;
+                }
+                certs_b = pipe_b.certs;
+                schedules_b = pipe_b.schedules;
+                if (mode_hint != "auto") {
+                    const ScheduleMode m =
+                        mode_hint == "cf"
+                            ? ScheduleMode::ConflictFreeParallel
+                        : mode_hint == "atomic" ? ScheduleMode::AtomicParallel
+                        : mode_hint == "staged"
+                            ? ScheduleMode::NearMemoryStaged
+                            : ScheduleMode::Sequential;
+                    for (auto& s : schedules_b) s.mode = m;
+                }
+            }
+            auto simulate = [&](const std::vector<float>& deltas_ref,
+                                const std::vector<float>& init,
+                                const std::vector<Certificate>& certs,
+                                std::vector<double>& bound_sum,
+                                std::vector<double>& credits,
+                                std::string& fail_tok) {
+                std::vector<float> sim = init;
+                for (const auto& c : certs) {
+                    FpSegmentPlan plan;
+                    std::string pw;
+                    if (!build_fp_segment_plan(
+                            req, w.index, &deltas_ref, sim, c.window_begin,
+                            c.window_end, fp64_ok_d, plan, pw, p4_ok_d,
+                            tree_ok_d,
+                            req.fp_error_stream_budget ? &credits : nullptr)) {
+                        fail_tok = slug(pw);
+                        return false;
+                    }
+                    for (std::size_t s = 0; s < plan.seg_dest.size(); ++s) {
+                        bound_sum[static_cast<std::size_t>(plan.seg_dest[s])] +=
+                            plan.seg_bound_abs[s];
+                    }
+                    std::string sw;
+                    if (!fp_apply_segment_plan(plan, &deltas_ref,
+                                               c.window_begin, sim.data(),
+                                               req.work_scale, sw)) {
+                        fail_tok = "apply:" + slug(sw);
+                        return false;
+                    }
+                }
+                return true;
+            };
+            std::vector<double> bound_a(static_cast<std::size_t>(needed), 0.0);
+            std::vector<double> bound_b(static_cast<std::size_t>(needed), 0.0);
+            std::vector<double> cred_a(static_cast<std::size_t>(needed), 0.0);
+            std::vector<double> cred_b(static_cast<std::size_t>(needed), 0.0);
+            std::string fail_tok;
+            if (!simulate(w.deltas, w.initial_f, pipe.certs, bound_a, cred_a,
+                          fail_tok) ||
+                !simulate(w.deltas2, w.initial_f2, certs_b, bound_b, cred_b,
+                          fail_tok)) {
+                verdict["oracle_ok"] = false;
+                emit("REFUTED_RUNTIME", "plan:" + fail_tok);
+                continue;
+            }
+            std::vector<float> A = w.initial_f, B = w.initial_f2;
+            LeaseManager leases_a, leases_b;
+            bool started_a = false, started_b = false;
+            std::vector<double> exec_ca(static_cast<std::size_t>(needed), 0.0);
+            std::vector<double> exec_cb(static_cast<std::size_t>(needed), 0.0);
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok_a = execute_region_fp(
+                req, w.index, A, pipe.certs, pipe.schedules, leases_a, gens,
+                started_a, backend.get(), true, &w.deltas,
+                req.fp_error_stream_budget ? &exec_ca : nullptr);
+            const bool ok_b =
+                ok_a && execute_region_fp(
+                            req, w.index, B, certs_b, schedules_b, leases_b,
+                            gens, started_b, backend.get(), true, &w.deltas2,
+                            req.fp_error_stream_budget ? &exec_cb : nullptr);
+            const double ms_exec = now_ms(t0);
+            const double total_ms = pipeline_total_ms + ms_exec;
+            verdict["ms"] = total_ms;
+            verdict["pipeline_ms_total"] = pipeline_total_ms;
+            verdict["seq_ms"] = base.seq_ms;
+            verdict["speedup"] = total_ms > 0 ? base.seq_ms / total_ms : 0.0;
+            if (!ok_a || !ok_b || !started_a || !started_b) {
+                verdict["oracle_ok"] = false;
+                emit("REFUTED_RUNTIME", "executor_failed");
+                continue;
+            }
+            long long bad = 0;
+            for (long long d = 0; d < needed; ++d) {
+                const std::size_t dd = static_cast<std::size_t>(d);
+                const double ea =
+                    std::fabs(static_cast<double>(A[dd]) - base.exact_f[dd]);
+                const double eb = std::fabs(static_cast<double>(B[dd]) -
+                                            base.exact_f2[dd]);
+                if (!(ea <= bound_a[dd] * (1.0 + 1e-9) + 1e-300)) ++bad;
+                if (!(eb <= bound_b[dd] * (1.0 + 1e-9) + 1e-300)) ++bad;
+            }
+            verdict["oracle_ok"] = bad == 0;
+            if (bad != 0) {
+                oracle_violations += bad;
+                emit("ORACLE_VIOLATION", std::to_string(bad) + "_dests");
+                continue;
+            }
+            const bool profitable = base.seq_ms / total_ms >= 0.95;
+            verdict["profitable"] = profitable;
+            emit("ACCEPTED", profitable ? "ok" : "legal_unprofitable");
+            continue;
         }
 
         if (is_fp) {

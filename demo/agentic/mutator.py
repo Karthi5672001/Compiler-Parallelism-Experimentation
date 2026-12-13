@@ -90,13 +90,50 @@ def int_proposals():
     return out
 
 
+def dual_proposals():
+    out = []
+    out.append(base([{"kind": "parallelise", "mode": "auto"}], "legacy (refuted)"))
+    out.append(base([
+        {"kind": "fp_plan", "rel_tol": 1e-4, "abs_ulps": 4.0},
+    ], "unfused cpu"))
+    out.append(base([
+        {"kind": "fp_plan", "rel_tol": 1e-4, "abs_ulps": 4.0},
+        {"kind": "fuse"},
+    ], "fused cpu (one pipeline)"))
+    out.append(base([
+        {"kind": "fp_plan", "rel_tol": 1e-4, "abs_ulps": 4.0,
+         "stream_budget": True},
+        {"kind": "fuse"},
+    ], "fused cpu + stream"))
+    out.append(base([
+        {"kind": "fp_plan", "rel_tol": 1e-4, "abs_ulps": 4.0},
+        {"kind": "backend", "prefer": "nvptx"},
+    ], "unfused nvptx"))
+    out.append(base([
+        {"kind": "fp_plan", "rel_tol": 1e-4, "abs_ulps": 4.0},
+        {"kind": "fuse"},
+        {"kind": "backend", "prefer": "nvptx"},
+    ], "fused nvptx"))
+    out.append(base([
+        {"kind": "fp_plan", "rel_tol": 1e-12, "abs_ulps": 4.0},
+        {"kind": "fuse"},
+    ], "adversarial: fused unmeetable tolerance"))
+    return out
+
+
 def main():
-    workloads = ["fp_uniform", "fp_zipf", "fp_cancel", "int_cf", "int_dup"]
+    workloads = ["fp_uniform", "fp_zipf", "fp_cancel", "int_cf", "int_dup",
+                 "dual_fp"]
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "/tmp/agentic"
     import os
     os.makedirs(out_dir, exist_ok=True)
     for wl in workloads:
-        props = fp_proposals() if wl.startswith("fp_") else int_proposals()
+        if wl == "dual_fp":
+            props = dual_proposals()
+        elif wl.startswith("fp_"):
+            props = fp_proposals()
+        else:
+            props = int_proposals()
         path = os.path.join(out_dir, f"{wl}.json")
         with open(path, "w") as fh:
             json.dump(props, fh, indent=1)

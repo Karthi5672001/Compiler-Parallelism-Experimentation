@@ -964,6 +964,17 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   certified-legal), 0 oracle violations throughout.
   Next: Phase 3 gated-clone transforms (fusion first) or
   external-LLM benchmarking under the same protocol.
+- Plan P Phase 3 (2026-12-13, scoped): executor-level fusion
+  behind the verifier. New `dual_fp` harness workload + `fuse`
+  proposal kind: fused proposals share one pipeline/evidence
+  pass across two outputs (second certs via evaluate_window,
+  per-output bounds simulated/certified separately); unfused
+  pays two pipelines. CPU fused total 41.71ms vs unfused
+  44.28ms (0.942x, gate met); NVPTX fused 1.029x (no win,
+  transfer-bound). 0 oracle violations. IR-level body fusion
+  deferred (executor fusion captures the evidence saving).
+  Remaining Plan P: Phase 4 cost-aware acceptance +
+  generalisation split, external-LLM benchmarking.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

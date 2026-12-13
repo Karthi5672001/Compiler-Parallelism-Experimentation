@@ -118,3 +118,32 @@ verdicts (`llm_proposals.py`), judged by the same verifier:
 Single-session smoke only — not a benchmark. External-model
 comparison (frontier vs flash-class vs open-weights) under
 the identical protocol is future work.
+
+## Phase 3 results: fused dual-output execution (2026-12-13)
+
+New `dual_fp` workload (two FP outputs, one shared index
+stream) and `fuse` proposal kind (`run_phase3.sh`). Fused =
+one pipeline/evidence pass shared by both outputs (second
+output's certs via `evaluate_window`), per-output bounds
+simulated and certified separately; unfused = two full
+pipelines + two executions. Totals include pipeline time.
+7 proposals, **0 oracle violations**:
+
+| proposal | total ms | vs unfused |
+|---|---:|---:|
+| unfused cpu | 44.28 | 1.000 |
+| fused cpu | 41.71 | **0.942** |
+| unfused nvptx | 12861.9 | 1.000 |
+| fused nvptx | 13233.8 | 1.029 |
+
+Phase 3 gate (a clone-transform family with measured wins
+under the verifier): **met on CPU** (one pipeline pass saved;
+~6% at this scale where execution dominates), not on NVPTX
+(transfer-bound; fusion does not amortise managed-memory
+migration). Note: the "adversarial" tol=1e-12+fuse proposal
+was *accepted* — correctly: with abs_ulps=4 the allowance
+is dominated by the ulp term and Fp64Accum certifies it
+(oracle-verified). The mutator's expectation was wrong, not
+the verifier. IR-level body fusion (pass-constructed clones)
+remains future work; executor-level fusion captures the
+evidence/traversal saving measured here.
