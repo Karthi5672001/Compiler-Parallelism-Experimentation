@@ -66,7 +66,12 @@ and GPU (memcmp-verified in `test_fp_plan_nvptx`).
 10⁻³/10⁻⁴/10⁻⁵ across uniform and zipf patterns; randomised
 soundness harness: 100,000 configs, 0 violations
 (`PERFORMANCE_ANALYSIS.md` §2). The alternative landscape has
-no other certified-fast point.
+no other certified-fast point. Multi-window streams can also
+*bank* unused tolerance as per-destination credit
+(`fp_error_stream_budget`, `--fp-stream`): at W=65536, tol
+10⁻⁴, promotion falls 10.68%→5.56% (zipf) and 2.41%→0.25%
+(uniform) with 0 violations — cumulative per-element error
+stays within cumulative allowance by construction.
 
 ## R3. Data-dependent indirect updates (PIC deposition, sparse assembly)
 

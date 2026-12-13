@@ -118,6 +118,11 @@ struct SemanticRequirements {
     double fp_error_tolerance_rel = 0.0;
     double fp_error_tolerance_abs_ulps = 0.0;
     bool fp_deterministic_cross_device = false;
+    // Plan D stream budget: when true, unused per-window error
+    // budget carries over as per-destination credit (see
+    // build_fp_segment_plan). Per-destination, so each element's
+    // cumulative bound stays within its cumulative allowance.
+    bool fp_error_stream_budget = false;
 
     // Plan B (DISTANCE): wavefront request. width>0 = 2-D flattened
     // anti-diagonal levels (row=i/width, col=i%width); width==0 =
@@ -1100,7 +1105,8 @@ bool execute_region_fp(const SemanticRequirements& req,
                        bool& application_work_started,
                        FloatExecutionBackend* backend,
                        bool expire_after_use = true,
-                       const std::vector<float>* deltas = nullptr);
+                       const std::vector<float>* deltas = nullptr,
+                       std::vector<double>* fp_budget_credits = nullptr);
 std::string fp_mode_summary_of(const FpSegmentPlan& plan);
 
 // Automation A0 dispatcher (src/dispatcher.cpp): leased execution
@@ -1153,7 +1159,8 @@ bool validate_fp_certification(const Certificate& cert,
                                const FpSegmentPlan& plan,
                                std::string& why,
                                bool partial4_supported = true,
-                               bool tree_supported = true);
+                               bool tree_supported = true,
+                               const std::vector<double>* budget_credits_in = nullptr);
 
 // Plan B Phase 1: level of a global iteration index.
 // width>0: (i/width + i%width); width==0: blocked 1-D chunks of
@@ -1227,7 +1234,8 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                            bool fp64_supported,
                            FpSegmentPlan& plan, std::string& why,
                            bool partial4_supported = true,
-                           bool tree_supported = true);
+                           bool tree_supported = true,
+                           std::vector<double>* budget_credits = nullptr);
 
 // V7.0: mechanism-choice accounting for accelerator dispatch. The
 // executor increments this when an accelerator slot (conflict_free /
@@ -1631,6 +1639,8 @@ int run_memory_classes(const std::string& contract_filename, long long N);
 int run_ard_reduce(long long N);
 int run_density(long long N);
 int run_fp_certified(const std::string& contract_filename, long long N);
+int run_fp_stream(const std::string& contract_filename, long long N,
+                  long long window_iters);
 int run_write_coverage(const std::string& contract_filename, long long N);
 
 // V5.13 experiments.
