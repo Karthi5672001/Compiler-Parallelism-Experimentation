@@ -272,6 +272,10 @@ DecisionAccounting account_decisions(
                 ++acc.near_memory_windows;
                 acc.near_memory_iterations += iters;
                 break;
+            case ScheduleMode::WavefrontParallel:
+                ++acc.wavefront_windows;
+                acc.wavefront_iterations += iters;
+                break;
             case ScheduleMode::Sequential:
                 ++acc.sequential_windows;
                 acc.sequential_iterations += iters;

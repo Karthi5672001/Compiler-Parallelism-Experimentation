@@ -7,6 +7,7 @@ const char* schedule_mode_name(ScheduleMode mode) {
         case ScheduleMode::ConflictFreeParallel: return "conflict_free_parallel";
         case ScheduleMode::AtomicParallel: return "atomic_parallel";
         case ScheduleMode::NearMemoryStaged: return "near_memory_staged";
+        case ScheduleMode::WavefrontParallel: return "wavefront_parallel";
         case ScheduleMode::Sequential: return "sequential";
     }
     return "sequential";
@@ -19,6 +20,7 @@ const char* permission_name(Permission permission) {
         case Permission::AtomicReduction: return "atomic_reduction";
         case Permission::ReproducibleReduction: return "reproducible_reduction";
         case Permission::ConflictFreeParallel: return "conflict_free";
+        case Permission::WavefrontParallel: return "wavefront";
     }
     return "none";
 }

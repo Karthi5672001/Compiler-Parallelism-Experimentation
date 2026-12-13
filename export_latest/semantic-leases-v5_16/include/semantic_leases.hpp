@@ -1373,11 +1373,13 @@ struct DecisionAccounting {
     long long conflict_free_windows = 0;
     long long atomic_windows = 0;
     long long near_memory_windows = 0;
+    long long wavefront_windows = 0;
     long long sequential_windows = 0;
     long long unsafe_windows = 0;
     long long conflict_free_iterations = 0;
     long long atomic_iterations = 0;
     long long near_memory_iterations = 0;
+    long long wavefront_iterations = 0;
     long long sequential_iterations = 0;
     long long unsafe_iterations = 0;
 };

@@ -178,6 +178,11 @@ PlanCheckReport check_plan_implementation() {
                                             Permission::AtomicReduction;
                                         plan.component_id = 1;
                                         break;
+                                    case ScheduleMode::WavefrontParallel:
+                                        plan.permission =
+                                            Permission::WavefrontParallel;
+                                        plan.component_id = 0;
+                                        break;
                                     case ScheduleMode::Sequential:
                                         plan.permission =
                                             Permission::SequentialConventional;

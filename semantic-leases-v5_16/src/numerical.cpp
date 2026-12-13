@@ -261,6 +261,7 @@ int run_numerical_modes(const std::string& contract_filename,
             case Permission::AtomicReduction: return "AtomicReduction";
             case Permission::ReproducibleReduction: return "ReproducibleReduction";
             case Permission::ConflictFreeParallel: return "ConflictFreeParallel";
+            case Permission::WavefrontParallel: return "WavefrontParallel";
         }
         return "None";
     };
