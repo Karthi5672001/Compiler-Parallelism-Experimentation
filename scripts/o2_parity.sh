@@ -35,7 +35,18 @@ except Exception: print(0)
 
 both=0; o0only=0; o2only=0; neither=0; total=0
 itotal=0; iemitted=0
-for src in "$ROOT"/compiler/tests/positive/*.cpp; do
+# Repo layout is compiler/tests/positive; the export bundle renames
+# compiler/ to llvm/ (llvm/tests/positive). Support both so the
+# script also works inside a MacTestBundle-style export tree.
+POS_DIR=""
+for cand in "$ROOT/compiler/tests/positive" "$ROOT/llvm/tests/positive"; do
+  if [[ -d "$cand" ]]; then POS_DIR="$cand"; break; fi
+done
+if [[ -z "$POS_DIR" ]]; then
+  echo "FAIL: positive corpus not found (looked in compiler/tests/positive and llvm/tests/positive)"
+  exit 1
+fi
+for src in "$POS_DIR"/*.cpp; do
   name=$(basename "$src" .cpp)
   total=$((total+1))
   case "$name" in wavefront_*) ;; *) itotal=$((itotal+1));; esac
