@@ -1383,14 +1383,11 @@ bool waveDecompose(llvm::Value *v, llvm::Value *ivo, llvm::Value *ivi,
                          allo, alli);
   }
   if (bin->getOpcode() == llvm::Instruction::Or) {
-    bool disjoint = false;
-#if LLVM_VERSION_MAJOR >= 20
-    disjoint = bin->isDisjoint();
-#else
+    // PossiblyDisjointInst::isDisjoint() exists on LLVM 18, 20
+    // and 23 (verified in headers); BinaryOperator has no
+    // isDisjoint() member on any of them.
     auto *pd = llvm::dyn_cast<llvm::PossiblyDisjointInst>(bin);
-    disjoint = pd && pd->isDisjoint();
-#endif
-    if (!disjoint) return false;
+    if (!pd || !pd->isDisjoint()) return false;
     return waveDecompose(bin->getOperand(0), ivo, ivi, scale, a, b, c, depth + 1, allo, alli) &&
            waveDecompose(bin->getOperand(1), ivo, ivi, scale, a, b, c, depth + 1, allo, alli);
   }
