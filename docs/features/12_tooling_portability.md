@@ -11,7 +11,7 @@
 - **Builds**: Makefile + CMake + presets; toolchain discovery
   (Homebrew LLVM/libomp on macOS, system LLVM on Linux), Metal
   stub on non-Apple, bash test scripts.
-- **Windows**: WSL2 is the supported path (`WINDOWS.md`,
+- **Windows**: WSL2 is the supported path (`docs/WINDOWS.md`,
   `scripts/windows/setup_wsl2.ps1`); native MSVC/PE unsupported
   by design. Linux build verified in ARM64 Ubuntu VM
   (`scripts/verify_linux_vm.sh`); native x86_64 run not claimed.
@@ -27,6 +27,6 @@ default executor reference-free of Apple frameworks.
 
 ## PC bundle
 `pc_transfer/` (built 2026-12-12) carries this tree to the
-Windows machine; `pc_transfer/MANIFEST.md` + `AGENT_MESSAGE.md`
+Windows machine; `pc_transfer/MANIFEST.md` + `docs/AGENT_MESSAGE.md`
 list contents and the PC-only NVPTX files that must be
 preserved from the Windows tree.

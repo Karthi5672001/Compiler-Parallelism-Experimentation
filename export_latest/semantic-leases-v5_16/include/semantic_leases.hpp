@@ -1098,7 +1098,7 @@ std::string metal_backend_description();
 // One sort builds segments; per segment the cheapest mode whose
 // proven bound meets the contract tolerance is chosen. Bounds are
 // standard-model (Higham gamma) engineering bounds, empirically
-// validated; see THEORY_B_D.md Part II. Certified execution
+// validated; see docs/THEORY_B_D.md Part II. Certified execution
 // (executor + backends) is Plan D Phase 2-4.
 enum class FpMode { Sequential, Tree, Partial4, Neumaier, Fp64Accum };
 

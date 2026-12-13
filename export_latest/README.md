@@ -34,7 +34,7 @@ At runtime, a bounded evaluator inspects each window without performing applicat
 - `compiler/` — the LLVM pass and its positive/negative test suite. In the
   exported archive this directory is named `llvm/`; the build and test
   scripts detect either layout.
-- `TECHNICAL_REPORT.md` and `README_semantic_leases.md` — detailed methodology, results and per-version design notes.
+- `docs/TECHNICAL_REPORT.md` and `README_semantic_leases.md` — detailed methodology, results and per-version design notes.
 - `v5_6_*.txt`, `v5_6_span_sweep.csv`, `v5_7_validation_profile.txt`, `v5_8_validation_profile.txt`, `v5_8_estimator_holdout.txt`, `v5_8_benchmark.csv`, `v5_8_conflict_sweep.csv`, `v5_9_validation_profile.txt`, `v5_9_estimator_holdout.txt`, `v5_9_lease_reuse.txt`, `v5_9_benchmark.csv`, `v5_9_span_sweep.csv`, `cost_model_fitted.json` — saved experimental outputs.
 
 ## Focus-6 additions (post-Stage-17, 2026-12-12)
@@ -45,14 +45,14 @@ The artefact has since gained a **certv3 substrate**: certificates additionally 
 - **DISTANCE (Plan B)** — runtime-verified dependence-distance contracts for loop-carried loops. New `WavefrontParallel` permission (rank-guarded in plan verification), `evaluate_wavefront_window` evidence, leased level-ordered execution, and an LLVM recognizer for constant-width stencil nests and 1-D constant-distance recurrences (`wavefront_direct` regions; a (1,-1)-dependence corpus case is correctly refused). Measured in-tree: tiled wavefront DP 2.13x sequential at 4096^2, bitwise-correct (`--wavefront N`).
 - **Certified Write Streams (Plan N)** — coverage-proved windows record modelled read-for-ownership bytes elided (`--write-coverage N contract.json`; 100% modelled elision on current generators).
 
-A separate ML experiment branch (`semantic-leases-ml/`, shadow mode only) explored learned fact prediction under the same verification invariant; its pre-registered gate failed on fact recall (dispatch ranking passed) and it was **not merged** — see `ml-work/RESULTS.md`. A PC transfer bundle (`pc_transfer/`, with `MANIFEST`/`AGENT_MESSAGE` notes) carries this tree to the Windows/WSL2 machine; NVPTX work remains PC-only. Full measured results for this state are in `RESULTS_2026-12-12.md`.
+A separate ML experiment branch (`semantic-leases-ml/`, shadow mode only) explored learned fact prediction under the same verification invariant; its pre-registered gate failed on fact recall (dispatch ranking passed) and it was **not merged** — see `ml-work/RESULTS.md`. A PC transfer bundle (`pc_transfer/`, with `MANIFEST`/`AGENT_MESSAGE` notes) carries this tree to the Windows/WSL2 machine; NVPTX work remains PC-only. Full measured results for this state are in `docs/RESULTS_2026-12-12.md`.
 
 ## Performance (measured)
 
 Numbers are per platform and method; correctness is asserted
 before timing in every mode (a faster wrong answer is recorded
 as a failure, not a result). Full Mac-side methodology and raw
-outputs: `PERFORMANCE_ANALYSIS.md` and `RESULTS_2026-12-12.md`.
+outputs: `docs/PERFORMANCE_ANALYSIS.md` and `docs/RESULTS_2026-12-12.md`.
 
 | Workload | Apple M4 (macOS) | x86_64 (these runs) |
 |---|---|---|
@@ -84,7 +84,7 @@ The near-memory component is a software model rather than hardware; revocation i
 
 ## Reproduction
 
-Build instructions, CLI modes (`--benchmark`, `--conflict-sweep`, `--estimator-holdout`, `--span-sweep`, `--validation-profile`, `--adversarial-tests`, `--stage5-tests`, `--executor-tests`, `--metal-tests`, `--metal`, `--region N`, `--wavefront N`, `--fp-certified N contract`, `--write-coverage N contract`, `--nvptx-tests`, `--nvptx-sweep`, `--nvptx`, `--nvptx-force`) and LLVM test-suite commands are given in `README.md` and `TECHNICAL_REPORT.md`. The LLVM plugin is built with `scripts/build_llvm_plugin.sh`; the script and the test/CMake/Makefile paths accept both the `compiler/` and `llvm/` layouts.
+Build instructions, CLI modes (`--benchmark`, `--conflict-sweep`, `--estimator-holdout`, `--span-sweep`, `--validation-profile`, `--adversarial-tests`, `--stage5-tests`, `--executor-tests`, `--metal-tests`, `--metal`, `--region N`, `--wavefront N`, `--fp-certified N contract`, `--write-coverage N contract`, `--nvptx-tests`, `--nvptx-sweep`, `--nvptx`, `--nvptx-force`) and LLVM test-suite commands are given in `README.md` and `docs/TECHNICAL_REPORT.md`. The LLVM plugin is built with `scripts/build_llvm_plugin.sh`; the script and the test/CMake/Makefile paths accept both the `compiler/` and `llvm/` layouts.
 
 ## Platform support
 
@@ -101,6 +101,6 @@ on the M4 (`scripts/verify_linux_vm.sh`: plugin, runtime, executor,
 Stage 5 and gate all pass under LLVM 18; Metal SKIPs via the stub).
 Native x86_64 PC hardware and MSVC/PE remain unrun (MSVC unsupported
 by design; use WSL2). Windows setup and continuing-development
-instructions are in `WINDOWS.md` (WSL2 path verified via the Linux
+instructions are in `docs/WINDOWS.md` (WSL2 path verified via the Linux
 VM; native Windows experimental).
 

@@ -26,7 +26,7 @@ read-for-ownership bytes elided (`coverage_saved_bytes`), and
 ## Measured
 100% modelled elision on current generators (unique/mixed/
 compact/wide at N=1M). Sparse-span corpora (where coverage
-should drop) still owed — recorded in FOCUS_SIX.md.
+should drop) still owed — recorded in docs/FOCUS_SIX.md.
 
 ## Limitations
 Write-allocate elision itself needs cache support (gem5/hardware

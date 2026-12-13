@@ -1,7 +1,7 @@
 # Plan C — STREAMPAIR: Verified-Pairing Software Prefetch Pipelining (CPU)
 
 Standalone plan (work from this file alone). Benefit evidence:
-`INTEGRATION_PLANS.md` §0.3/§7. Devices: **ARM64 CPU ✓ small
+`docs/INTEGRATION_PLANS.md` §0.3/§7. Devices: **ARM64 CPU ✓ small
 measured · x86-64 CPU ◐ expected · GPUs ✗ measured — CPU-only.**
 
 ---

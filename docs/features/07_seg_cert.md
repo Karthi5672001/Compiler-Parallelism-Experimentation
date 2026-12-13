@@ -29,7 +29,7 @@ Unmeetable tolerances fail closed before any lease.
   Neumaier bound carries a ×2 safety factor (published FPAN
   bounds have been wrong before) and is validated by a
   randomized harness vs a double-double oracle (400 configs,
-  0 violations; campaign target 10^5 in TEST_SUITE_PLAN.md).
+  0 violations; campaign target 10^5 in docs/TEST_SUITE_PLAN.md).
 
 ## Measured
 `--fp-certified` N=1M: adaptive ≈2.5 ms vs legacy submit ≈69 ms

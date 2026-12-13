@@ -1,7 +1,7 @@
 # Plan A — GUARD: In-Band Guard-Embedded Loop Versioning
 
 Standalone plan (work from this file alone). Companion analysis:
-`INTEGRATION_PLANS.md` §0.1 (benefit), §7 (device matrix).
+`docs/INTEGRATION_PLANS.md` §0.1 (benefit), §7 (device matrix).
 Devices: **ARM64 CPU ◐ small · x86-64 CPU ◐ expected larger ·
 GPUs host-side only.**
 

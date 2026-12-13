@@ -56,7 +56,7 @@ class SemanticLeases < Formula
     <<~EOS
       The driver needs the LLVM plugin built by this formula; it is
       installed under #{opt_libexec}/llvm. Contract signing is
-      opt-in via SEMANTIC_LEASES_CONTRACT_KEY (see COMPILER_ABI.md).
+      opt-in via SEMANTIC_LEASES_CONTRACT_KEY (see docs/COMPILER_ABI.md).
       Metal execution requires an Apple Silicon Mac; other backends
       (CPU, near-memory model) work everywhere.
     EOS

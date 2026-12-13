@@ -85,7 +85,7 @@ if ($distros -match "Ubuntu") {
 }
 
 Write-Host ""
-Write-Host "Next steps inside Ubuntu (see WINDOWS.md in the archive root):"
+Write-Host "Next steps inside Ubuntu (see docs/WINDOWS.md in the archive root):"
 Write-Host "  sudo apt update"
 Write-Host "  sudo apt install -y clang llvm llvm-dev libomp-dev nlohmann-json3-dev make cmake ninja-build python3 git curl file unzip gdb libmlir-18-dev mlir-18-tools"
 Write-Host "  mkdir -p ~/work && cd ~/work && unzip <path-to>/export_latest.zip && cd export_latest"

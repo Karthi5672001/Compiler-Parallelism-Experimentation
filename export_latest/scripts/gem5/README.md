@@ -5,7 +5,7 @@ note records the concrete plan so the work can start without
 re-deriving it. The near-memory component is currently a CPU software
 model plus real Metal/NVPTX staged adapters; gem5 remains the
 roadmap's hardware-evaluation stage for the *modelled* device
-(`HANDOFF.md` "Remaining/future work").
+(`docs/HANDOFF.md` "Remaining/future work").
 
 ## Two candidate routes
 
@@ -51,7 +51,7 @@ roadmap's hardware-evaluation stage for the *modelled* device
    oracle for the replayed streams (the SimObjectmerge must be
    functionally exact for integer-modular addition); timing output
    compared shape-by-shape against CPU staged model and NVPTX
-   staged measurements already in `HANDOFF.md`.
+   staged measurements already in `docs/HANDOFF.md`.
 5. Sweep: span width x iteration count x staging capacity,
    reporting cycles/iteration and the dense/sparse crossover;
    compare the crossover with `use_dense_staging`'s rule

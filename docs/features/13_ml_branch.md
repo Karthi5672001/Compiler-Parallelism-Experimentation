@@ -19,7 +19,7 @@ byte-identical (verified: `make gate` green on the branch).
   prior 0.618 — PASS.
 - Fact recall: 0.750 vs required 0.95 — FAIL (stride fold 0.0;
   evenly-spaced sampling destroys adjacency structure —
-  diagnosed in `THEORY_ML_VERIFICATION.md` §5 with simulation).
+  diagnosed in `docs/THEORY_ML_VERIFICATION.md` §5 with simulation).
 
 Decision: stopped at shadow stage per plan; mainline untouched.
 Next step if revisited: feature v3 (adjacent-64 sample +

@@ -7,7 +7,7 @@
 //
 //   allowed_abs = rel_tol * |exact| + abs_ulps * u32 * S
 //
-// Bounds (standard model, THEORY_B_D.md Part II):
+// Bounds (standard model, docs/THEORY_B_D.md Part II):
 //   Sequential : gamma_n(u32) * S
 //   Tree       : gamma_{ceil(log2 n)+1}(u32) * S
 //   Partial4   : gamma_{ceil(n/4)+2}(u32) * S

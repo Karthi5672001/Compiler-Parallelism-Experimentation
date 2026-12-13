@@ -1,7 +1,7 @@
 # Plan B — DISTANCE: Runtime-Verified Dependence-Distance Contracts
 
 Standalone plan (work from this file alone). Benefit evidence:
-`INTEGRATION_PLANS.md` §0.2/§7. Devices: **ARM64 CPU ✓ measured ·
+`docs/INTEGRATION_PLANS.md` §0.2/§7. Devices: **ARM64 CPU ✓ measured ·
 x86-64 CPU ◐ expected · Apple GPU ✗ as-is · discrete GPU ?**.
 
 ---

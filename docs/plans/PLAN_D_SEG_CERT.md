@@ -1,10 +1,10 @@
 # Plan D — SEG-CERT: Error-Certified Deterministic Scattered FP Reduction
 
 Standalone plan (work from this file alone). Full original:
-`SEG_CERT_PROPOSAL.md` — this file is the updated, condensed
+`docs/SEG_CERT_PROPOSAL.md` — this file is the updated, condensed
 executable version incorporating measured mode costs and the
 Metal fp64 impossibility. Benefit evidence:
-`INTEGRATION_PLANS.md` §0.4/§7. Devices: **ARM64 CPU ✓ ·
+`docs/INTEGRATION_PLANS.md` §0.4/§7. Devices: **ARM64 CPU ✓ ·
 x86-64 CPU ◐ expected · Apple GPU ◐ (no fp64) · discrete GPU ◐**.
 
 ---

@@ -3,9 +3,9 @@
 Standalone implementation plan for the radical proposal:
 **the binary's primary content is constraints; machine code is
 one advisory linearization.** Work from this file alone.
-Companions: `SEMANTIC_HINTS_SURVEY.md` §9 (loss taxonomy),
-`INTEGRATION_PLANS.md` (measured terms reused in §7),
-`THEORY_B_D.md` (level-schedule proofs), `PLAN_G_LIVING_BINARY.md`
+Companions: `docs/SEMANTIC_HINTS_SURVEY.md` §9 (loss taxonomy),
+`docs/INTEGRATION_PLANS.md` (measured terms reused in §7),
+`docs/THEORY_B_D.md` (level-schedule proofs), `PLAN_G_LIVING_BINARY.md`
 (persistence layer this plan plugs into).
 
 ---

@@ -20,7 +20,7 @@ Budget exhaustion yields `Unknown`, never a false disproof.
 - **Fused single scan.** Every extra pass over the index stream
   costs as much as the checks it saves; the inspector therefore
   computes all statistics in one sweep (the substrate decision
-  of FOCUS_SIX.md).
+  of docs/FOCUS_SIX.md).
 - **Sampled evidence never proves.** A clean sample stays
   `Unknown` (only weaker permissions); a duplicate in-sample is
   a sound disproof. This asymmetry is the whole point of

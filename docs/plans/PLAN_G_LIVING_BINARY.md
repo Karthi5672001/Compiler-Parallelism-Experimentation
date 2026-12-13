@@ -5,10 +5,10 @@ infrastructure, not a pattern): the binary carries a signed
 semantic manifest and embedded IR, is lowered/specialised
 deferredly at first use under measured facts, and accumulates
 verified specialisations across runs in a signed cache.
-Companions: `SEMANTIC_HINTS_SURVEY.md` (§9 loss taxonomy),
+Companions: `docs/SEMANTIC_HINTS_SURVEY.md` (§9 loss taxonomy),
 `PLAN_F_DEFER.md` (hot-region precursor — this plan generalises
 it from regions to the whole program and adds persistence),
-`INTEGRATION_PLANS.md` (benefit measurements reused below).
+`docs/INTEGRATION_PLANS.md` (benefit measurements reused below).
 
 ---
 
@@ -107,7 +107,7 @@ schema emitted once by the compiler serves all of them.
 ## 2. Benefit estimation (method, from measurements already taken)
 
 Benefit decomposes by consumer; each term was measured in this
-project's experiments (methods in `INTEGRATION_PLANS.md` §0 and
+project's experiments (methods in `docs/INTEGRATION_PLANS.md` §0 and
 plan appendices), so the estimate is a composition, not a guess:
 
 - **Target specialisation** (portable AOT → native): x86 dense

@@ -74,7 +74,7 @@ The sweep/experiment infrastructure is a label factory:
 pattern × size × backend × mode × measured time/correctness
 rows exist across `--benchmark`, `--metal-sweep`, `--autotune`,
 `--real-kernels`, and the benefit experiments in
-`INTEGRATION_PLANS.md` §0 (mode ladders, tile crossovers,
+`docs/INTEGRATION_PLANS.md` §0 (mode ladders, tile crossovers,
 density crossovers). Training v1: gradient-boosted trees /
 small MLP on tabular features (interpretable, CPU-cheap,
 deterministic inference — no GPU, no framework dependency;
