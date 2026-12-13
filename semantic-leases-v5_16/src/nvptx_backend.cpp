@@ -2213,7 +2213,7 @@ bool resolve_nvptx_request(const ExecutionRequest& request,
         return false;
     }
     if (request.begin < 0 || request.end < request.begin ||
-        request.end > static_cast<long long>(request.index->size())) {
+        request.end > static_cast<long long>(request.index.size)) {
         why = "NVPTX submission range is outside the index buffer";
         return false;
     }
@@ -2226,18 +2226,18 @@ bool resolve_nvptx_request(const ExecutionRequest& request,
         why = "NVPTX submission exceeds the 32-bit dispatch limit";
         return false;
     }
-    if (request.output->empty()) {
+    if (request.output.empty()) {
         why = "NVPTX submission has an empty output buffer";
         return false;
     }
     out.dest_min = 0;
-    out.span = static_cast<long long>(request.output->size());
+    out.span = static_cast<long long>(request.output.size);
     if (request.destination_span > 0) {
         out.dest_min = request.destination_min;
         out.span = request.destination_span;
         if (out.dest_min < 0 || out.span <= 0 ||
             out.dest_min + out.span >
-                static_cast<long long>(request.output->size())) {
+                static_cast<long long>(request.output.size)) {
             why = "NVPTX submission destination span is outside "
                   "the output buffer";
             return false;
@@ -2268,7 +2268,7 @@ struct BufferSet {
 struct PendingWork {
     std::size_t buffer_index = 0;
     CUstream stream = nullptr;
-    Data* output = nullptr;
+    SlDataSpan output;
     long long dest_min = 0;
     long long span = 0;
     bool copied_back = false;
@@ -2576,13 +2576,13 @@ private:
             return false;
         }
         const CUresult copy_in = copy_to_device(buffers.index_ptr,
-                                                request.index->data() +
+                                                request.index.data +
                                                     request.begin,
                                                 index_bytes, stream);
         const CUresult copy_in2 =
             copy_in == kCudaSuccess
                 ? copy_to_device(buffers.output_ptr,
-                                 request.output->data() + dest_min,
+                                 request.output.data + dest_min,
                                  span_bytes, stream)
                 : copy_in;
         if (copy_in2 != kCudaSuccess) {
@@ -2662,7 +2662,7 @@ private:
             bool contiguous = true;
             for (long long i = 0; i < count; ++i) {
                 if (static_cast<long long>(
-                        (*request.index)[static_cast<std::size_t>(
+                        request.index[static_cast<std::size_t>(
                             request.begin + i)]) != dest_min + i) {
                     contiguous = false;
                     break;
@@ -2837,12 +2837,12 @@ private:
                                  static_cast<std::size_t>(span), stream);
         if (r == kCudaSuccess) {
             r = copy_to_device(buffers.index_ptr,
-                               request.index->data() + request.begin,
+                               request.index.data + request.begin,
                                index_bytes, stream);
         }
         if (r == kCudaSuccess) {
             r = copy_to_device(buffers.output_ptr,
-                               request.output->data() + dest_min, span_bytes,
+                               request.output.data + dest_min, span_bytes,
                                stream);
         }
         if (r == kCudaSuccess &&
@@ -2964,7 +2964,7 @@ private:
                 continue;
             }
             const long long dest = static_cast<long long>(
-                (*request.index)[static_cast<std::size_t>(i)]);
+                request.index[static_cast<std::size_t>(i)]);
             if (dest < dest_min || dest >= dest_min + span) {
                 why = "NVPTX staged destination outside the authorised span";
                 return false;
@@ -3022,7 +3022,7 @@ private:
         }
         if (r == kCudaSuccess) {
             r = copy_to_device(buffers.output_ptr,
-                               request.output->data() + dest_min, span_bytes,
+                               request.output.data + dest_min, span_bytes,
                                stream);
         }
         if (r != kCudaSuccess) {
@@ -3100,7 +3100,7 @@ private:
     }
 
     void register_pending(CompletionToken& token, std::size_t buffer_index,
-                          CUstream stream, Data* output, long long dest_min,
+                          CUstream stream, SlDataSpan output, long long dest_min,
                           long long span) {
         const std::uint64_t id = next_id_++;
         pending_[id] = PendingWork{buffer_index, stream, output, dest_min,
@@ -3397,7 +3397,7 @@ private:
         if (work.copied_back) return true;
         if (work.dest_min < 0 || work.span <= 0 ||
             work.dest_min + work.span >
-                static_cast<long long>(work.output->size())) {
+                static_cast<long long>(work.output.size)) {
             why = "NVPTX output span is no longer valid";
             return false;
         }
@@ -3409,12 +3409,12 @@ private:
             // Host memcpy from managed memory, only after quiescing
             // every stream with pending work (see quiesce_streams).
             if (!quiesce_streams(why)) return false;
-            std::memcpy(work.output->data() + work.dest_min,
+            std::memcpy(work.output.data + work.dest_min,
                         reinterpret_cast<const void*>(buffers.output_ptr),
                         span_bytes);
             r = kCudaSuccess;
         } else {
-            r = api_.cuMemcpyDtoH(work.output->data() + work.dest_min,
+            r = api_.cuMemcpyDtoH(work.output.data + work.dest_min,
                                   buffers.output_ptr, span_bytes);
         }
         if (r != kCudaSuccess) {
@@ -4344,7 +4344,7 @@ public:
         token = CompletionToken{};
         if (!request.requirements || !request.index || !request.output ||
             request.begin < 0 || request.end < request.begin ||
-            request.end > static_cast<long long>(request.index->size())) {
+            request.end > static_cast<long long>(request.index.size)) {
             why = "invalid FP execution request";
             token.state = ExecutionCompletion::Failed;
             return false;
@@ -4354,29 +4354,45 @@ public:
             // mode kernels on GPU, bitwise-equal to the CPU plan
             // execution (tested). Caller deltas are honoured.
             std::vector<float> result;
+            std::vector<float> out_vec(request.output.data,
+                                       request.output.data + request.output.size);
             if (!run_nvptx_fp_plan(request.deltas, request.begin,
                                    request.end,
                                    request.requirements->work_scale,
-                                   *request.plan, *request.output, result,
+                                   *request.plan, out_vec, result,
                                    why)) {
                 token.state = ExecutionCompletion::Failed;
                 return false;
             }
-            *request.output = std::move(result);
+            if (result.size() != request.output.size) {
+                why = "NVPTX FP plan result size mismatch";
+                token.state = ExecutionCompletion::Failed;
+                return false;
+            }
+            std::memcpy(request.output.data, result.data(),
+                        result.size() * sizeof(float));
             token.state = ExecutionCompletion::Completed;
             return true;
         }
         std::vector<int> subindex(
-            request.index->begin() + static_cast<std::size_t>(request.begin),
-            request.index->begin() + static_cast<std::size_t>(request.end));
+            request.index.data + static_cast<std::size_t>(request.begin),
+            request.index.data + static_cast<std::size_t>(request.end));
         std::vector<float> result;
-        if (!run_nvptx_fp_reproducible(subindex, *request.output, result,
+        std::vector<float> out_vec(request.output.data,
+                                   request.output.data + request.output.size);
+        if (!run_nvptx_fp_reproducible(subindex, out_vec, result,
                                        request.requirements->work_scale,
                                        why)) {
             token.state = ExecutionCompletion::Failed;
             return false;
         }
-        *request.output = std::move(result);
+        if (result.size() != request.output.size) {
+            why = "NVPTX FP repro result size mismatch";
+            token.state = ExecutionCompletion::Failed;
+            return false;
+        }
+        std::memcpy(request.output.data, result.data(),
+                    result.size() * sizeof(float));
         token.state = ExecutionCompletion::Completed;
         return true;
     }

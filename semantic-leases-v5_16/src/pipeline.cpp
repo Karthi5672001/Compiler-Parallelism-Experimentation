@@ -1,14 +1,17 @@
 #include "semantic_leases.hpp"
 
 V5RunResult run_v5_pipeline(const SemanticRequirements& req,
-                            const std::vector<int>& index,
-                            const Data& A,
+                            const int* index,
+                            std::size_t index_n,
+                            const uint64_t* A_data,
+                            std::size_t array_size,
                             const ObjectGenerations& generations,
                             const CostModel& model) {
     V5RunResult out;
 
     const auto evidence_start = Clock::now();
-    out.certs = evaluate_region(req, index, A, generations);
+    out.certs = evaluate_region(req, index, index_n, A_data, array_size,
+                                generations);
     const auto evidence_end = Clock::now();
     out.evidence_ms = milliseconds(evidence_start, evidence_end);
 
@@ -29,8 +32,8 @@ V5RunResult run_v5_pipeline(const SemanticRequirements& req,
         for (long long w = 0; w < window_total; ++w) {
             std::string why;
             if (!validate_certificate(out.certs[static_cast<std::size_t>(w)],
-                                      req, index, A.size(), generations, why,
-                                      &A)) {
+                                      req, index, index_n, array_size, generations, why,
+                                      A_data, array_size)) {
                 ++invalid_certificates;
             }
         }
@@ -293,13 +296,15 @@ bool same_generations(const ObjectGenerations& a,
 
 V5RunResult run_v5_pipeline_cached(
     const SemanticRequirements& req,
-    const std::vector<int>& index,
-    const Data& A,
+    const int* index,
+    std::size_t index_n,
+    const uint64_t* A_data,
+    std::size_t array_size,
     const ObjectGenerations& generations,
     RegionCache& cache,
     const CostModel& model
 ) {
-    const long long N = static_cast<long long>(index.size());
+    const long long N = static_cast<long long>(index_n);
 
     if (cache.valid &&
         cache.region_id == req.region_id &&
@@ -365,7 +370,8 @@ V5RunResult run_v5_pipeline_cached(
 
     ++cache.misses;
 
-    V5RunResult out = run_v5_pipeline(req, index, A, generations, model);
+    V5RunResult out = run_v5_pipeline(req, index, index_n, A_data, array_size,
+                                      generations, model);
 
     cache.valid = !out.rejected_region;
     cache.region_id = req.region_id;

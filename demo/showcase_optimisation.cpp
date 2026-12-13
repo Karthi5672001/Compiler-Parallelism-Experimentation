@@ -137,14 +137,45 @@ int main(int argc, char **argv) {
         if (rep == 0 || ms < leased_ms) leased_ms = ms;
         if (rc != 0) break;
     }
-    sl_destroy_context(ctx);
     if (rc != 0) {
         std::printf("FAIL: sl_run_workload rc=%d: %s\n", rc, sl_last_error());
+        sl_destroy_context(ctx);
+        return 1;
+    }
+
+    // 4) Leased, zero-copy inplace: caller buffer carries the
+    //    initial state (zeros here), updated in place -- no
+    //    internal index/output copies (P4 span path). The
+    //    legacy entry above zeroes in place too; the delta is
+    //    the avoided zero-fill pass, visible under SL_PROFILE
+    //    prep timings.
+    std::vector<std::uint64_t> inplace_buf(static_cast<std::size_t>(n), 0);
+    double inplace_ms = 0.0;
+    int rc2 = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+        // Caller-owned initial state (zeros here); not timed --
+        // the steady-state inplace use case maintains its buffer.
+        std::fill(inplace_buf.begin(), inplace_buf.end(), std::uint64_t{0});
+        t0 = std::chrono::steady_clock::now();
+        rc2 = sl_run_workload_inplace(ctx, index.data(),
+                                      static_cast<std::size_t>(n),
+                                      inplace_buf.data(),
+                                      static_cast<std::size_t>(n), 0);
+        t1 = std::chrono::steady_clock::now();
+        const double ms = elapsed_ms(t0, t1);
+        if (rep == 0 || ms < inplace_ms) inplace_ms = ms;
+        if (rc2 != 0) break;
+    }
+    sl_destroy_context(ctx);
+    if (rc2 != 0) {
+        std::printf("FAIL: sl_run_workload_inplace rc=%d: %s\n", rc2,
+                    sl_last_error());
         return 1;
     }
 
     const bool same_atomic = (naive == atomic);
     const bool same_leased = (naive == leased);
+    const bool same_inplace = (naive == inplace_buf);
     std::printf("iterations          : %lld\n", n);
     std::printf("naive sequential    : %.2f ms\n", naive_ms);
     std::printf("atomic parallel     : %.2f ms  (%.2fx, identical: %s)\n",
@@ -153,5 +184,8 @@ int main(int argc, char **argv) {
     std::printf("leased (this work)  : %.2f ms  (%.2fx, identical: %s)\n",
                 leased_ms, leased_ms > 0 ? naive_ms / leased_ms : 0.0,
                 same_leased ? "yes" : "NO");
-    return (same_atomic && same_leased) ? 0 : 1;
+    std::printf("leased-inplace      : %.2f ms  (%.2fx, identical: %s)\n",
+                inplace_ms, inplace_ms > 0 ? naive_ms / inplace_ms : 0.0,
+                same_inplace ? "yes" : "NO");
+    return (same_atomic && same_leased && same_inplace) ? 0 : 1;
 }

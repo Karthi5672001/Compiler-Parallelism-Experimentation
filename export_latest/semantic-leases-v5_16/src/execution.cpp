@@ -104,12 +104,13 @@ bool use_dense_staging(long long span, long long iterations) {
 }
 
 void run_sequential(
-    const std::vector<int>& index,
-    Data& A,
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
     int work_scale
 ) {
     for (long long i = 0;
-         i < static_cast<long long>(index.size());
+         i < static_cast<long long>(index_n);
          ++i) {
 
         A[static_cast<std::size_t>(index[i])] += work(i, work_scale);
@@ -120,13 +121,14 @@ void run_sequential(
 // indices are known distinct (unique pattern); it has no atomics
 // and must never be used on conflicting input.
 void run_parallel_conflictfree_baseline(
-    const std::vector<int>& index,
-    Data& A,
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
     int work_scale
 ) {
     #pragma omp parallel for schedule(static)
     for (long long i = 0;
-         i < static_cast<long long>(index.size());
+         i < static_cast<long long>(index_n);
          ++i) {
 
         A[static_cast<std::size_t>(index[i])] += work(i, work_scale);
@@ -141,10 +143,10 @@ void run_parallel_conflictfree_baseline(
 // Both sub-measure allocation / accumulation / merge separately.
 // Unsigned addition is associative/commutative, so both are exact.
 void execute_near_memory_window(
-    const std::vector<int>& index,
+    const int* index,
     long long begin,
     long long end,
-    Data& A,
+    uint64_t* A,
     NearMemoryStats* stats,
     long long dest_min_hint,
     long long dest_span_hint,
@@ -548,8 +550,10 @@ void complete_submitted_leases(LeaseManager& manager,
 
 void execute_region_v5(
     const SemanticRequirements& req,
-    const std::vector<int>& index,
-    Data& A,
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
+    std::size_t A_size,
     const std::vector<Certificate>& certs,
     const std::vector<ScheduleDecision>& schedules,
     LeaseManager& lease_manager,
@@ -703,7 +707,7 @@ void execute_region_v5(
         (*inside_execution_hook)();
     }
 
-    const long long N = static_cast<long long>(index.size());
+    const long long N = static_cast<long long>(index_n);
     const long long window = static_cast<long long>(req.window_size);
 
     std::size_t w = 0;
@@ -884,8 +888,8 @@ void execute_region_v5(
                     }
                     ExecutionRequest request;
                     request.requirements = &req;
-                    request.index = &index;
-                    request.output = &A;
+                    request.index = {index, index_n};
+                    request.output = {A, A_size};
                     request.begin = batch.batch_begin;
                     request.end = batch.batch_end;
                     request.mode = mode;
@@ -1055,8 +1059,8 @@ void execute_region_v5(
 
             ExecutionRequest request;
             request.requirements = &req;
-            request.index = &index;
-            request.output = &A;
+            request.index = {index, index_n};
+            request.output = {A, A_size};
             request.begin = batch_begin;
             request.end = batch_end;
             request.mode = mode;
@@ -1185,8 +1189,8 @@ void execute_region_v5(
 
             ExecutionRequest request;
             request.requirements = &req;
-            request.index = &index;
-            request.output = &A;
+            request.index = {index, index_n};
+            request.output = {A, A_size};
             request.begin = s;
             request.end = e;
             request.mode = mode;
@@ -1316,7 +1320,7 @@ void execute_region_v5(
             const std::uint64_t width_mask =
                 sl_width_mask(req.value_width_bits);
             const auto levels = wavefront_partition(
-                s, e, wavefront_effective_width(req, A.size()),
+                s, e, wavefront_effective_width(req, A_size),
                 req.wavefront_min_distance);
             for (const auto& level : levels) {
 #pragma omp parallel for schedule(static)
@@ -1408,7 +1412,7 @@ void execute_region_v5(
                     const bool span_ok =
                         span_begin >= 0 && span_len > 0 &&
                         span_begin + span_len <=
-                            static_cast<long long>(A.size());
+                            static_cast<long long>(A_size);
                     if (!span_ok) {
                         lease_manager.expire_all();
                         return;
@@ -1437,8 +1441,8 @@ void execute_region_v5(
                                             ScheduleMode range_mode) {
                         ExecutionRequest request;
                         request.requirements = &req;
-                        request.index = &index;
-                        request.output = &A;
+                        request.index = {index, index_n};
+                        request.output = {A, A_size};
                         request.begin = range_begin;
                         request.end = range_end;
                         request.mode = range_mode;
@@ -1553,8 +1557,8 @@ void execute_region_v5(
             if (!speculative_done) {
             ExecutionRequest request;
             request.requirements = &req;
-            request.index = &index;
-            request.output = &A;
+            request.index = {index, index_n};
+            request.output = {A, A_size};
             request.begin = s;
             request.end = e;
             request.mode = ScheduleMode::Sequential;
@@ -1736,8 +1740,8 @@ bool execute_region_fp(const SemanticRequirements& req,
         }
         FpExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &A;
+        request.index = {index.data(), index.size()};
+        request.output = {A.data(), A.size()};
         request.begin = begin;
         request.end = end;
         request.deltas = deltas;
@@ -1791,8 +1795,10 @@ bool execute_region_fp(const SemanticRequirements& req,
 
 bool run_inspector_executor(
     const SemanticRequirements& req,
-    const std::vector<int>& index,
-    Data& A,
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
+    std::size_t A_size,
     const Data* delta_array
 ) {
     const int work_scale = req.work_scale;
@@ -1809,13 +1815,13 @@ bool run_inspector_executor(
         return sl_iteration_delta(req, delta_array, i, 0);
     };
     const ObjectGenerations generations{1, 1};
-    const long long N = static_cast<long long>(index.size());
+    const long long N = static_cast<long long>(index_n);
     const long long window = static_cast<long long>(req.window_size);
 
     for (long long s = 0; s < N; s += window) {
         const long long e = std::min(s + window, N);
         const Certificate cert = evaluate_window(
-            req, index, A.size(),
+            req, index, index_n, A_size,
             static_cast<int>(s / window), s, e, generations);
 
         if (cert.bounds_status != EvidenceStatus::Proved) {

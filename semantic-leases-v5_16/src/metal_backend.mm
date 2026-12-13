@@ -473,7 +473,7 @@ bool resolve_metal_request(const ExecutionRequest& request,
         return false;
     }
     if (request.begin < 0 || request.end < request.begin ||
-        request.end > static_cast<long long>(request.index->size())) {
+        request.end > static_cast<long long>(request.index.size)) {
         why = "Metal submission range is outside the index buffer";
         return false;
     }
@@ -495,13 +495,13 @@ bool resolve_metal_request(const ExecutionRequest& request,
     // conflict-free batch); a zero span means the caller authorised
     // the whole output (direct submissions).
     out.dest_min = 0;
-    out.span = static_cast<long long>(request.output->size());
+    out.span = static_cast<long long>(request.output.size);
     if (request.destination_span > 0) {
         out.dest_min = request.destination_min;
         out.span = request.destination_span;
         if (out.dest_min < 0 || out.span <= 0 ||
             out.dest_min + out.span >
-                static_cast<long long>(request.output->size())) {
+                static_cast<long long>(request.output.size)) {
             why = "Metal submission destination span is outside "
                   "the output buffer";
             return false;
@@ -626,12 +626,13 @@ public:
             // windows between GPU batches can never go stale.
             const bool skip_index =
                 resident_mode_ && resident_index_valid_ &&
-                resident_index_ == request.index &&
+                resident_index_.data == request.index.data &&
+                resident_index_.size == request.index.size &&
                 resident_begin_ == request.begin &&
                 resident_end_ == request.end && pending_.empty();
             if (!skip_index) {
                 std::memcpy(index_buffer.contents,
-                            request.index->data() + request.begin,
+                            request.index.data + request.begin,
                             index_bytes);
             }
 
@@ -639,12 +640,13 @@ public:
                 static_cast<std::size_t>(span) * sizeof(std::uint64_t);
             const bool skip_output =
                 resident_mode_ && resident_output_valid_ &&
-                resident_output_ == request.output &&
+                resident_output_.data == request.output.data &&
+                resident_output_.size == request.output.size &&
                 resident_dest_min_ == dest_min &&
                 resident_span_ == span && pending_.empty();
             if (!skip_output) {
                 std::memcpy(output_buffer.contents,
-                            request.output->data() + dest_min, span_bytes);
+                            request.output.data + dest_min, span_bytes);
             }
 
             const std::uint32_t work_scale = static_cast<std::uint32_t>(
@@ -800,13 +802,13 @@ public:
         if (work.copied_back) return true;
         if (work.dest_min < 0 || work.span <= 0 ||
             work.dest_min + work.span >
-                static_cast<long long>(work.output->size())) {
+                static_cast<long long>(work.output.size)) {
             why = "Metal output span is no longer valid";
             return false;
         }
         const std::size_t span_bytes =
             static_cast<std::size_t>(work.span) * sizeof(std::uint64_t);
-        std::memcpy(work.output->data() + work.dest_min,
+        std::memcpy(work.output.data + work.dest_min,
                     work.output_buffer.contents, span_bytes);
         work.copied_back = true;
         return true;
@@ -936,9 +938,9 @@ private:
                 return false;
             }
             std::memcpy(index_buffer.contents,
-                        request.index->data() + request.begin, index_bytes);
+                        request.index.data + request.begin, index_bytes);
             std::memcpy(output_buffer.contents,
-                        request.output->data() + dest_min, span_bytes);
+                        request.output.data + dest_min, span_bytes);
             std::memset(staging_buffer.contents, 0, span_bytes);
             const std::uint32_t work_scale = static_cast<std::uint32_t>(
                 std::max(0, request.requirements->work_scale));
@@ -1115,7 +1117,7 @@ private:
                 continue;
             }
             const long long dest =
-                static_cast<long long>((*request.index)[static_cast<std::size_t>(i)]);
+                static_cast<long long>(request.index[static_cast<std::size_t>(i)]);
             if (dest < dest_min || dest >= dest_min + span) {
                 why = "Metal staged destination outside the authorised span";
                 return false;
@@ -1170,7 +1172,7 @@ private:
             const std::size_t span_bytes =
                 static_cast<std::size_t>(span) * sizeof(std::uint64_t);
             std::memcpy(output_buffer.contents,
-                        request.output->data() + dest_min, span_bytes);
+                        request.output.data + dest_min, span_bytes);
 
             id<MTLCommandBuffer> command = [next_queue() commandBuffer];
             if (!command) {
@@ -1356,11 +1358,11 @@ private:
     long long stat_bytes_transferred_ = 0;
     bool resident_mode_ = false;
     bool resident_output_valid_ = false;
-    const Data* resident_output_ = nullptr;
+    SlDataSpan resident_output_;
     long long resident_dest_min_ = 0;
     long long resident_span_ = 0;
     bool resident_index_valid_ = false;
-    const std::vector<int>* resident_index_ = nullptr;
+    SlIntSpan resident_index_;
     long long resident_begin_ = 0;
     long long resident_end_ = 0;
     id<MTLBuffer> cached_dests_ = nil;
@@ -1980,14 +1982,14 @@ public:
         token = CompletionToken{};
         if (!request.requirements || !request.index || !request.output ||
             request.begin < 0 || request.end < request.begin ||
-            request.end > static_cast<long long>(request.index->size())) {
+            request.end > static_cast<long long>(request.index.size)) {
             why = "invalid FP execution request";
             token.state = ExecutionCompletion::Failed;
             return false;
         }
         std::vector<int> subindex(
-            request.index->begin() + static_cast<std::size_t>(request.begin),
-            request.index->begin() + static_cast<std::size_t>(request.end));
+            request.index.data + static_cast<std::size_t>(request.begin),
+            request.index.data + static_cast<std::size_t>(request.end));
         std::vector<float> result;
         if (request.plan) {
             // Plan D Phase 4: certified per-segment modes. Only

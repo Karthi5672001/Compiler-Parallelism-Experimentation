@@ -42,7 +42,7 @@ bool valid_request(const ExecutionRequest& request, std::string& why) {
     }
     if (request.begin < 0 ||
         request.end < request.begin ||
-        request.end > static_cast<long long>(request.index->size())) {
+        request.end > static_cast<long long>(request.index.size)) {
         why = "execution range outside the index buffer";
         return false;
     }
@@ -95,7 +95,7 @@ struct BroadParams {
 };
 
 inline void run_cf_range(long long begin, long long end,
-                         const std::vector<int>& index, Data& A,
+                         const SlIntSpan& index, SlDataSpan& A,
                          int work_scale, const BroadParams& params) {
     if (params.reorder && end - begin > 1) {
         // Destination-sorted iteration order for locality. CF
@@ -178,7 +178,7 @@ inline void run_cf_range(long long begin, long long end,
 // completion barrier provide the ordering (same as the OpenMP
 // atomic path this replaces at scale).
 inline void run_atomic_range(long long begin, long long end,
-                             const std::vector<int>& index, Data& A,
+                             const SlIntSpan& index, SlDataSpan& A,
                              int work_scale, NearMemoryStats* stats,
                              const BroadParams& params) {
     if (params.reorder && end - begin > 1) {
@@ -402,14 +402,14 @@ public:
     int threads() const { return threads_; }
 
     void run_cf(long long begin, long long end,
-                const std::vector<int>& index, Data& A, int work_scale,
+                const SlIntSpan& index, SlDataSpan& A, int work_scale,
                 const BroadParams& params) {
         run_job(JobKind::ConflictFree, begin, end, index, A, work_scale,
                 nullptr, params);
     }
 
     void run_atomic(long long begin, long long end,
-                    const std::vector<int>& index, Data& A, int work_scale,
+                    const SlIntSpan& index, SlDataSpan& A, int work_scale,
                     NearMemoryStats* stats, const BroadParams& params) {
         run_job(JobKind::Atomic, begin, end, index, A, work_scale, stats,
                 params);
@@ -419,7 +419,7 @@ private:
     enum class JobKind { ConflictFree, Atomic };
 
     void execute_chunk(JobKind kind, long long lo, long long hi,
-                       const std::vector<int>& index, Data& A,
+                       const SlIntSpan& index, SlDataSpan& A,
                        int work_scale, NearMemoryStats* stats,
                        const BroadParams& params) const {
         if (kind == JobKind::Atomic) {
@@ -430,7 +430,7 @@ private:
     }
 
     void run_job(JobKind kind, long long begin, long long end,
-                 const std::vector<int>& index, Data& A, int work_scale,
+                 const SlIntSpan& index, SlDataSpan& A, int work_scale,
                  NearMemoryStats* stats, const BroadParams& params) {
         const long long count = end - begin;
         if (threads_ <= 1 || count < 8192) {
@@ -443,8 +443,8 @@ private:
             job_kind_ = kind;
             job_begin_ = begin;
             job_end_ = end;
-            job_index_ = &index;
-            job_output_ = &A;
+            job_index_ = index;
+            job_output_ = A;
             job_work_scale_ = work_scale;
             job_stats_ = stats;
             job_params_ = params;
@@ -485,8 +485,8 @@ private:
         std::uint64_t seen_generation = 0;
         for (;;) {
             long long begin = 0, end = 0, chunk_begin = 0, chunk_end = 0;
-            const std::vector<int>* index = nullptr;
-            Data* output = nullptr;
+            SlIntSpan index;
+            SlDataSpan output;
             int work_scale = 1;
             JobKind kind = JobKind::ConflictFree;
             NearMemoryStats* stats = nullptr;
@@ -508,7 +508,7 @@ private:
                 params = job_params_;
             }
             chunk_bounds(id, begin, end, chunk_begin, chunk_end);
-            execute_chunk(kind, chunk_begin, chunk_end, *index, *output,
+            execute_chunk(kind, chunk_begin, chunk_end, index, output,
                           work_scale, stats, params);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -532,8 +532,8 @@ private:
     JobKind job_kind_ = JobKind::ConflictFree;
     long long job_begin_ = 0;
     long long job_end_ = 0;
-    const std::vector<int>* job_index_ = nullptr;
-    Data* job_output_ = nullptr;
+    SlIntSpan job_index_;
+    SlDataSpan job_output_;
     int job_work_scale_ = 1;
     NearMemoryStats* job_stats_ = nullptr;
     BroadParams job_params_;
@@ -567,8 +567,8 @@ public:
             return false;
         }
 
-        const std::vector<int>& index = *request.index;
-        Data& A = *request.output;
+        const SlIntSpan& index = request.index;
+        SlDataSpan A = request.output;
         const int work_scale = request.requirements->work_scale;
         const SemanticRequirements& req = *request.requirements;
 
@@ -611,7 +611,7 @@ public:
                             index[static_cast<std::size_t>(i)]) *
                             params.row_width +
                         lane);
-                    if (dest < A.size()) {
+                    if (dest < A.size) {
                         __builtin_prefetch(&A[dest], 1, 3);
                     }
                 }
@@ -783,9 +783,9 @@ private:
 // gather partials in (destination, iteration) order, apply fixed
 // pairwise rounds within each segment, add segment totals into the
 // initial values. Association depends only on segment lengths.
-inline void fp_tree_apply_range(const std::vector<int>& index,
+inline void fp_tree_apply_range(const int* index,
                                 long long begin, long long end,
-                                std::vector<float>& A, int work_scale) {
+                                float* A, int work_scale) {
     std::vector<std::pair<int, long long>> pairs;
     pairs.reserve(static_cast<std::size_t>(end - begin));
     for (long long i = begin; i < end; ++i) {
@@ -824,7 +824,7 @@ inline void fp_tree_apply_range(const std::vector<int>& index,
 // plan.order holds window-relative offsets in segment order.
 inline bool fp_apply_plan_range(const std::vector<float>* deltas,
                                 long long begin,
-                                std::vector<float>& A,
+                                float* A,
                                 int work_scale,
                                 const FpSegmentPlan& plan,
                                 std::string& why) {
@@ -917,8 +917,8 @@ bool run_cpu_fp_reproducible(const std::vector<int>& index,
         }
     }
     result = initial;
-    fp_tree_apply_range(index, 0, static_cast<long long>(index.size()),
-                        result, work_scale);
+    fp_tree_apply_range(index.data(), 0, static_cast<long long>(index.size()),
+                        result.data(), work_scale);
     why.clear();
     return true;
 }
@@ -944,15 +944,15 @@ public:
         token = CompletionToken{};
         if (!request.requirements || !request.index || !request.output ||
             request.begin < 0 || request.end < request.begin ||
-            request.end > static_cast<long long>(request.index->size())) {
+            request.end > static_cast<long long>(request.index.size)) {
             why = "invalid FP execution request";
             token.state = ExecutionCompletion::Failed;
             return false;
         }
         for (long long i = request.begin; i < request.end; ++i) {
-            const int dest = (*request.index)[static_cast<std::size_t>(i)];
+            const int dest = request.index[static_cast<std::size_t>(i)];
             if (dest < 0 ||
-                dest >= static_cast<long long>(request.output->size())) {
+                dest >= static_cast<long long>(request.output.size)) {
                 why = "FP destination outside the output";
                 token.state = ExecutionCompletion::Failed;
                 return false;
@@ -965,15 +965,15 @@ public:
             // backends that do not implement it (handled by the
             // caller failing closed, never a silent downgrade).
             if (!fp_apply_plan_range(
-                    request.deltas, request.begin, *request.output,
+                    request.deltas, request.begin, request.output.data,
                     request.requirements->work_scale, *request.plan,
                     why)) {
                 token.state = ExecutionCompletion::Failed;
                 return false;
             }
         } else {
-            fp_tree_apply_range(*request.index, request.begin, request.end,
-                                *request.output,
+            fp_tree_apply_range(request.index.data, request.begin, request.end,
+                                request.output.data,
                                 request.requirements->work_scale);
         }
         token.state = ExecutionCompletion::Completed;
@@ -1044,7 +1044,7 @@ public:
             return false;
         }
         execute_near_memory_window(
-            *request.index, request.begin, request.end, *request.output,
+            request.index.data, request.begin, request.end, request.output.data,
             request.near_memory_stats, request.destination_min,
             request.destination_span, request.requirements->work_scale,
             request.delta_array, request.predicate,
@@ -1106,9 +1106,10 @@ public:
         }
         const long long count = request.end - request.begin;
         const long long mid = request.begin + count / 2;
-        Data temp = *request.output;
+        Data temp(request.output.data,
+                  request.output.data + request.output.size);
         ExecutionRequest metal_request = request;
-        metal_request.output = &temp;
+        metal_request.output = {temp.data(), temp.size()};
         metal_request.begin = mid;
         CompletionToken metal_token;
         if (!metal_->submit(metal_request, metal_token, why)) {
@@ -1145,9 +1146,9 @@ public:
             for (int lane = 0; lane < row; ++lane) {
                 const std::size_t dest = static_cast<std::size_t>(
                     static_cast<long long>(
-                        (*request.index)[static_cast<std::size_t>(i)]) *
+                        request.index[static_cast<std::size_t>(i)]) *
                     row + lane);
-                (*request.output)[dest] = temp[dest];
+                request.output[dest] = temp[dest];
             }
         }
         token.state = ExecutionCompletion::Completed;

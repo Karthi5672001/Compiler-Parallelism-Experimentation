@@ -834,10 +834,41 @@ enum class ExecutionCompletion {
     Failed
 };
 
+// Zero-copy spans (P4): requests reference caller buffers
+// directly instead of owning vectors. Value semantics; empty
+// span == null data. Vector-based public APIs wrap these.
+struct SlIntSpan {
+    const int* data = nullptr;
+    std::size_t size = 0;
+    bool empty() const { return size == 0; }
+    int operator[](std::size_t i) const { return data[i]; }
+    const int* begin() const { return data; }
+    const int* end() const { return data ? data + size : data; }
+    explicit operator bool() const { return data != nullptr; }
+};
+struct SlDataSpan {
+    std::uint64_t* data = nullptr;
+    std::size_t size = 0;
+    bool empty() const { return size == 0; }
+    std::uint64_t& operator[](std::size_t i) const { return data[i]; }
+    std::uint64_t* begin() const { return data; }
+    std::uint64_t* end() const { return data ? data + size : data; }
+    explicit operator bool() const { return data != nullptr; }
+};
+struct SlFloatSpan {
+    float* data = nullptr;
+    std::size_t size = 0;
+    bool empty() const { return size == 0; }
+    float& operator[](std::size_t i) const { return data[i]; }
+    float* begin() const { return data; }
+    float* end() const { return data ? data + size : data; }
+    explicit operator bool() const { return data != nullptr; }
+};
+
 struct ExecutionRequest {
     const SemanticRequirements* requirements = nullptr;
-    const std::vector<int>* index = nullptr;
-    Data* output = nullptr;
+    SlIntSpan index;
+    SlDataSpan output;
     long long begin = 0;
     long long end = 0;
     ScheduleMode mode = ScheduleMode::Sequential;
@@ -988,8 +1019,8 @@ struct FpSegmentPlan;  // defined below (Plan D)
 
 struct FpExecutionRequest {
     const SemanticRequirements* requirements = nullptr;
-    const std::vector<int>* index = nullptr;
-    std::vector<float>* output = nullptr;
+    SlIntSpan index;
+    SlFloatSpan output;
     long long begin = 0;
     long long end = 0;
     // Plan D Phase 2: caller deltas (nullptr = legacy work()
@@ -1125,9 +1156,18 @@ std::vector<std::vector<long long>> wavefront_partition(
 // Plan B evidence: evaluate_window + intra-level distinctness and
 // level arithmetic for the declared wavefront shape.
 Certificate evaluate_wavefront_window(
-    const SemanticRequirements& req, const std::vector<int>& index,
+    const SemanticRequirements& req, const int* index,
+    std::size_t index_n,
     std::size_t array_size, int window_id, long long begin, long long end,
     const ObjectGenerations& generations);
+inline Certificate evaluate_wavefront_window(
+    const SemanticRequirements& req, const std::vector<int>& index,
+    std::size_t array_size, int window_id, long long begin, long long end,
+    const ObjectGenerations& generations) {
+    return evaluate_wavefront_window(req, index.data(), index.size(),
+                                     array_size, window_id, begin, end,
+                                     generations);
+}
 
 // Human-readable device name for test/report output (empty if none).
 std::string metal_backend_description();
@@ -1489,8 +1529,12 @@ std::uint64_t fnv1a64(const std::string& text);
 std::string hex64(std::uint64_t value);
 // FNV-1a over the inspected window's index values; recomputed by the
 // validator before any expensive re-derivation (digest-first).
-std::string witness_digest(const std::vector<int>& index,
+std::string witness_digest(const int* index,
                            long long begin, long long end);
+inline std::string witness_digest(const std::vector<int>& index,
+                                  long long begin, long long end) {
+    return witness_digest(index.data(), begin, end);
+}
 // FNV-1a over the two buffer ranges; audit evidence for alias checks.
 std::string alias_witness(const void* index_data, std::size_t index_bytes,
                           const void* output_data, std::size_t output_bytes);
@@ -1590,16 +1634,43 @@ double milliseconds(
 );
 bool use_dense_staging(long long span, long long iterations);
 void run_sequential(
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
+    int work_scale
+);
+inline void run_sequential(
     const std::vector<int>& index,
     Data& A,
     int work_scale
-);
+) {
+    run_sequential(index.data(), index.size(), A.data(), work_scale);
+}
 void run_parallel_conflictfree_baseline(
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
+    int work_scale
+);
+inline void run_parallel_conflictfree_baseline(
     const std::vector<int>& index,
     Data& A,
     int work_scale
-);
+) {
+    run_parallel_conflictfree_baseline(index.data(), index.size(), A.data(),
+                                       work_scale);
+}
 Certificate evaluate_window(
+    const SemanticRequirements& req,
+    const int* index,
+    std::size_t index_n,
+    std::size_t array_size,
+    int window_id,
+    long long begin,
+    long long end,
+    const ObjectGenerations& generations
+);
+inline Certificate evaluate_window(
     const SemanticRequirements& req,
     const std::vector<int>& index,
     std::size_t array_size,
@@ -1607,14 +1678,39 @@ Certificate evaluate_window(
     long long begin,
     long long end,
     const ObjectGenerations& generations
-);
+) {
+    return evaluate_window(req, index.data(), index.size(), array_size,
+                           window_id, begin, end, generations);
+}
 std::vector<Certificate> evaluate_region(
+    const SemanticRequirements& req,
+    const int* index,
+    std::size_t index_n,
+    const uint64_t* A_data,
+    std::size_t array_size,
+    const ObjectGenerations& generations
+);
+inline std::vector<Certificate> evaluate_region(
     const SemanticRequirements& req,
     const std::vector<int>& index,
     const Data& A,
     const ObjectGenerations& generations
-);
+) {
+    return evaluate_region(req, index.data(), index.size(), A.data(), A.size(),
+                           generations);
+}
 bool validate_certificate(
+    const Certificate& cert,
+    const SemanticRequirements& req,
+    const int* index,
+    std::size_t index_n,
+    std::size_t array_size,
+    const ObjectGenerations& current,
+    std::string& why,
+    const uint64_t* output_data = nullptr,
+    std::size_t output_size = 0
+);
+inline bool validate_certificate(
     const Certificate& cert,
     const SemanticRequirements& req,
     const std::vector<int>& index,
@@ -1622,13 +1718,38 @@ bool validate_certificate(
     const ObjectGenerations& current,
     std::string& why,
     const Data* output = nullptr
-);
+) {
+    return validate_certificate(cert, req, index.data(), index.size(),
+                                array_size, current, why,
+                                output ? output->data() : nullptr,
+                                output ? output->size() : 0);
+}
 Permission determine_permission(const Certificate& cert,
                                 const SemanticRequirements& req);
 ScheduleDecision schedule_window(Permission permission,
                                  long long window_iterations,
                                  const SemanticRequirements& req);
 void execute_near_memory_window(
+    const int* index,
+    long long begin,
+    long long end,
+    uint64_t* A,
+    NearMemoryStats* stats = nullptr,
+    long long dest_min_hint = -1,
+    long long dest_span_hint = 0,
+    int work_scale = 1,
+    const Data* delta_array = nullptr,
+    const unsigned char* predicate = nullptr,
+    SemanticRequirements::ReductionOp op =
+        SemanticRequirements::ReductionOp::Add,
+    SemanticRequirements::DeltaKind delta_kind =
+        SemanticRequirements::DeltaKind::Work,
+    std::uint64_t delta_constant = 0,
+    int value_width_bits = 64,
+    bool saturating = false,
+    bool own_object = false
+);
+inline void execute_near_memory_window(
     const std::vector<int>& index,
     long long begin,
     long long end,
@@ -1647,11 +1768,19 @@ void execute_near_memory_window(
     int value_width_bits = 64,
     bool saturating = false,
     bool own_object = false
-);
+) {
+    execute_near_memory_window(index.data(), begin, end, A.data(), stats,
+                               dest_min_hint, dest_span_hint, work_scale,
+                               delta_array, predicate, op, delta_kind,
+                               delta_constant, value_width_bits, saturating,
+                               own_object);
+}
 void execute_region_v5(
     const SemanticRequirements& req,
-    const std::vector<int>& index,
-    Data& A,
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
+    std::size_t A_size,
     const std::vector<Certificate>& certs,
     const std::vector<ScheduleDecision>& schedules,
     LeaseManager& lease_manager,
@@ -1671,12 +1800,48 @@ void execute_region_v5(
     const Data* delta_array = nullptr,
     const unsigned char* predicate = nullptr
 );
+inline void execute_region_v5(
+    const SemanticRequirements& req,
+    const std::vector<int>& index,
+    Data& A,
+    const std::vector<Certificate>& certs,
+    const std::vector<ScheduleDecision>& schedules,
+    LeaseManager& lease_manager,
+    const ObjectGenerations& generations,
+    bool& application_work_started,
+    const std::function<void()>* inside_execution_hook = nullptr,
+    NearMemoryStats* near_memory_stats = nullptr,
+    bool expire_after_use = true,
+    const ExecutionBackendSet* backends = nullptr,
+    const CostModel* accelerator_cost_model = nullptr,
+    AcceleratorStats* accelerator_stats = nullptr,
+    const Data* delta_array = nullptr,
+    const unsigned char* predicate = nullptr
+) {
+    execute_region_v5(req, index.data(), index.size(), A.data(), A.size(),
+                      certs, schedules, lease_manager, generations,
+                      application_work_started, inside_execution_hook,
+                      near_memory_stats, expire_after_use, backends,
+                      accelerator_cost_model, accelerator_stats, delta_array,
+                      predicate);
+}
 bool run_inspector_executor(
+    const SemanticRequirements& req,
+    const int* index,
+    std::size_t index_n,
+    uint64_t* A,
+    std::size_t A_size,
+    const Data* delta_array = nullptr
+);
+inline bool run_inspector_executor(
     const SemanticRequirements& req,
     const std::vector<int>& index,
     Data& A,
     const Data* delta_array = nullptr
-);
+) {
+    return run_inspector_executor(req, index.data(), index.size(), A.data(),
+                                  A.size(), delta_array);
+}
 void save_cost_model(const CostModel& model, const std::string& path,
                      const std::string& calibration);
 CostModel load_cost_model(const std::string& path);
@@ -1706,10 +1871,20 @@ bool near_memory_profitable(const Certificate& cert,
                             const CostModel& model,
                             CostEstimates* out_est = nullptr);
 V5RunResult run_v5_pipeline(const SemanticRequirements& req,
+                            const int* index,
+                            std::size_t index_n,
+                            const uint64_t* A_data,
+                            std::size_t array_size,
+                            const ObjectGenerations& generations,
+                            const CostModel& model);
+inline V5RunResult run_v5_pipeline(const SemanticRequirements& req,
                             const std::vector<int>& index,
                             const Data& A,
                             const ObjectGenerations& generations,
-                            const CostModel& model);
+                            const CostModel& model) {
+    return run_v5_pipeline(req, index.data(), index.size(), A.data(),
+                           A.size(), generations, model);
+}
 std::vector<int> generate_workload(
     long long N,
     int window_size,
@@ -1772,12 +1947,25 @@ bool same_generations(const ObjectGenerations& a,
                       const ObjectGenerations& b);
 V5RunResult run_v5_pipeline_cached(
     const SemanticRequirements& req,
+    const int* index,
+    std::size_t index_n,
+    const uint64_t* A_data,
+    std::size_t array_size,
+    const ObjectGenerations& generations,
+    RegionCache& cache,
+    const CostModel& model
+);
+inline V5RunResult run_v5_pipeline_cached(
+    const SemanticRequirements& req,
     const std::vector<int>& index,
     const Data& A,
     const ObjectGenerations& generations,
     RegionCache& cache,
     const CostModel& model
-);
+) {
+    return run_v5_pipeline_cached(req, index.data(), index.size(), A.data(),
+                                  A.size(), generations, cache, model);
+}
 void run_lease_reuse(const std::string& contract_filename, long long N,
                      const CostModel& model);
 void run_benchmark(

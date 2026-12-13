@@ -234,8 +234,8 @@ void test_async_submission(ExecutionBackend& metal) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::ConflictFreeParallel;
@@ -348,8 +348,8 @@ void test_atomic_direct_submission(ExecutionBackend& metal) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::AtomicParallel;
@@ -489,8 +489,8 @@ void test_staged_direct_submission(ExecutionBackend& staged) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::NearMemoryStaged;
@@ -522,8 +522,8 @@ void test_staged_sparse_submission(ExecutionBackend& staged) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::NearMemoryStaged;
@@ -724,8 +724,8 @@ void test_pipelined_direct_submissions() {
                             long long dest_min, long long span) {
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = begin;
         request.end = end;
         request.mode = ScheduleMode::ConflictFreeParallel;
@@ -803,8 +803,8 @@ void test_poll_copies_back(ExecutionBackend& metal) {
         parse_requirements(make_entry(1, "8899aabbccddeeff"));
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::ConflictFreeParallel;
@@ -848,8 +848,8 @@ void test_backend_stats() {
     for (int round = 0; round < 2; ++round) {
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = 0;
         request.end = 4;
         request.mode = ScheduleMode::ConflictFreeParallel;
@@ -876,8 +876,8 @@ void test_broadened_ops_metal(ExecutionBackend& metal) {
                       const unsigned char* predicate) {
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = 0;
         request.end = static_cast<long long>(index.size());
         request.mode = mode;
@@ -1032,8 +1032,8 @@ void test_resident_backend() {
     auto submit_once = [&]() {
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = 0;
         request.end = 4;
         request.mode = ScheduleMode::ConflictFreeParallel;
@@ -1075,8 +1075,8 @@ void test_unsupported_mode_fails_closed(ExecutionBackend& metal) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::NearMemoryStaged;
@@ -1099,8 +1099,8 @@ void test_invalid_span_fails_closed(ExecutionBackend& metal) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::ConflictFreeParallel;

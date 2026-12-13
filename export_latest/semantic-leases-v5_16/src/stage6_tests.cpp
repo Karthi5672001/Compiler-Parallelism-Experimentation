@@ -139,8 +139,8 @@ public:
             return false;
         }
 
-        const std::vector<int>& index = *request_.index;
-        Data& A = *request_.output;
+        const SlIntSpan& index = request_.index;
+        SlDataSpan A = request_.output;
         for (long long i = request_.begin; i < request_.end; ++i) {
             A[static_cast<std::size_t>(
                 index[static_cast<std::size_t>(i)])] +=
@@ -1141,13 +1141,13 @@ void test_fp_plan_executor() {
     auto backend = make_cpu_fp_backend();
     FpExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
+    request.index = {index.data(), index.size()};
     request.deltas = &deltas;
     request.plan = &plan;
     request.begin = 0;
     request.end = N;
     std::vector<float> A = initial;
-    request.output = &A;
+    request.output = {A.data(), A.size()};
     CompletionToken token;
     const bool ok = backend->submit_fp(request, token, why) &&
                     backend->wait_fp(token, why);
@@ -1184,8 +1184,8 @@ void test_fp_plan_executor() {
           "legacy CPU FP oracle computes");
     FpExecutionRequest legacy_req;
     legacy_req.requirements = &req;
-    legacy_req.index = &index;
-    legacy_req.output = &got;
+    legacy_req.index = {index.data(), index.size()};
+    legacy_req.output = {got.data(), got.size()};
     legacy_req.begin = 0;
     legacy_req.end = N;
     CompletionToken token2;

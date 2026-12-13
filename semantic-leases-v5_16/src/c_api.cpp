@@ -48,17 +48,21 @@ SlContext* sl_create_context(const char* contract_path) {
     }
 }
 
-int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
-                       uint64_t* output, size_t output_capacity,
-                       int accelerator) {
+namespace {
+
+int run_workload_impl(SlContext* ctx, const int* index, size_t n,
+                      uint64_t* output, size_t output_capacity,
+                      int accelerator, bool zero_init) {
     if (!ctx || !index || !output) {
         return set_error("sl_run_workload: null argument");
     }
     try {
         const auto prof_t0 = Clock::now();
-        std::vector<int> idx(index, index + n);
+        // Zero-copy validation scan directly on the caller's
+        // index stream (P4): no internal index copy.
         long long max_dest = -1;
-        for (int dest : idx) {
+        for (size_t i = 0; i < n; ++i) {
+            const int dest = index[i];
             if (dest < 0) {
                 return set_error("sl_run_workload: negative index");
             }
@@ -69,13 +73,21 @@ int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
         if (needed > output_capacity) {
             return set_error("sl_run_workload: output buffer too small");
         }
-        Data A(needed, 0);
+        // Legacy semantics zero the accumulator in place; the
+        // inplace entry point preserves caller initial values.
+        // Either way the pipeline/executor run directly on the
+        // caller's buffer (span cores) -- no allocation, no
+        // copy-in/copy-out passes.
+        if (zero_init && needed > 0) {
+            std::memset(output, 0, needed * sizeof(std::uint64_t));
+        }
         const ObjectGenerations generations{1, 1};
         if (slprof::enabled()) {
             std::fprintf(stderr, "[SL_PROFILE] c_api prep=%.2fms\n",
                          milliseconds(prof_t0, Clock::now()));
         }
-        V5RunResult pipeline = run_v5_pipeline(ctx->req, idx, A, generations,
+        V5RunResult pipeline = run_v5_pipeline(ctx->req, index, n, output,
+                                               needed, generations,
                                                ctx->model);
         if (slprof::enabled()) {
             std::fprintf(stderr,
@@ -120,7 +132,7 @@ int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
 
         ctx->last_stats = NearMemoryStats{};
         bool started = false;
-        execute_region_v5(ctx->req, idx, A, pipeline.certs,
+        execute_region_v5(ctx->req, index, n, output, needed, pipeline.certs,
                           pipeline.schedules, pipeline.leases, generations,
                           started, nullptr, &ctx->last_stats, true,
                           accelerator != 0 ? &backends : nullptr,
@@ -130,7 +142,6 @@ int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
         if (!started) {
             return set_error("execution did not start (lease/backend check)");
         }
-        std::memcpy(output, A.data(), needed * sizeof(std::uint64_t));
         if (slprof::enabled()) {
             std::fprintf(stderr, "[SL_PROFILE] c_api total=%.2fms\n",
                          milliseconds(prof_t0, Clock::now()));
@@ -140,6 +151,22 @@ int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
     } catch (const std::exception& e) {
         return set_error(e.what());
     }
+}
+
+}  // namespace
+
+int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
+                       uint64_t* output, size_t output_capacity,
+                       int accelerator) {
+    return run_workload_impl(ctx, index, n, output, output_capacity,
+                             accelerator, /*zero_init=*/true);
+}
+
+int sl_run_workload_inplace(SlContext* ctx, const int* index, size_t n,
+                            uint64_t* output, size_t output_capacity,
+                            int accelerator) {
+    return run_workload_impl(ctx, index, n, output, output_capacity,
+                             accelerator, /*zero_init=*/false);
 }
 
 int sl_run_workload(SlContext* ctx, const int* index, size_t n,

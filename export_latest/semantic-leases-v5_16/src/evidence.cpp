@@ -89,7 +89,7 @@ std::uint64_t fnv_feed(std::uint64_t hash, const void* data,
 
 }  // namespace
 
-std::string witness_digest(const std::vector<int>& index, long long begin,
+std::string witness_digest(const int* index, long long begin,
                            long long end) {
     std::uint64_t hash = 1469598103934665603ULL;
     hash = fnv_feed(hash, "w1", 2);
@@ -172,7 +172,8 @@ void attach_memory_dispositions(Certificate& cert,
 // Budget exhaustion yields Unknown, never Disproved.
 Certificate evaluate_window(
     const SemanticRequirements& req,
-    const std::vector<int>& index,
+    const int* index,
+    std::size_t index_n,
     std::size_t array_size,
     int window_id,
     long long begin,
@@ -338,8 +339,8 @@ Certificate evaluate_window(
     }
     else {
         std::vector<int> window_indices(
-            index.begin() + static_cast<std::ptrdiff_t>(begin),
-            index.begin() + static_cast<std::ptrdiff_t>(end));
+            index + static_cast<std::ptrdiff_t>(begin),
+            index + static_cast<std::ptrdiff_t>(end));
         std::sort(window_indices.begin(), window_indices.end());
         has_duplicate =
             std::adjacent_find(window_indices.begin(), window_indices.end()) !=
@@ -424,11 +425,13 @@ Certificate evaluate_window(
 // Whole-region evidence: every window, before any application work.
 std::vector<Certificate> evaluate_region(
     const SemanticRequirements& req,
-    const std::vector<int>& index,
-    const Data& A,
+    const int* index,
+    std::size_t index_n,
+    const uint64_t* A_data,
+    std::size_t array_size,
     const ObjectGenerations& generations
 ) {
-    const long long N = static_cast<long long>(index.size());
+    const long long N = static_cast<long long>(index_n);
     const long long window = static_cast<long long>(req.window_size);
 
     const std::size_t window_count = N <= 0
@@ -447,22 +450,22 @@ std::vector<Certificate> evaluate_region(
         const long long e = std::min(s + window, N);
         certs[static_cast<std::size_t>(w)] =
             req.wavefront_requested
-                ? evaluate_wavefront_window(req, index, A.size(),
+                ? evaluate_wavefront_window(req, index, index_n, array_size,
                                             static_cast<int>(w), s, e,
                                             generations)
-                : evaluate_window(req, index, A.size(),
+                : evaluate_window(req, index, index_n, array_size,
                                   static_cast<int>(w), s, e, generations);
     }
 
     // V5.17 alias obligation: compare the actual index-buffer and
     // output-buffer byte ranges. This is region-level evidence (both
     // objects are known here) stamped on every window certificate.
-    const std::size_t index_bytes = index.size() * sizeof(int);
-    const std::size_t output_bytes = A.size() * sizeof(std::uint64_t);
+    const std::size_t index_bytes = index_n * sizeof(int);
+    const std::size_t output_bytes = array_size * sizeof(std::uint64_t);
     const bool disjoint = byte_ranges_disjoint(
-        index.data(), index_bytes, A.data(), output_bytes);
+        index, index_bytes, A_data, output_bytes);
     const std::string alias_id = alias_witness(
-        index.data(), index_bytes, A.data(), output_bytes);
+        index, index_bytes, A_data, output_bytes);
     for (Certificate& cert : certs) {
         cert.alias_status =
             disjoint ? EvidenceStatus::Proved : EvidenceStatus::Disproved;
@@ -496,11 +499,13 @@ std::vector<Certificate> evaluate_region(
 bool validate_certificate(
     const Certificate& cert,
     const SemanticRequirements& req,
-    const std::vector<int>& index,
+    const int* index,
+    std::size_t index_n,
     std::size_t array_size,
     const ObjectGenerations& current,
     std::string& why,
-    const Data* output
+    const uint64_t* output_data,
+    std::size_t output_size
 ) {
     if (cert.region_id != req.region_id) { why = "region mismatch"; return false; }
     if (!req.requirements_hash.empty() &&
@@ -509,7 +514,7 @@ bool validate_certificate(
     }
 
     // Window scope must be a valid slice of the actual input.
-    const long long n = static_cast<long long>(index.size());
+    const long long n = static_cast<long long>(index_n);
     if (cert.window_begin < 0 || cert.window_end < cert.window_begin ||
         cert.window_end > n) {
         why = "window scope outside input";
@@ -543,18 +548,18 @@ bool validate_certificate(
     if (cert.alias_status == EvidenceStatus::Disproved) {
         why = "index and output buffers overlap"; return false;
     }
-    if (output != nullptr) {
-        const std::size_t index_bytes = index.size() * sizeof(int);
-        const std::size_t output_bytes = output->size() * sizeof(std::uint64_t);
+    if (output_data != nullptr) {
+        const std::size_t index_bytes = index_n * sizeof(int);
+        const std::size_t output_bytes = output_size * sizeof(std::uint64_t);
         const bool disjoint = byte_ranges_disjoint(
-            index.data(), index_bytes, output->data(), output_bytes);
+            index, index_bytes, output_data, output_bytes);
         const EvidenceStatus expected =
             disjoint ? EvidenceStatus::Proved : EvidenceStatus::Disproved;
         if (cert.alias_status != expected) {
             why = "alias evidence mismatch"; return false;
         }
         if (cert.alias_witness != alias_witness(
-                index.data(), index_bytes, output->data(), output_bytes)) {
+                index, index_bytes, output_data, output_bytes)) {
             why = "alias witness mismatch"; return false;
         }
         if (!disjoint) {
@@ -1002,10 +1007,11 @@ std::vector<std::vector<long long>> wavefront_partition(
 }
 
 Certificate evaluate_wavefront_window(
-    const SemanticRequirements& req, const std::vector<int>& index,
+    const SemanticRequirements& req, const int* index,
+    std::size_t index_n,
     std::size_t array_size, int window_id, long long begin, long long end,
     const ObjectGenerations& generations) {
-    Certificate cert = evaluate_window(req, index, array_size, window_id,
+    Certificate cert = evaluate_window(req, index, index_n, array_size, window_id,
                                        begin, end, generations);
     if (!req.wavefront_requested ||
         cert.bounds_status != EvidenceStatus::Proved) {

@@ -174,7 +174,7 @@ std::string fp_plan_cache_key(const SemanticRequirements& req,
     };
     std::string key = req.requirements_hash;
     key += "|" + std::to_string(begin) + ":" + std::to_string(end);
-    key += "|" + witness_digest(index, begin, end);
+    key += "|" + witness_digest(index.data(), begin, end);
     key += "|" + hex64_of(dh) + "|" + hex64_of(ih);
     key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_rel));
     key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_abs_ulps));

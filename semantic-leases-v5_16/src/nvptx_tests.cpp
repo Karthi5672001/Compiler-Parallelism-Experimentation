@@ -251,8 +251,8 @@ void test_atomic_direct_submission(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::AtomicParallel;
@@ -277,8 +277,8 @@ void test_staged_direct_submission(ExecutionBackend& staged) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::NearMemoryStaged;
@@ -304,8 +304,8 @@ void test_staged_sparse_direct_submission(ExecutionBackend& staged) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::NearMemoryStaged;
@@ -330,8 +330,8 @@ void test_direct_subspan_and_poll(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 2;
     request.end = 5;
     request.mode = ScheduleMode::ConflictFreeParallel;
@@ -369,8 +369,8 @@ void test_direct_vec2_contiguous(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::ConflictFreeParallel;
@@ -402,9 +402,9 @@ void test_direct_delta_array_cf(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
+    request.index = {index.data(), index.size()};
     request.delta_array = &delta_array;
-    request.output = &output;
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::ConflictFreeParallel;
@@ -438,8 +438,8 @@ void test_direct_constant_sub_atomic(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = 4;
     request.mode = ScheduleMode::AtomicParallel;
@@ -464,9 +464,9 @@ void test_atomic_xor_delta(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
+    request.index = {index.data(), index.size()};
     request.delta_array = &delta_array;
-    request.output = &output;
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = 4;
     request.mode = ScheduleMode::AtomicParallel;
@@ -497,9 +497,9 @@ void test_masked_cf(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
+    request.index = {index.data(), index.size()};
     request.predicate = predicate.data();
-    request.output = &output;
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = 4;
     request.mode = ScheduleMode::ConflictFreeParallel;
@@ -526,9 +526,9 @@ void test_staged_delta_array(ExecutionBackend& staged) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
+    request.index = {index.data(), index.size()};
     request.delta_array = &delta_array;
-    request.output = &output;
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = 4;
     request.mode = ScheduleMode::NearMemoryStaged;
@@ -558,8 +558,8 @@ void test_atomic_min_rejected(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = 2;
     request.mode = ScheduleMode::AtomicParallel;
@@ -584,8 +584,8 @@ void test_pipelined_direct_submissions(ExecutionBackend& pipelined) {
                             long long dest_min, long long span) {
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = 0;
         request.end = static_cast<long long>(index.size());
         request.mode = ScheduleMode::ConflictFreeParallel;
@@ -691,8 +691,8 @@ void test_backend_stats() {
     for (int round = 0; round < 2; ++round) {
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = 0;
         request.end = 4;
         request.mode = ScheduleMode::ConflictFreeParallel;
@@ -723,8 +723,8 @@ void test_unsupported_modes_fail_closed(ExecutionBackend& nvptx) {
         Data output(index.size(), 7);
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = 0;
         request.end = static_cast<long long>(index.size());
         request.mode = mode;
@@ -998,8 +998,8 @@ void test_invalid_span_fails_closed(ExecutionBackend& nvptx) {
 
     ExecutionRequest request;
     request.requirements = &req;
-    request.index = &index;
-    request.output = &output;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
     request.begin = 0;
     request.end = static_cast<long long>(index.size());
     request.mode = ScheduleMode::ConflictFreeParallel;

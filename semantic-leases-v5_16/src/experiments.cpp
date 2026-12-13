@@ -1568,8 +1568,8 @@ int run_metal_sweep() {
             auto make_request = [&](Data& output) {
                 ExecutionRequest request;
                 request.requirements = &req;
-                request.index = &index;
-                request.output = &output;
+                request.index = {index.data(), index.size()};
+                request.output = {output.data(), output.size()};
                 request.begin = 0;
                 request.end = iters;
                 request.mode = ScheduleMode::ConflictFreeParallel;
@@ -1687,8 +1687,8 @@ int run_metal_holdout(const CostModel& current_model) {
             Data output(static_cast<std::size_t>(span), 0);
             ExecutionRequest request;
             request.requirements = &req;
-            request.index = &index;
-            request.output = &output;
+            request.index = {index.data(), index.size()};
+            request.output = {output.data(), output.size()};
             request.begin = 0;
             request.end = iters;
             request.mode = ScheduleMode::ConflictFreeParallel;
@@ -2226,8 +2226,8 @@ int run_nvptx_sweep() {
             auto make_request = [&](Data& output) {
                 ExecutionRequest request;
                 request.requirements = &req;
-                request.index = &index;
-                request.output = &output;
+                request.index = {index.data(), index.size()};
+                request.output = {output.data(), output.size()};
                 request.begin = 0;
                 request.end = iters;
                 request.mode = ScheduleMode::ConflictFreeParallel;
@@ -2364,8 +2364,8 @@ int run_nvptx_holdout(const CostModel& current_model) {
             Data output(static_cast<std::size_t>(span), 0);
             ExecutionRequest request;
             request.requirements = &req;
-            request.index = &index;
-            request.output = &output;
+            request.index = {index.data(), index.size()};
+            request.output = {output.data(), output.size()};
             request.begin = 0;
             request.end = iters;
             request.mode = ScheduleMode::ConflictFreeParallel;
@@ -2582,8 +2582,8 @@ int run_nvptx_energy() {
     while (true) {
         ExecutionRequest request;
         request.requirements = &req;
-        request.index = &index;
-        request.output = &output;
+        request.index = {index.data(), index.size()};
+        request.output = {output.data(), output.size()};
         request.begin = 0;
         request.end = iters;
         request.mode = ScheduleMode::ConflictFreeParallel;
@@ -3256,8 +3256,9 @@ int run_fused_regions(const std::string& contract_filename, long long N,
                     if (!ok) break;
                     ExecutionRequest request;
                     request.requirements = halves[h].req;
-                    request.index = &index;
-                    request.output = halves[h].out;
+                    request.index = {index.data(), index.size()};
+                    request.output = {halves[h].out->data(),
+                                       halves[h].out->size()};
                     request.begin = cert.window_begin;
                     request.end = cert.window_end;
                     request.mode = halves[h].pipe->schedules[w].mode;
@@ -3659,8 +3660,8 @@ int run_fp_certified(const std::string& contract_filename, long long N) {
             for (int r = 0; r < 3; ++r) {
                 Aplan = initial;
                 FpExecutionRequest rq;
-                rq.requirements = &treq; rq.index = &index;
-                rq.deltas = &deltas; rq.plan = &plan; rq.output = &Aplan;
+                rq.requirements = &treq; rq.index = {index.data(), index.size()};
+                rq.deltas = &deltas; rq.plan = &plan; rq.output = {Aplan.data(), Aplan.size()};
                 rq.begin = 0; rq.end = N;
                 CompletionToken tok; std::string w2;
                 auto t0 = Clock::now();
@@ -3668,8 +3669,8 @@ int run_fp_certified(const std::string& contract_filename, long long N) {
                 ts_planned.push_back(milliseconds(t0, Clock::now()));
                 Alegacy = initial;
                 FpExecutionRequest lq;
-                lq.requirements = &treq; lq.index = &index;
-                lq.output = &Alegacy; lq.begin = 0; lq.end = N;
+                lq.requirements = &treq; lq.index = {index.data(), index.size()};
+                lq.output = {Alegacy.data(), Alegacy.size()}; lq.begin = 0; lq.end = N;
                 t0 = Clock::now();
                 backend->submit_fp(lq, tok, w2);
                 ts_legacy.push_back(milliseconds(t0, Clock::now()));
@@ -3986,8 +3987,8 @@ int run_ard_reduce(long long N) {
                 for (int r = 0; r < 3; ++r) {
                     A = initial;
                     FpExecutionRequest rq;
-                    rq.requirements = &treq; rq.index = &index;
-                    rq.deltas = &deltas; rq.plan = &plan; rq.output = &A;
+                    rq.requirements = &treq; rq.index = {index.data(), index.size()};
+                    rq.deltas = &deltas; rq.plan = &plan; rq.output = {A.data(), A.size()};
                     rq.begin = 0; rq.end = N;
                     CompletionToken tok; std::string w2;
                     auto t0 = Clock::now();
