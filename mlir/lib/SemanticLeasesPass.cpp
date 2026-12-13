@@ -2145,10 +2145,6 @@ void detectWavefrontMLIR(func::FuncOp function,
 // conservative: no results, known positive trip, no nested
 // loops or calls in the body.
 void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
-  // TEMP DEBUG (LLVM 23 macOS segfault localisation; remove).
-  std::fprintf(stdout, "[gpu-outline] enter trip=%lld results=%u\n", trip,
-               loop.getNumResults());
-  std::fflush(stdout);
   if (trip <= 0 || loop.getNumResults() != 0) return;
   loop.getContext()->getOrLoadDialect<gpu::GPUDialect>();
   if (loop.getBodyRegion().empty()) return;
@@ -2160,9 +2156,6 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
       bad = true;
   });
   if (bad) return;
-  std::fprintf(stdout, "[gpu-outline] body ok, empty=%d\n",
-               loop.getBodyRegion().empty() ? 1 : 0);
-  std::fflush(stdout);
 
   OpBuilder builder(loop);
   Location loc = loop.getLoc();
@@ -2174,21 +2167,12 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
       builder.create<arith::AddIOp>(loc, cTrip, c255), c256);
   auto launch = builder.create<gpu::LaunchOp>(loc, gridX, c1, c1, c256,
                                       c1, c1);
-  // LLVM 23's gpu.launch builder does not pre-create the body
-  // block (front() on the empty region segfaulted hosted macOS
-  // CI); create it when absent. No-op on LLVM 18. (getRegion(0)
-  // is the version-stable accessor; LaunchOp has no
-  // getBodyRegion() on LLVM 18.)
-  std::fprintf(stdout, "[gpu-outline] launch created\n");
-  std::fflush(stdout);
+  // Defensive: create the launch body block when absent
+  // (getRegion(0) is the version-stable accessor; LaunchOp has
+  // no getBodyRegion() on LLVM 18).
   Region &launchRegion = launch.getOperation()->getRegion(0);
-  std::fprintf(stdout, "[gpu-outline] region0 empty=%d\n",
-               launchRegion.empty() ? 1 : 0);
-  std::fflush(stdout);
   if (launchRegion.empty()) launchRegion.push_back(new Block());
   Block &launchBody = launchRegion.front();
-  std::fprintf(stdout, "[gpu-outline] launchBody ok\n");
-  std::fflush(stdout);
   builder.setInsertionPointToStart(&launchBody);
   Value tid = builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
   Value bid = builder.create<gpu::BlockIdOp>(loc, gpu::Dimension::x);
@@ -2198,12 +2182,7 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   Value inRange = builder.create<arith::CmpIOp>(loc,
                                         arith::CmpIPredicate::ult, iv,
                                         cTrip);
-  std::fprintf(stdout, "[gpu-outline] thread ops ok\n");
-  std::fflush(stdout);
   auto ifOp = builder.create<scf::IfOp>(loc, inRange, false);
-  std::fprintf(stdout, "[gpu-outline] if created then-empty=%d\n",
-               ifOp.getThenRegion().empty() ? 1 : 0);
-  std::fflush(stdout);
   if (ifOp.getThenRegion().empty())
     ifOp.getThenRegion().push_back(new Block());
   // scf.if builder pre-creates region terminators; drop the
@@ -2214,25 +2193,19 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   builder.setInsertionPointToStart(&thenBlock);
   IRMapping mapping;
   mapping.map(loop.getInductionVar(), iv);
-  int cloneIdx = 0;
   for (Operation &op : body) {
     if (isa<scf::YieldOp>(op)) continue;
-    std::fprintf(stdout, "[gpu-outline] clone %d %s\n", cloneIdx++,
-                 op.getName().getStringRef().data());
-    std::fflush(stdout);
     builder.clone(op, mapping);
   }
-  std::fprintf(stdout, "[gpu-outline] clones done\n");
-  std::fflush(stdout);
   builder.setInsertionPointToEnd(&ifOp.getThenRegion().front());
   builder.create<scf::YieldOp>(loc);
   builder.setInsertionPointToEnd(&launchBody);
-  builder.create<gpu::TerminatorOp>(loc);
-  std::fprintf(stdout, "[gpu-outline] erasing loop\n");
-  std::fflush(stdout);
+  // Builders pre-create the launch terminator on supported MLIR
+  // versions; appending a second one yields invalid IR that
+  // newer printers/verifiers reject (hosted macOS segfault).
+  if (launchBody.empty() || !isa<gpu::TerminatorOp>(launchBody.back()))
+    builder.create<gpu::TerminatorOp>(loc);
   loop.erase();
-  std::fprintf(stdout, "[gpu-outline] done\n");
-  std::fflush(stdout);
 }
 
 struct SemanticLeasesPass
