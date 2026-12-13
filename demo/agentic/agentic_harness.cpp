@@ -328,6 +328,7 @@ int main(int argc, char** argv) {
             out << verdict.dump() << "\n";
             out.flush();
         };
+        try {
         // ---- Gate 1: schema ----
         std::string invalid;
         if (!prop.is_object()) invalid = "not_an_object";
@@ -335,6 +336,7 @@ int main(int argc, char** argv) {
                                      "transforms", "rationale"}))
             invalid = "unknown_top_level_key";
         else if (!prop.contains("proposal_version") ||
+                 !prop["proposal_version"].is_number_integer() ||
                  prop["proposal_version"].get<int>() != 1)
             invalid = "bad_proposal_version";
         else if (!prop.contains("transforms") ||
@@ -367,6 +369,10 @@ int main(int argc, char** argv) {
                 }
                 auto try_tol = [&](const char* key, double& dst) {
                     if (!tr.contains(key)) return;
+                    if (!tr[key].is_number()) {
+                        bad_param = true;
+                        return;
+                    }
                     double v = tr[key].get<double>();
                     if (!(v >= 0.0) || v > 0.1 || !std::isfinite(v)) {
                         bad_param = true;
@@ -379,7 +385,10 @@ int main(int argc, char** argv) {
                 try_tol("rel_tol", rel);
                 // abs_ulps range differs; validate separately.
                 if (tr.contains("abs_ulps")) {
-                    double v = tr["abs_ulps"].get<double>();
+                    if (!tr["abs_ulps"].is_number()) {
+                        bad_param = true;
+                    }
+                    double v = bad_param ? 0.0 : tr["abs_ulps"].get<double>();
                     if (!(v >= 0.0) || v > 1e6 || !std::isfinite(v)) {
                         bad_param = true;
                     } else {
@@ -399,15 +408,29 @@ int main(int argc, char** argv) {
                 }
                 req.fp_error_tolerance_rel = rel;
                 req.fp_error_tolerance_abs_ulps = absu;
-                if (tr.contains("stream_budget"))
+                if (tr.contains("stream_budget")) {
+                    if (!tr["stream_budget"].is_boolean()) {
+                        invalid = "fp_plan_bad_value";
+                        break;
+                    }
                     req.fp_error_stream_budget =
                         tr["stream_budget"].get<bool>();
-                if (tr.contains("deterministic_cross_device"))
+                }
+                if (tr.contains("deterministic_cross_device")) {
+                    if (!tr["deterministic_cross_device"].is_boolean()) {
+                        invalid = "fp_plan_bad_value";
+                        break;
+                    }
                     req.fp_deterministic_cross_device =
                         tr["deterministic_cross_device"].get<bool>();
+                }
             } else if (tk == "parallelise") {
                 if (!closed_keys(tr, {"kind", "mode"})) {
                     invalid = "parallelise_unknown_key";
+                    break;
+                }
+                if (tr.contains("mode") && !tr["mode"].is_string()) {
+                    invalid = "parallelise_bad_mode";
                     break;
                 }
                 mode_hint = tr.value("mode", std::string("auto"));
@@ -420,6 +443,10 @@ int main(int argc, char** argv) {
             } else if (tk == "backend") {
                 if (!closed_keys(tr, {"kind", "prefer"})) {
                     invalid = "backend_unknown_key";
+                    break;
+                }
+                if (tr.contains("prefer") && !tr["prefer"].is_string()) {
+                    invalid = "backend_bad_value";
                     break;
                 }
                 backend_pref = tr.value("prefer", std::string("cpu"));
@@ -437,6 +464,10 @@ int main(int argc, char** argv) {
             } else if (tk == "window") {
                 if (!closed_keys(tr, {"kind", "size"})) {
                     invalid = "window_unknown_key";
+                    break;
+                }
+                if (tr.contains("size") && !tr["size"].is_number_integer()) {
+                    invalid = "window_bad_value";
                     break;
                 }
                 long long sz = tr.value("size", 0LL);
@@ -891,6 +922,10 @@ int main(int argc, char** argv) {
             const bool profitable = base.seq_ms / ms >= 0.95;
             verdict["profitable"] = profitable;
             emit("ACCEPTED", profitable ? "ok" : "legal_unprofitable");
+        }
+        } catch (const std::exception& e) {
+            verdict["oracle_ok"] = false;
+            emit("INVALID", std::string("exception:") + slug(e.what()));
         }
     }
 
