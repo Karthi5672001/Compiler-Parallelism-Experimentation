@@ -568,6 +568,14 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   fusion/inspector persistence and GPU wavefront/TMA remain
   deferred (batching+pipelining already in place; measured
   overhead is evidence/validation + managed-copy bound).
+- P4 overhead profiling (2026-12-13): benefit-demo stage
+  breakdown shows pipeline stages (evidence+validation+
+  scheduling ≈ 6 ms) are not the bottleneck at 2M iterations;
+  executor per-batch copies/leases (CPU) and managed-memory
+  page migration (NVPTX, ~250 ms) dominate. Validator already
+  uses epoch-stamped tables with fused bounds/span/sector
+  passes (V5.9b) — further fusion assessed and rejected
+  (would add table scans). Details in `FULL_COMPILER_PLAN.md` P4.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
