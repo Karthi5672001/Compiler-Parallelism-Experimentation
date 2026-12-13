@@ -1079,6 +1079,22 @@ bool sl_dispatch_region_fp(const char* contract_path, int region,
                            const int* index, std::size_t n, float* output,
                            std::size_t capacity, const float* delta_array,
                            const DispatchFallback* fallback);
+// A1-generated calls: select the region by requirements_hash.
+// contract_path may be nullptr (embedded SEML records). capacity
+// < 0 derives the live range from the index stream. No fallback
+// parameter: generated code falls through to the original loop.
+extern "C" bool sl_dispatch_region_int_by_hash(const char* contract_path,
+                                               const char* hash,
+                                               const int* index, std::size_t n,
+                                               std::uint64_t* output,
+                                               std::int64_t capacity,
+                                               const std::uint64_t* delta_array);
+extern "C" bool sl_dispatch_region_fp_by_hash(const char* contract_path,
+                                              const char* hash,
+                                              const int* index, std::size_t n,
+                                              float* output,
+                                              std::int64_t capacity,
+                                              const float* delta_array);
 
 // Plan D Phase 3: deep re-derivation of a certified plan against
 // a certificate's FP fields (independent recomputation).

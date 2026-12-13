@@ -47,7 +47,10 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/PassManager.h"
+#include <cstring>
+#include <map>
 #include "llvm/Passes/PassBuilder.h"
 #if __has_include("llvm/Plugins/PassPlugin.h")
 #include "llvm/Plugins/PassPlugin.h"
@@ -689,6 +692,13 @@ struct RegionInfo {
   std::vector<std::pair<std::string, std::string>> memoryClasses;
   // V5.17: deterministic identity over the semantic fields.
   std::string requirementsHash;
+  // A1 automation stash (not hashed/serialised): loop + operand
+  // SSA values for the preheader-dispatch transform.
+  llvm::Loop *loop = nullptr;
+  llvm::Value *indexBaseVal = nullptr;
+  llvm::Value *outputBaseVal = nullptr;
+  llvm::Value *deltaBaseVal = nullptr;  // array-delta GEP base only
+  llvm::BasicBlock *storeBlock = nullptr;
 };
 
 std::string regionHash(const RegionInfo &info) {
@@ -2018,6 +2028,7 @@ void collectFunctionRegions(llvm::Function &F,
       std::string deltaKind = "work";
       long long deltaConstant = 0;
       std::string deltaBase;
+      llvm::Value *deltaBaseVal = nullptr;
       if (isOverwrite) {
         auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(
             stripCasts(llvm::dyn_cast<llvm::LoadInst>(deltaOperand)
@@ -2027,6 +2038,7 @@ void collectFunctionRegions(llvm::Function &F,
         }
         deltaKind = "array";
         deltaBase = baseName(gep->getOperand(0), "B", F);
+        deltaBaseVal = gep->getOperand(0);
       } else if (auto *constant =
                      llvm::dyn_cast<llvm::ConstantInt>(
                          stripCasts(deltaOperand))) {
@@ -2057,6 +2069,7 @@ void collectFunctionRegions(llvm::Function &F,
         }
         deltaKind = "array";
         deltaBase = baseName(gep->getOperand(0), "B", F);
+        deltaBaseVal = gep->getOperand(0);
       }
 
       if (fpRelaxed && deltaKind == "work") {
@@ -2128,6 +2141,11 @@ void collectFunctionRegions(llvm::Function &F,
       info.fpBits = fpBits;
       info.noSignedWrap = noSignedWrap;
       info.noUnsignedWrap = noUnsignedWrap;
+      info.loop = loop;
+      info.indexBaseVal = indexGep->getOperand(0);
+      info.outputBaseVal = outGep->getOperand(0);
+      info.deltaBaseVal = deltaBaseVal;
+      info.storeBlock = store->getParent();
       computeMemoryClasses(F, info);
       info.requirementsHash = regionHash(info);
 
@@ -2140,6 +2158,221 @@ void collectFunctionRegions(llvm::Function &F,
 // Module-level driver: collect regions from every function before
 // emitting, so a module with several recognized functions produces one
 // document with all of them (BUGS #12/#10 multi-function scoping).
+
+// --- A1 automation transform (docs/plans/AUTOMATION.md) ---
+// For eligible indirect-update regions, insert a preheader call
+// to the runtime dispatcher (by-hash, embedded contract) with a
+// conditional branch over the original loop: success skips the
+// loop (dispatcher committed results), failure falls through and
+// the original loop executes on untouched buffers. No loop body
+// is cloned or removed. Everything is refuse-safe: any extraction
+// or eligibility failure leaves the region annotation-only.
+
+// Resolve a scalar/pointer SSA value usable at the preheader:
+// chase casts, zero-index GEPs, and alloca loads (first stored
+// value). Refuse (nullptr) on field GEPs, non-alloca loads, call
+// results, and values not dominating the preheader terminator.
+llvm::Value *automate_preheader_value(llvm::Value *v, llvm::Function &F,
+                                      llvm::DominatorTree &DT,
+                                      llvm::BasicBlock *preheader) {
+  for (int iter = 0; iter < 16; ++iter) {
+    v = stripCasts(v);
+    if (!v) return nullptr;
+    if (llvm::isa<llvm::Argument>(v)) return v;
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v)) {
+      bool allZero = true;
+      for (unsigned i = 1; i < gep->getNumOperands(); ++i) {
+        auto *c = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(i));
+        if (!c || !c->isZero()) { allZero = false; break; }
+      }
+      if (!allZero) return nullptr;
+      v = gep->getPointerOperand();
+      continue;
+    }
+    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
+      auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(
+          stripCasts(ld->getPointerOperand()));
+      if (!alloca) return nullptr;
+      llvm::Value *found = firstStoredValue(alloca, F);
+      if (!found) return nullptr;
+      v = found;
+      continue;
+    }
+    break;
+  }
+  if (!v) return nullptr;
+  if (auto *inst = llvm::dyn_cast<llvm::Instruction>(v)) {
+    if (!DT.dominates(inst, preheader->getTerminator())) return nullptr;
+  }
+  return v;
+}
+
+// Trip-count SSA for the dispatcher: bound - start (+1 for <= forms),
+// computed with B at the preheader terminator. nullptr = refuse.
+llvm::Value *automate_trip_value(llvm::Loop *L, llvm::Function &F,
+                                 llvm::DominatorTree &DT,
+                                 llvm::BasicBlock *preheader,
+                                 llvm::IRBuilder<> &B) {
+  auto *ivAlloca = loopIVAlloca(L);
+  if (!ivAlloca) return nullptr;
+  auto *exiting = L->getExitingBlock();
+  if (!exiting) return nullptr;
+  auto *br = llvm::dyn_cast<llvm::BranchInst>(exiting->getTerminator());
+  auto *icmp = (br && br->isConditional())
+                   ? llvm::dyn_cast<llvm::ICmpInst>(br->getCondition())
+                   : nullptr;
+  if (!icmp) return nullptr;
+  const bool ivLeft = isLoadFromAlloca(icmp->getOperand(0), ivAlloca);
+  const bool ivRight = isLoadFromAlloca(icmp->getOperand(1), ivAlloca);
+  if (ivLeft == ivRight) return nullptr;
+  const auto pred = icmp->getPredicate();
+  const bool plain = (ivLeft && (pred == llvm::ICmpInst::ICMP_ULT ||
+                                 pred == llvm::ICmpInst::ICMP_SLT)) ||
+                     (ivRight && (pred == llvm::ICmpInst::ICMP_UGT ||
+                                  pred == llvm::ICmpInst::ICMP_SGT));
+  const bool plusOne = (ivLeft && (pred == llvm::ICmpInst::ICMP_ULE ||
+                                   pred == llvm::ICmpInst::ICMP_SLE)) ||
+                       (ivRight && (pred == llvm::ICmpInst::ICMP_UGE ||
+                                    pred == llvm::ICmpInst::ICMP_SGE));
+  if (!plain && !plusOne) return nullptr;
+  llvm::Value *bound = automate_preheader_value(
+      icmp->getOperand(ivLeft ? 1 : 0), F, DT, preheader);
+  llvm::Value *startRaw = firstStoredValue(ivAlloca, F);
+  if (!startRaw) return nullptr;
+  llvm::Value *start = automate_preheader_value(startRaw, F, DT, preheader);
+  if (!bound || !start) return nullptr;
+  auto to_i64 = [&](llvm::Value *x) -> llvm::Value * {
+    if (x->getType()->isIntegerTy(64)) return x;
+    if (x->getType()->isIntegerTy(32)) return B.CreateSExt(x, B.getInt64Ty());
+    return nullptr;
+  };
+  llvm::Value *b64 = to_i64(bound);
+  llvm::Value *s64 = to_i64(start);
+  if (!b64 || !s64) return nullptr;
+  llvm::Value *trip = B.CreateSub(b64, s64);
+  if (plusOne) trip = B.CreateAdd(trip, B.getInt64(1));
+  return trip;
+}
+
+// Principled predication check for A1 eligibility: the store is
+// predicated iff a conditional branch belonging to this same loop
+// (not a nested subloop, e.g. an inlined helper's loop) dominates
+// it. Overrides recogniser masked=true false positives from
+// nested-loop dominator chains (benefit-demo shape).
+bool automate_store_unpredicated(llvm::Loop *L, llvm::BasicBlock *storeBB,
+                                 llvm::DominatorTree &DT,
+                                 llvm::LoopInfo &LI) {
+  if (!storeBB || !L || !DT.getNode(storeBB)) return false;
+  auto *node = DT.getNode(storeBB)->getIDom();
+  while (node) {
+    llvm::BasicBlock *bb = node->getBlock();
+    if (bb == L->getHeader()) return true;
+    if (auto *cbr = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator())) {
+      if (cbr->isConditional() && LI.getLoopFor(bb) == L) return false;
+    }
+    node = node->getIDom();
+  }
+  return false;
+}
+
+bool automate_one_region(llvm::Module &M, RegionInfo &info,
+                         llvm::DominatorTree &DT, llvm::LoopInfo &LI,
+                         const std::map<llvm::Loop *, int> &loopUseCount) {
+  using namespace llvm;
+  auto refuse = [&](const char *why) {
+    llvm::errs() << "indirect-update: automate refused for "
+                 << info.functionName << ": " << why << "\n";
+    return false;
+  };
+  if (info.kind != "indirect_update") return refuse("kind");
+  if (info.wavefront) return refuse("wavefront");
+  if (info.masked &&
+      !automate_store_unpredicated(info.loop, info.storeBlock, DT, LI)) {
+    return refuse("masked");
+  }
+  if (info.unknownCalls) return refuse("unknown_calls");
+  if (!info.loop || !info.indexBaseVal || !info.outputBaseVal) {
+    return refuse("missing loop/operands");
+  }
+  if (info.fpRelaxed && info.fpBits != 32) return refuse("fp64 (v1 float only)");
+  auto itc = loopUseCount.find(info.loop);
+  if (itc == loopUseCount.end() || itc->second != 1) {
+    return refuse("loop shared by multiple regions");
+  }
+  Loop *L = info.loop;
+  BasicBlock *preheader = L->getLoopPreheader();
+  BasicBlock *exitBB = L->getExitBlock();
+  if (!preheader) return refuse("no preheader");
+  if (!exitBB) return refuse("no unique exit");
+  auto *term = dyn_cast<BranchInst>(preheader->getTerminator());
+  if (!term || term->isConditional() ||
+      term->getSuccessor(0) != L->getHeader()) {
+    return refuse("preheader terminator");
+  }
+  for (BasicBlock *bb : L->blocks()) {
+    for (Instruction &I : *bb) {
+      if (isa<LandingPadInst>(I) || isa<InvokeInst>(I)) {
+        return refuse("landing pad/invoke");
+      }
+    }
+  }
+  Function &F = *info.function;
+  Value *indexVal =
+      automate_preheader_value(info.indexBaseVal, F, DT, preheader);
+  Value *outputVal =
+      automate_preheader_value(info.outputBaseVal, F, DT, preheader);
+  if (!indexVal) return refuse("index base");
+  if (!outputVal) return refuse("output base");
+  Value *deltaVal = nullptr;
+  if (info.deltaKind == "array") {
+    if (!info.deltaBaseVal) return refuse("delta base missing");
+    deltaVal = automate_preheader_value(info.deltaBaseVal, F, DT, preheader);
+    if (!deltaVal) return refuse("delta base");
+  }
+  IRBuilder<> B(term);
+  Value *trip = automate_trip_value(L, F, DT, preheader, B);
+  if (!trip) return refuse("trip count");
+
+  // Hash constant global (reused across regions with equal hash).
+  LLVMContext &Ctx = M.getContext();
+  const std::string hashName = "__sl_region_hash_" + info.requirementsHash;
+  GlobalVariable *hashGlobal = M.getGlobalVariable(hashName);
+  if (!hashGlobal) {
+    hashGlobal = new GlobalVariable(
+        M, ArrayType::get(B.getInt8Ty(), info.requirementsHash.size() + 1),
+        false, GlobalValue::PrivateLinkage,
+        ConstantDataArray::getString(Ctx, info.requirementsHash), hashName);
+  }
+  const char *fnName = info.fpRelaxed ? "sl_dispatch_region_fp_by_hash"
+                                      : "sl_dispatch_region_int_by_hash";
+  Function *disp = M.getFunction(fnName);
+  if (!disp) {
+    auto *ptrTy = outputVal->getType();
+    // Must match the C++ signature exactly:
+    // (contract_path, hash, index, n, output, capacity, delta).
+    auto *ft = FunctionType::get(B.getInt1Ty(),
+                                 {ptrTy, hashGlobal->getType(),
+                                  indexVal->getType(), B.getInt64Ty(),
+                                  outputVal->getType(), B.getInt64Ty(), ptrTy},
+                                 false);
+    disp = Function::Create(ft, GlobalValue::ExternalLinkage, fnName, M);
+  }
+  Value *deltaArg = deltaVal
+                        ? deltaVal
+                        : ConstantPointerNull::get(cast<PointerType>(
+                              disp->getFunctionType()->getParamType(6)));
+  Value *nullPtr = ConstantPointerNull::get(cast<PointerType>(
+      disp->getFunctionType()->getParamType(0)));
+  Value *ok = B.CreateCall(disp, {nullPtr, hashGlobal, indexVal, trip,
+                                  outputVal, B.getInt64(-1), deltaArg});
+  B.CreateCondBr(ok, exitBB, L->getHeader());
+  term->eraseFromParent();
+  llvm::errs() << "indirect-update: automated region function="
+               << info.functionName << " hash=" << info.requirementsHash
+               << " fp=" << (info.fpRelaxed ? "32" : "int") << "\n";
+  return true;
+}
+
 struct IndirectUpdateModulePass
     : public llvm::PassInfoMixin<IndirectUpdateModulePass> {
   llvm::PreservedAnalyses run(llvm::Module &M,
@@ -2222,7 +2455,32 @@ struct IndirectUpdateModulePass
                    << " wrote=" << path << "\n";
     }
 
-    return llvm::PreservedAnalyses::all();
+    // A1 automation (opt-in via driver flag -> env): insert
+    // preheader dispatch for eligible regions. Default off keeps
+    // the annotation-only behaviour byte-identical.
+    bool automatedAny = false;
+    const char *automateEnv = std::getenv("INDIRECT_UPDATE_AUTOMATE");
+    if (automateEnv && std::strcmp(automateEnv, "0") != 0) {
+      std::map<llvm::Loop *, int> loopUseCount;
+      for (auto &info : regions) {
+        if (info.loop) ++loopUseCount[info.loop];
+      }
+      for (auto &info : regions) {
+        if (!info.function) continue;
+        llvm::DominatorTree &DT =
+            FAM.getResult<llvm::DominatorTreeAnalysis>(*info.function);
+        llvm::LoopInfo &LI =
+            FAM.getResult<llvm::LoopAnalysis>(*info.function);
+        const bool changed =
+            automate_one_region(M, info, DT, LI, loopUseCount);
+        automatedAny |= changed;
+        if (changed) {
+          FAM.invalidate(*info.function, llvm::PreservedAnalyses::none());
+        }
+      }
+    }
+    return automatedAny ? llvm::PreservedAnalyses::none()
+                        : llvm::PreservedAnalyses::all();
   }
 
 private:

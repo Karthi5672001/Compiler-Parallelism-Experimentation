@@ -657,8 +657,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   `SEMANTIC_LEASES_DISABLE=1`), embedded-SEML loading when the
   contract path is null. Stage-6 `test_dispatcher` covers int/FP
   commit, OOB fallback untouched, disable-env fallback loop —
-  gate green (205 PASS) in WSL2. A1 outlining transform designed
-  in `docs/plans/AUTOMATION.md`, not yet implemented.
+  gate green (205 PASS) in WSL2. A1 implemented same day:
+  preheader-dispatch transform in the LLVM pass behind
+  `--semantic-leases-automate` (hash-keyed dispatcher variants,
+  refuse-safe eligibility incl. principled masked check that
+  overrides nested-loop false positives; original loop retained
+  as fallback). Corpus gates (present/absent/off/masked) green;
+  `demo/automated` acceptance: no runtime call in source,
+  identical results with CF=500 leased modes under `SL_PROFILE`,
+  disable-env falls back correctly. Full gate green (207 PASS).
 - PIC deposition simulation (`demo/pic_sim/`, 2026-12-13):
   particle-in-cell charge deposition (`rho[idx[p]] += w[p]`,
   int64 fixed-point + float variants) with tunable conflict

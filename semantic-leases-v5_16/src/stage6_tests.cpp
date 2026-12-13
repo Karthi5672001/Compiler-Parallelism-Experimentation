@@ -1562,6 +1562,25 @@ void test_dispatcher() {
         check(ok && !ctx.called && close,
               "dispatcher fp commits certified result without fallback");
     }
+
+    {   // A1 by-hash entry (extern "C"): correct hash commits with
+        // capacity derived from the index stream (capacity < 0).
+        std::uint64_t out[6];
+        std::memcpy(out, initial, sizeof(out));
+        const bool ok = sl_dispatch_region_int_by_hash(
+            path.c_str(), "8899aabbccddeeff", index, n, out, -1, w);
+        check(ok && std::memcmp(out, oracle, sizeof(out)) == 0,
+              "dispatcher by-hash int commits (derived capacity)");
+    }
+    {   // Unknown hash: no commit, output untouched (generated code
+        // would fall through to the original loop).
+        std::uint64_t out[6];
+        std::memcpy(out, initial, sizeof(out));
+        const bool ok = sl_dispatch_region_int_by_hash(
+            path.c_str(), "0000000000000000", index, n, out, -1, w);
+        check(!ok && std::memcmp(out, initial, sizeof(out)) == 0,
+              "dispatcher by-hash unknown hash touches nothing");
+    }
 }
 
 void test_wavefront_boundary() {

@@ -1,6 +1,7 @@
 # Automation plan — leased execution with zero programmer input
 
-Status: A0 done 2026-12-13; A1 designed, not implemented.
+Status: A0 done 2026-12-13; A1 implemented 2026-12-13 for
+`indirect_update` regions (int + FP32; wavefront excluded).
 Companion: `docs/COMPILER_ABI.md` §6 (annotation-only guarantee —
 A1 changes this *only* behind an explicit build flag).
 

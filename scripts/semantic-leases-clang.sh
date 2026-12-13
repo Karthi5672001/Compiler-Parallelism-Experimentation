@@ -40,6 +40,7 @@ usage() {
   echo "  --semantic-leases-out=<contract.json>  contract sidecar path"
   echo "  --semantic-leases-no-link              emit annotated bitcode to -o"
   echo "  --semantic-leases-link-runtime         link the runtime archive"
+  echo "  --semantic-leases-automate             insert preheader dispatch (A1)"
   echo "  -I/-D/-std=...                         forwarded to IR generation"
   echo "  -MD/-MMD/-MF <file>                    depfile generation"
   echo "  @file                                  response file (whitespace-split)"
@@ -63,6 +64,7 @@ OUT=""
 CONTRACT=""
 NO_LINK=0
 LINK_RUNTIME=0
+AUTOMATE=0
 DEP_MODE=""
 DEP_FILE=""
 SOURCES=()
@@ -80,6 +82,7 @@ while [[ $# -gt 0 ]]; do
     --semantic-leases-out) shift; CONTRACT="${1:?--semantic-leases-out needs a value}" ;;
     --semantic-leases-no-link) NO_LINK=1 ;;
     --semantic-leases-link-runtime) LINK_RUNTIME=1 ;;
+    --semantic-leases-automate) AUTOMATE=1 ;;
     -o) shift; OUT="${1:?}" ;;
     -o*) OUT="${1#-o}" ;;
     -I|-D) IRFLAGS+=("$1$2"); PASSTHROUGH+=("$1$2"); shift ;;
@@ -146,7 +149,10 @@ fi
 
 # 2. Link modules, run pass once over the linked module.
 "$LLVMLINK_BIN" "${BC_FILES[@]}" -o "$TMP/linked.bc"
-INDIRECT_UPDATE_REQUIREMENTS_OUT="$CONTRACT" \
+AUTOMATE_ENV=()
+[[ "$AUTOMATE" == "1" ]] && AUTOMATE_ENV=(INDIRECT_UPDATE_AUTOMATE=1)
+env INDIRECT_UPDATE_REQUIREMENTS_OUT="$CONTRACT" \
+  ${AUTOMATE_ENV[@]+"${AUTOMATE_ENV[@]}"} \
   "$OPT_BIN" -load-pass-plugin="$PLUGIN" -passes=indirect-update \
   "$TMP/linked.bc" -o "$TMP/opt.bc" 2>"$TMP/opt.log" || {
     cat "$TMP/opt.log" >&2

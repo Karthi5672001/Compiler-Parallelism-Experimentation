@@ -425,6 +425,32 @@ else
   failures=$((failures+1))
 fi
 
+echo "== Automation transform (A1) =="
+check_automate() {  # $1=corpus $2=expect present|absent $3=on|off
+  local name="$1" expect="$2" mode="$3"
+  local ll="$TMP/${name}_auto.ll" out="$TMP/${name}_auto_out.ll"
+  "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -fno-discard-value-names -Xclang \
+    -disable-O0-optnone -emit-llvm -S "$HERE/positive/$name.cpp" -o "$ll" 2>/dev/null
+  if [[ "$mode" == "on" ]]; then
+    INDIRECT_UPDATE_AUTOMATE=1 INDIRECT_UPDATE_REQUIREMENTS_OUT="$TMP/${name}_auto.json" \
+      "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" -passes=indirect-update "$ll" -o "$out" 2>/dev/null
+  else
+    INDIRECT_UPDATE_REQUIREMENTS_OUT="$TMP/${name}_auto.json" \
+      "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" -passes=indirect-update "$ll" -o "$out" 2>/dev/null
+  fi
+  local got=absent
+  if grep -q "sl_dispatch_region_.*_by_hash" "$out"; then got=present; fi
+  if [[ "$got" == "$expect" ]]; then
+    echo "PASS: automate $name ($mode -> $got)"
+  else
+    echo "FAIL: automate $name ($mode -> $got, want $expect)"; failures=$((failures+1))
+  fi
+}
+check_automate indirect_add present on
+check_automate indirect_add absent off
+check_automate indirect_masked absent on
+check_automate fp_indirect_add present on
+
 if [[ $failures -eq 0 ]]; then
   echo "ALL LLVM PASS TESTS PASSED"
   exit 0
