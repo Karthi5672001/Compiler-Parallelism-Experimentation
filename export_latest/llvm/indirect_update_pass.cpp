@@ -38,6 +38,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/JSON.h"
 #include <set>
+#include <tuple>
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -1914,6 +1915,34 @@ struct IndirectUpdateModulePass
     std::vector<RegionInfo> regions;
     for (llvm::Function &F : M) {
       collectFunctionRegions(F, FAM, regions);
+    }
+    // Scaling S0 dedup: optimisation pipelines (unrolling/vectorizer
+    // cloning) duplicate a loop several times before this pass runs
+    // at OptimizerLastEP. The clones' contract hashes differ (the
+    // index expression gains affine offsets, e.g. 4*iv+1/+2/+3), so
+    // dedup on semantic identity minus index-expression/trip:
+    // (function, bases, kind, reduction, delta source, masking, FP
+    // mode, wavefront shape). The runtime re-derives evidence per
+    // window from the actual index data, so keeping the first
+    // clone's record is sound; loops differing in any key field
+    // (different bases, deltas, kinds) are preserved.
+    {
+      using DedupKey = std::tuple<std::string, std::string, std::string,
+                                  std::string, std::string, std::string,
+                                  long long, bool, bool, long long, long long>;
+      std::set<DedupKey> seen;
+      std::vector<RegionInfo> deduped;
+      deduped.reserve(regions.size());
+      for (auto &info : regions) {
+        DedupKey key{info.functionName, info.indexBase, info.outputBase,
+                     info.kind,           info.reduction, info.deltaKind,
+                     info.deltaConstant,  info.masked,    info.fpRelaxed,
+                     info.waveWidth,      info.waveMinDistance};
+        if (seen.insert(std::move(key)).second) {
+          deduped.push_back(std::move(info));
+        }
+      }
+      regions = std::move(deduped);
     }
     if (regions.empty()) {
       // One contract shape always (V5.17): an empty `regions` array is
