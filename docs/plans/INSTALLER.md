@@ -1,5 +1,14 @@
 # One-command installer plan (2026-12-13)
 
+**Status: IMPLEMENTED 2026-12-13** (`scripts/install.sh`, driver
+auto-link default + `-c` handling, CMake install rules).
+Acceptance verified in WSL2 from a fresh prefix: shim `clang++`
+with no Semantic-Leases flags builds `demo/automated` with leased
+execution taken (CF=500 under `SL_PROFILE`, identical results),
+`-c` compile-only works, and the benefit demo links the runtime
+automatically. Windows/MSYS2 variant and prebuilt binaries remain
+future work (see Out of scope).
+
 Goal: **one installation command, then zero programmer work** —
 existing `make`/`cmake`/`clang++` invocations transparently build
 with the Semantic Leases pass + runtime (ccache-style compiler

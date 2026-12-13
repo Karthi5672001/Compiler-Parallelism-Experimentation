@@ -39,7 +39,8 @@ usage() {
   echo "usage: semantic-leases-clang.sh [flags] -o <prog> <src1.cpp> [src2.cpp ...]"
   echo "  --semantic-leases-out=<contract.json>  contract sidecar path"
   echo "  --semantic-leases-no-link              emit annotated bitcode to -o"
-  echo "  --semantic-leases-link-runtime         link the runtime archive"
+  echo "  --semantic-leases-link-runtime         link the runtime archive (default on)"
+  echo "  --semantic-leases-no-runtime           do not link the runtime archive"
   echo "  --semantic-leases-automate             insert preheader dispatch (A1)"
   echo "  -I/-D/-std=...                         forwarded to IR generation"
   echo "  -MD/-MMD/-MF <file>                    depfile generation"
@@ -63,8 +64,11 @@ set -- ${EXPANDED[@]+"${EXPANDED[@]}"}
 OUT=""
 CONTRACT=""
 NO_LINK=0
-LINK_RUNTIME=0
+LINK_RUNTIME=1
 AUTOMATE=0
+COMPILE_ONLY=0
+SHARED=0
+OUT_SET=0
 DEP_MODE=""
 DEP_FILE=""
 SOURCES=()
@@ -82,9 +86,12 @@ while [[ $# -gt 0 ]]; do
     --semantic-leases-out) shift; CONTRACT="${1:?--semantic-leases-out needs a value}" ;;
     --semantic-leases-no-link) NO_LINK=1 ;;
     --semantic-leases-link-runtime) LINK_RUNTIME=1 ;;
+    --semantic-leases-no-runtime) LINK_RUNTIME=0 ;;
     --semantic-leases-automate) AUTOMATE=1 ;;
-    -o) shift; OUT="${1:?}" ;;
-    -o*) OUT="${1#-o}" ;;
+    -o) shift; OUT="${1:?}"; OUT_SET=1 ;;
+    -o*) OUT="${1#-o}"; OUT_SET=1 ;;
+    -c) COMPILE_ONLY=1; PASSTHROUGH+=("$1") ;;
+    -shared) SHARED=1; PASSTHROUGH+=("$1") ;;
     -I|-D) IRFLAGS+=("$1$2"); PASSTHROUGH+=("$1$2"); shift ;;
     -I*|-D*|-std=*|-g*|-fopenmp*) IRFLAGS+=("$1"); PASSTHROUGH+=("$1") ;;
     *.c|*.cc|*.cpp|*.cxx) SOURCES+=("$1") ;;
@@ -169,7 +176,7 @@ fi
 
 # 3. Optional runtime archive (hash-cached).
 RUNTIME_LIB=""
-if [[ "$LINK_RUNTIME" == "1" ]]; then
+if [[ "$LINK_RUNTIME" == "1" && "$COMPILE_ONLY" != "1" && "$SHARED" != "1" ]]; then
   RT_DIR="$ROOT/semantic-leases-v5_16"
   CACHE_BASE="${TMPDIR:-/tmp}/semantic-leases-runtime"
   mkdir -p "$CACHE_BASE"
@@ -214,6 +221,9 @@ if [[ -n "$RUNTIME_LIB" ]]; then
     LINK_FLAGS+=(-framework Metal -framework Foundation
                  -L/opt/homebrew/opt/libomp/lib)
   fi
+fi
+if [[ "$COMPILE_ONLY" == "1" && "$OUT_SET" != "1" ]]; then
+  OUT="$(basename "${SOURCES[0]}" | sed 's/\.[^.]*$//').o"
 fi
 "$CLANGXX_BIN" "$TMP/opt.bc" ${PASSTHROUGH[@]+"${PASSTHROUGH[@]}"} \
   ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} -o "$OUT"

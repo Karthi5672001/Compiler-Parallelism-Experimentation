@@ -218,3 +218,11 @@ add_test(NAME executor COMMAND contract_test --executor-tests)
     set_tests_properties(fuzz_short PROPERTIES TIMEOUT 120)
   endif()
 endif()
+
+# ---- Install (scripts/install.sh one-command installer) ----
+include(GNUInstallDirs)
+install(TARGETS semantic_leases_shared
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/semantic-leases)

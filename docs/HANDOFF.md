@@ -642,6 +642,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   Gate verdict: met at gate workload on x86_64 (total below
   plain sequential), missed at benefit-demo scale — documented
   in PERFORMANCE_ANALYSIS §4 / FULL_COMPILER_PLAN P4.
+- One-command installer implemented (2026-12-13):
+  `scripts/install.sh` (prefix layout, toolchain discovery,
+  CMake install rules, ccache-style shims with baked env incl.
+  `INDIRECT_UPDATE_AUTOMATE=1` default, `--path`/`--uninstall`);
+  driver: runtime auto-link default-on
+  (`--semantic-leases-no-runtime` opt-out) + `-c` compile-only
+  handling (previously missing). Acceptance in WSL2 from a fresh
+  prefix: plain shim `clang++` builds `demo/automated` with leased
+  execution taken (CF=500), `-c` works, benefit demo auto-links.
 - Plans written 2026-12-13 (not yet implemented):
   `docs/plans/AUTOMATION.md` A1 detailed design (preheader
   dispatch, no body cloning needed for replay regions; no public
