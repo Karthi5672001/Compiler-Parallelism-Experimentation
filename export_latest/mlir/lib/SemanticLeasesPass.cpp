@@ -414,6 +414,9 @@ struct DetectedRegion {
   bool wavefront = false;
   long long waveWidth = 0;
   long long waveMinDistance = 0;
+  // Schema v2 ranked destinations: flat = row*rowStrideElems+idx
+  // with row = iter/tripCount (0 = flat legacy).
+  long long rowStrideElems = 0;
   std::vector<std::pair<std::string, std::string>> memoryClasses;
   std::string requirementsHash;
 };
@@ -458,6 +461,9 @@ std::string regionHash(const DetectedRegion &info) {
                "|kind=" + info.kind +
                "|wave=" + std::to_string(info.waveWidth) + ":" +
                std::to_string(info.waveMinDistance) +
+               (info.rowStrideElems > 0
+                    ? "|stride=" + std::to_string(info.rowStrideElems)
+                    : "") +
                "|mem=" + [&]() {
                  std::string m;
                  for (auto& kv : info.memoryClasses) {
@@ -923,11 +929,25 @@ bool matchLoop(Operation *loop, Value inductionVar,
       return WalkResult::advance();
     }
     const OperandRange indices = indicesOpt.value();
-    // Ranked (multi-index) destinations stay refused: the schema
-    // has no row-offset/stride binding, so a flat index stream
-    // would model the wrong cells (same rationale as the
-    // container-indirect refusal in the LLVM frontend).
-    if (indices.size() != 1) {
+    // Ranked (multi-index) destinations (schema v2): exactly 2
+    // indices, the second indirect, the first NOT a stream load
+    // (outer-IV position), static dim-1 as row stride, and a
+    // known inner trip count (the runtime recovers the row as
+    // iter/trip). Anything else multi-index stays refused.
+    long long rankedStride = 0;
+    bool ranked = false;
+    if (indices.size() == 2) {
+      auto shaped = dyn_cast<ShapedType>(container.getType());
+      Value dummySub;
+      if (!shaped || shaped.getRank() != 2 || shaped.isDynamicDim(1) ||
+          shaped.getDimSize(1) <= 0 ||
+          findIndexLoad(indices[0], &dummySub) ||
+          !tripCount || *tripCount <= 0) {
+        return WalkResult::advance();
+      }
+      ranked = true;
+      rankedStride = static_cast<long long>(shaped.getDimSize(1));
+    } else if (indices.size() != 1) {
       return WalkResult::advance();
     }
 
@@ -1014,7 +1034,9 @@ bool matchLoop(Operation *loop, Value inductionVar,
       return WalkResult::advance();
     }
 
-    for (Value indexValue : indices) {
+    for (std::size_t idxPos = ranked ? 1 : 0; idxPos < indices.size();
+         ++idxPos) {
+      Value indexValue = indices[idxPos];
       Value indexSubscript;
       Value indexMemref = findIndexLoad(indexValue, &indexSubscript);
       if (!indexMemref) {
@@ -1084,6 +1106,7 @@ bool matchLoop(Operation *loop, Value inductionVar,
       }
       seenRoots.push_back(root);
       DetectedRegion info;
+      info.rowStrideElems = rankedStride;
       info.loop = loop;
       info.indexBaseValue = indexMemref;
       info.outputBaseValue = container;
@@ -1496,6 +1519,10 @@ std::string requirementsJson(int regionId, const DetectedRegion &info) {
          std::to_string(info.fpRelaxed ? info.fpBits : 64) + ",\n";
   out += "      \"saturating\": false,\n";
   out += "      \"masked\": " + std::string(info.masked ? "true" : "false");
+  if (info.rowStrideElems > 0) {
+    out += ",\n      \"row_stride_elems\": " +
+           std::to_string(info.rowStrideElems);
+  }
   if (info.wavefront) {
     out += ",\n      \"wavefront\": {\"requested\": true, \"width\": " +
            std::to_string(info.waveWidth) +

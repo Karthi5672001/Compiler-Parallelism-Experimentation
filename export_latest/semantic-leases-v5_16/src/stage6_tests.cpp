@@ -1766,6 +1766,54 @@ void test_cert_mutation_fuzz() {
 
 }  // namespace
 
+// Schema v2 ranked destinations: flat = row*row_stride + idx,
+// row = iter / trip_count. Evidence + execution must both
+// materialise the flat stream; unknown trip must reject.
+void test_ranked_row_stride() {
+    const long long rows = 8, cols = 8, trip = 8;
+    const long long n = rows * trip;
+    std::vector<int> index;
+    for (long long t = 0; t < n; ++t)
+        index.push_back(static_cast<int>((t * 3 + 1) % cols));
+
+    json doc = make_entry(1, "c0ffee00aa111111");
+    doc["region"]["trip_count"] = trip;
+    doc["requirements"]["dependence"]["row_stride_elems"] = cols;
+    const SemanticRequirements req = parse_requirements(doc);
+    check(req.row_stride_elems == cols && req.trip_count == trip,
+          "ranked contract parses row_stride + trip_count");
+
+    Data out(static_cast<std::size_t>(rows * cols), 0);
+    const ObjectGenerations generations{1, 1};
+    V5RunResult pipe =
+        run_v5_pipeline(req, index, out, generations, CostModel{});
+    check(!pipe.rejected_region, "ranked pipeline accepts evidence");
+    bool started = false;
+    execute_region_v5(req, index, out, pipe.certs, pipe.schedules,
+                      pipe.leases, generations, started);
+    check(started, "ranked execution started");
+
+    Data oracle(static_cast<std::size_t>(rows * cols), 0);
+    for (long long t = 0; t < n; ++t) {
+        const long long row = t / trip;
+        const long long dest = row * cols + index[static_cast<std::size_t>(t)];
+        oracle[static_cast<std::size_t>(dest)] +=
+            work(t, req.work_scale);
+    }
+    check(out == oracle, "ranked execution matches sequential oracle");
+
+    // Unknown inner trip: row recovery impossible -> reject.
+    json bad = make_entry(1, "c0ffee00aa111111");
+    bad["region"]["trip_count"] = -1;
+    bad["requirements"]["dependence"]["row_stride_elems"] = cols;
+    const SemanticRequirements bad_req = parse_requirements(bad);
+    Data out2(static_cast<std::size_t>(rows * cols), 0);
+    V5RunResult bad_pipe =
+        run_v5_pipeline(bad_req, index, out2, generations, CostModel{});
+    check(bad_pipe.rejected_region,
+          "ranked with unknown trip is rejected fail-closed");
+}
+
 int run_stage6_tests() {
     std::cout << "Stage 6 executor tests (V6.0)\n";
     test_cpu_backend_preserves_behaviour();
@@ -1794,6 +1842,7 @@ int run_stage6_tests() {
     test_density_main_executor();
     test_cert_mutation_fuzz();
     test_dispatcher();
+    test_ranked_row_stride();
 
     if (failures == 0) {
         std::cout << "ALL STAGE 6 EXECUTOR TESTS PASSED\n";

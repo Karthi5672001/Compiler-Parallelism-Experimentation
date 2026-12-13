@@ -370,6 +370,21 @@
             "row_width": {
               "type": "integer",
               "minimum": 1
+            },
+            "row_stride_elems": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Schema v2 additive: ranked destinations flat = row*row_stride_elems + idx, row = iter/trip_count. Absent/0 = flat legacy."
+            },
+            "index_base_offset_elems": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Schema v2 additive: byte offset of the index buffer from its named root, in index-element units (container fields). Informational for naming/alias reasoning; runtime addressing uses caller pointers."
+            },
+            "output_base_offset_elems": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Schema v2 additive: byte offset of the output buffer from its named root, in output-element units (container fields)."
             }
           }
         },

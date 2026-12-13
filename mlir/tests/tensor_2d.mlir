@@ -1,12 +1,13 @@
 // RUN: env SEMANTIC_LEASES_MLIR_OUT=- semantic-leases-opt %s -pass-pipeline='builtin.module(semantic-leases)' -o /dev/null | FileCheck %s
 
-// CHECK: semantic-leases: regions=0
-// CHECK-NOT: "region_id"
+// CHECK: semantic-leases: regions=1
+// CHECK: "kind": "indirect_update",
+// CHECK: "trip_count": 64,
+// CHECK: "row_stride_elems": 64
 
-// Ranked (2-D) tensor destination with indirect second index:
-// refused. The schema has no row-offset binding, so a flat
-// index stream would model the wrong cells (dest is really
-// i*64 + idx). Nested loops do not rescue it.
+// Ranked (2-D) tensor destination with indirect second index
+// (schema v2): flat dest = row*64 + idx, row = iter/64 from the
+// inner trip count. Static dim-1 required.
 
 func.func @tensor_2d(%index: tensor<4096xi32>, %A: tensor<64x64xi64>) -> tensor<64x64xi64> {
   %c0 = arith.constant 0 : index

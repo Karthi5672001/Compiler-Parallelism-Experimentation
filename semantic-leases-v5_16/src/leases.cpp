@@ -255,6 +255,12 @@ SemanticRequirements parse_requirements(const json& data) {
 
     const json region = data.at("region");
     req.region_kind = region.at("kind").get<std::string>();
+    if (region.contains("trip_count")) {
+        req.trip_count = region.at("trip_count").get<long long>();
+        if (req.trip_count < -1) {
+            throw std::runtime_error("region.trip_count must be >= -1");
+        }
+    }
     req.inputs = region.at("inputs").get<std::vector<std::string>>();
     req.outputs = region.at("outputs").get<std::vector<std::string>>();
 
@@ -465,6 +471,33 @@ SemanticRequirements parse_requirements(const json& data) {
     }
     if (dependence.contains("row_width")) {
         req.row_width = dependence.at("row_width").get<int>();
+    }
+    // Schema v2 additive fields: ranked row stride + container
+    // base offsets. Absent = legacy flat behaviour. Negative
+    // values are malformed and reject fail-closed.
+    if (dependence.contains("row_stride_elems")) {
+        req.row_stride_elems =
+            dependence.at("row_stride_elems").get<long long>();
+        if (req.row_stride_elems < 0) {
+            throw std::runtime_error(
+                "requirements.dependence.row_stride_elems must be >= 0");
+        }
+    }
+    if (dependence.contains("index_base_offset_elems")) {
+        req.index_base_offset_elems =
+            dependence.at("index_base_offset_elems").get<long long>();
+        if (req.index_base_offset_elems < 0) {
+            throw std::runtime_error(
+                "requirements.dependence.index_base_offset_elems must be >= 0");
+        }
+    }
+    if (dependence.contains("output_base_offset_elems")) {
+        req.output_base_offset_elems =
+            dependence.at("output_base_offset_elems").get<long long>();
+        if (req.output_base_offset_elems < 0) {
+            throw std::runtime_error(
+                "requirements.dependence.output_base_offset_elems must be >= 0");
+        }
     }
 
     const std::string semantics =

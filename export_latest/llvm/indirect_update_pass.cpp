@@ -292,6 +292,100 @@ bool baseChainIsExact(llvm::Value *v, llvm::Function &F) {
   return true;
 }
 
+// Schema v2 container bases: resolve a buffer base to
+// (root, byte offset from root, statically known extent).
+// Struct-field GEPs with constant indices accumulate struct
+// layout offsets; pointer-field loads keep the container root
+// with the field offset; alloca loads chase stored values
+// only at offset 0 (legacy behaviour). Non-constant field
+// indices or unknown shapes are not exact.
+struct ContainerBase {
+  bool exact = false;
+  llvm::Value *root = nullptr;
+  std::uint64_t offsetBytes = 0;
+  std::uint64_t knownBytes = 0;  // 0 = unknown extent
+  bool containerForm = false;
+};
+
+ContainerBase containerBaseInfo(llvm::Value *v, llvm::Function &F) {
+  ContainerBase out;
+  const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+  llvm::Type *fieldTy = nullptr;
+  bool pointerField = false;
+  const bool dbgC = std::getenv("SL_WAVE_DEBUG") != nullptr;
+  for (int iter = 0; iter < 16; ++iter) {
+    v = stripCasts(v);
+    if (dbgC) llvm::errs() << "cbase iter=" << iter << " v=" << (v ? v->getName() : llvm::StringRef("null")) << "\n";
+    if (!v) return out;
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(v)) {
+      llvm::Type *ty = gep->getSourceElementType();
+      bool ok = true;
+      for (unsigned oi = 1; oi < gep->getNumOperands(); ++oi) {
+        auto *ci = llvm::dyn_cast<llvm::ConstantInt>(
+            stripCasts(gep->getOperand(oi)));
+        if (!ci) { ok = false; break; }
+        if (oi == 1) {
+          // Pointer step over the whole source type.
+          out.offsetBytes += static_cast<std::uint64_t>(
+              ci->getSExtValue() *
+              static_cast<long long>(DL.getTypeStoreSize(ty)));
+          continue;
+        }
+        if (auto *st = llvm::dyn_cast<llvm::StructType>(ty)) {
+          const unsigned idx =
+              static_cast<unsigned>(ci->getZExtValue());
+          if (idx >= st->getNumElements()) { ok = false; break; }
+          out.offsetBytes += DL.getStructLayout(st)->getElementOffset(idx);
+          ty = st->getElementType(idx);
+          fieldTy = ty;
+          out.containerForm = true;
+        } else if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+          if (!ci->isZero()) { ok = false; break; }
+          ty = arr->getElementType();
+        } else {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) { if (dbgC) llvm::errs() << "cbase fail: gep operands\n"; return out; }
+      v = gep->getPointerOperand();
+      continue;
+    }
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(v)) {
+      llvm::Value *ptr = stripCasts(load->getPointerOperand());
+      if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(ptr)) {
+        // Param-copy load (-O0 alloca form): chase the stored
+        // container pointer. Sound at any accumulated field
+        // offset -- the stored value IS the container whose
+        // field offset we accumulated.
+        llvm::Value *found = firstStoredValue(alloca, F);
+        if (!found) return out;
+        v = found;
+        continue;
+      }
+      pointerField = true;
+      out.containerForm = true;
+      v = ptr;
+      continue;
+    }
+    if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(v)) {
+      llvm::Value *found = firstStoredValue(alloca, F);
+      if (!found) return out;
+      v = found;
+      continue;
+    }
+    if (out.offsetBytes > (1ULL << 62)) return out;  // negative wrap
+    out.root = v;
+    out.exact = true;
+    if (!pointerField && fieldTy &&
+        llvm::isa<llvm::ArrayType>(fieldTy)) {
+      out.knownBytes = DL.getTypeStoreSize(fieldTy);
+    }
+    return out;
+  }
+  return out;
+}
+
 enum class AliasRelation {
   Disjoint,     // AA proved NoAlias
   MayAlias,     // not proven either way: runtime obligation
@@ -696,6 +790,11 @@ struct RegionInfo {
   bool noUnsignedWrap = false;
   // V5.17: "proved_disjoint" or "required" (runtime must check).
   std::string indexOutputAlias = "required";
+  // Schema v2 container bases: byte offsets from the named root
+  // in buffer-element units (emitted only for container forms).
+  long long indexBaseOffsetElems = 0;
+  long long outputBaseOffsetElems = 0;
+  bool containerForm = false;
   // Stage-15 broadening: reduction op + delta source + masking.
   std::string reduction = "addition";
   std::string deltaKind = "work";  // work | constant | array
@@ -745,6 +844,10 @@ std::string regionHash(const RegionInfo &info) {
                std::to_string(info.waveMinDistance) +
                "|fp=" + std::string(info.fpRelaxed ? "1" : "0") + ":" +
                std::to_string(info.fpBits) +
+               (info.containerForm
+                    ? "|coff=" + std::to_string(info.indexBaseOffsetElems) +
+                          ":" + std::to_string(info.outputBaseOffsetElems)
+                    : "") +
                "|mem=" + [&]() {
                  std::string m;
                  for (auto& kv : info.memoryClasses) {
@@ -831,6 +934,12 @@ std::string requirementsJson(int regionId, const RegionInfo &info) {
          std::to_string(info.fpRelaxed ? info.fpBits : 64) + ",\n";
   out += "      \"saturating\": false,\n";
   out += "      \"masked\": " + std::string(info.masked ? "true" : "false");
+  if (info.containerForm) {
+    out += ",\n      \"index_base_offset_elems\": " +
+           std::to_string(info.indexBaseOffsetElems) +
+           ",\n      \"output_base_offset_elems\": " +
+           std::to_string(info.outputBaseOffsetElems);
+  }
   if (info.deltaKind == "array") {
     // Plan E: density compaction request for array-delta regions
     // (runtime measures; zero-identity is exact for integers and
@@ -2387,28 +2496,57 @@ void collectFunctionRegions(llvm::Function &F,
         continue;
       }
 
-      // V5.17 alias policy: same storage is refused; NoAlias is
-      // proved disjoint; MayAlias becomes a runtime obligation rather
-      // than an unsound compile-time assumption.
-      const AliasRelation relation =
-          storageRelation(indexGep->getOperand(0), outGep->getOperand(0),
-                          indexLoad, store, AA, F);
-      if (relation == AliasRelation::SameStorage) {
-        llvm::errs() << "indirect-update: skipping region: index and "
-                        "output bases may alias\n";
-        continue;
-      }
-
-      // Container-indirect exactness: bases reached through loads
-      // from non-alloca memory (struct fields, *pp derefs) cannot
-      // be named exactly (see baseChainIsExact); refuse rather
-      // than emit under the address root's name.
-      if (!baseChainIsExact(indexGep->getOperand(0), F) ||
-          !baseChainIsExact(outGep->getOperand(0), F)) {
+      // Container bases (schema v2): resolve (root, byte offset)
+      // exactly or refuse; offsets make field buffers nameable.
+      const ContainerBase idxBase =
+          containerBaseInfo(indexGep->getOperand(0), F);
+      const ContainerBase outBase =
+          containerBaseInfo(outGep->getOperand(0), F);
+      if (!idxBase.exact || !outBase.exact) {
         llvm::errs() << "indirect-update: skipping region: "
                         "memory-derived base (container/double "
                         "indirection) is not exactly nameable\n";
         continue;
+      }
+      const bool containerForm =
+          idxBase.containerForm || outBase.containerForm;
+      const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+      const std::uint64_t idxElemBytes =
+          DL.getTypeStoreSize(indexLoad->getType());
+      const std::uint64_t outElemBytes =
+          DL.getTypeStoreSize(storeVal->getType());
+      if (idxBase.offsetBytes % idxElemBytes != 0 ||
+          outBase.offsetBytes % outElemBytes != 0) {
+        continue;
+      }
+      const long long idxOffElems = static_cast<long long>(
+          idxBase.offsetBytes / idxElemBytes);
+      const long long outOffElems = static_cast<long long>(
+          outBase.offsetBytes / outElemBytes);
+
+      // V5.17 alias policy: same storage is refused; NoAlias is
+      // proved disjoint; MayAlias becomes a runtime obligation rather
+      // than an unsound compile-time assumption. Same-root
+      // container fields with known disjoint extents upgrade
+      // SameStorage to a proved-disjoint fact.
+      AliasRelation relation =
+          storageRelation(indexGep->getOperand(0), outGep->getOperand(0),
+                          indexLoad, store, AA, F);
+      if (relation == AliasRelation::SameStorage) {
+        const bool rangesDisjoint =
+            idxBase.root == outBase.root && idxBase.knownBytes > 0 &&
+            outBase.knownBytes > 0 &&
+            (idxBase.offsetBytes + idxBase.knownBytes <=
+                 outBase.offsetBytes ||
+             outBase.offsetBytes + outBase.knownBytes <=
+                 idxBase.offsetBytes);
+        if (rangesDisjoint) {
+          relation = AliasRelation::Disjoint;
+        } else {
+          llvm::errs() << "indirect-update: skipping region: index and "
+                          "output bases may alias\n";
+          continue;
+        }
       }
 
       // V5.13 (BUGS #14b): `nsw`/`nuw` make overflow poison, so the
@@ -2532,6 +2670,9 @@ void collectFunctionRegions(llvm::Function &F,
       info.indexOutputAlias = relation == AliasRelation::Disjoint
                                   ? "proved_disjoint"
                                   : "required";
+      info.containerForm = containerForm;
+      info.indexBaseOffsetElems = idxOffElems;
+      info.outputBaseOffsetElems = outOffElems;
       info.reduction = reduction;
       info.deltaKind = deltaKind;
       info.deltaConstant = deltaConstant;

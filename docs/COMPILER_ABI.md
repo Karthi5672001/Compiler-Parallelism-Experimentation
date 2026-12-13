@@ -97,3 +97,21 @@ current contract correctly (additive v2 fields tolerated), and
 the current runtime executes the previous contract correctly.
 The reverse major-bump direction is covered by the
 `schemaVersion > 2` fail-closed rule.
+
+## 8. Schema v2 additive fields (2026-12-13)
+
+Three optional `dependence` fields, all backward-compatible
+(absent = legacy behaviour; previous runtimes ignore them via
+the unknown-field tolerance above, current runtime defaults
+them to 0):
+
+- `row_stride_elems` (≥0): ranked destinations,
+  `flat = (iter / trip_count) * row_stride_elems + idx`.
+  Requires `region.trip_count > 0`; runtime materialises the
+  flat stream before evidence/execution and rejects
+  fail-closed when the trip count is unknown.
+- `index_base_offset_elems`, `output_base_offset_elems` (≥0):
+  container-field buffer offsets from the named root, in
+  buffer-element units. Metadata for exact naming and
+  compile-time alias reasoning; runtime addressing always
+  uses caller-provided pointers.

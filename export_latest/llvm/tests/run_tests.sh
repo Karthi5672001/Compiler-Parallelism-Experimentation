@@ -421,9 +421,9 @@ check_negative_none potentially_aliased
 check_negative_none gep_aliased
 check_negative_none overflow_nsw
 check_negative_none container_field_ptr
-check_negative_none container_member_array
+check_positive container_member_array c '"proved_disjoint"' '"index_base_offset_elems": 2048'
+check_positive container_two_fields in '"output_base_offset_elems": 0' '"index_base_offset_elems": 2'
 check_negative_none container_vector_op
-check_negative_none container_two_fields
 check_negative_none fp_work
 check_negative_none fp_mixed_in
 check_negative_none fp_mixed_out

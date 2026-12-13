@@ -9,9 +9,43 @@ V5RunResult run_v5_pipeline(const SemanticRequirements& req,
                             const CostModel& model) {
     V5RunResult out;
 
+    // Ranked destinations (schema v2): materialise the flat
+    // stream row*row_stride+idx once; evidence/validation then
+    // see ordinary flat destinations. The alias obligation is
+    // still discharged against the CALLER's index buffer below
+    // (the materialised copy would trivially look disjoint).
+    std::vector<int> ranked_owned;
+    const int* alias_index = index;
+    if (req.row_stride_elems > 0) {
+        if (req.trip_count <= 0) {
+            out.rejected_region = true;
+            return out;
+        }
+        ranked_owned.resize(index_n);
+        const std::size_t stride =
+            static_cast<std::size_t>(req.row_stride_elems);
+        const std::size_t trip = static_cast<std::size_t>(req.trip_count);
+        for (std::size_t i = 0; i < index_n; ++i) {
+            ranked_owned[i] =
+                static_cast<int>((i / trip) * stride) + index[i];
+        }
+        index = ranked_owned.data();
+    }
+
     const auto evidence_start = Clock::now();
     out.certs = evaluate_region(req, index, index_n, A_data, array_size,
                                 generations);
+    if (!ranked_owned.empty()) {
+        // Alias verdict must reflect the caller's buffers, not
+        // the materialised copy (see above).
+        const bool disjoint = byte_ranges_disjoint(
+            alias_index, index_n * sizeof(int), A_data,
+            array_size * sizeof(std::uint64_t));
+        if (!disjoint) {
+            for (auto& cert : out.certs)
+                cert.alias_status = EvidenceStatus::Disproved;
+        }
+    }
     const auto evidence_end = Clock::now();
     out.evidence_ms = milliseconds(evidence_start, evidence_end);
 

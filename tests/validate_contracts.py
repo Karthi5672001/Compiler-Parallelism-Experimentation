@@ -50,7 +50,9 @@ INDEX_KEYS = {"kind", "iv", "form", "scale", "offset"}
 
 REQUIREMENT_KEYS = {"memory", "dependence", "numerical", "effects"}
 MEMORY_KEYS = {"bounds", "access_mode", "index_output_alias"}
-DEPENDENCE_KEYS = {"conflict_free", "reduction", "semantics", "overflow"}
+DEPENDENCE_KEYS = {"conflict_free", "reduction", "semantics", "overflow",
+                   "row_stride_elems", "index_base_offset_elems",
+                   "output_base_offset_elems"}
 OVERFLOW_KEYS = {"no_signed_wrap", "no_unsigned_wrap"}
 EVIDENCE_KEYS = {"window_size", "max_inspected_elements", "max_certificate_bytes"}
 POLICY_KEYS = {"minimum_parallel_iterations", "fallback"}
@@ -128,6 +130,12 @@ def check_requirements(req, where):
            f"{where}.dependence.conflict_free")
     expect(dep.get("reduction") == "addition", f"{where}.dependence.reduction")
     expect(dep.get("semantics") == "integer_modular", f"{where}.dependence.semantics")
+    for field in ("row_stride_elems", "index_base_offset_elems",
+                  "output_base_offset_elems"):
+        if field in dep:
+            check_int(dep[field], f"{where}.dependence.{field}")
+            expect(dep[field] >= 0,
+                   f"{where}.dependence.{field}: must be >= 0")
     overflow = dep["overflow"]
     check_keys(overflow, OVERFLOW_KEYS, f"{where}.dependence.overflow")
     for field in OVERFLOW_KEYS:

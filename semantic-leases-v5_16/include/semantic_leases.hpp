@@ -68,6 +68,10 @@ struct SemanticRequirements {
 
     // Region description.
     std::string region_kind = "indirect_update";
+    // Compiler-proven inner trip count (-1 = dynamic/unknown,
+    // 0 = empty). Schema v2 additive: ranked destinations need
+    // it to recover the row from a flat iteration position.
+    long long trip_count = -1;
     std::vector<std::string> inputs = {"index", "A"};
     std::vector<std::string> outputs = {"A"};
 
@@ -157,6 +161,16 @@ struct SemanticRequirements {
     // electrobanding width, sampled-evidence budget (0 = full
     // inspection), lease deadline (0 = none), backend action hints.
     int row_width = 1;
+    // Schema v2 additive fields (COMPILER_ABI): ranked (2-D)
+    // destinations flat = row*row_stride_elems + idx with
+    // row = iter / trip_count (0 = flat, legacy). Container
+    // base offsets (in buffer-element units from the named
+    // root) make field buffers exactly nameable; runtime
+    // addressing uses caller pointers, offsets are metadata
+    // for naming/alias reasoning.
+    long long row_stride_elems = 0;
+    long long index_base_offset_elems = 0;
+    long long output_base_offset_elems = 0;
     long long sampled_evidence_limit = 0;
     long long lease_deadline_ms = 0;
     bool prefetch_hint = false;

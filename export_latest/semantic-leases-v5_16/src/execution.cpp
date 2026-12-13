@@ -569,6 +569,22 @@ void execute_region_v5(
     const unsigned char* predicate
 ) {
     application_work_started = false;
+    // Ranked destinations (schema v2): same materialisation as
+    // the pipeline (row*row_stride+idx) so execution addresses
+    // match the certificates' evidence.
+    std::vector<int> ranked_owned;
+    if (req.row_stride_elems > 0) {
+        if (req.trip_count <= 0) return;
+        ranked_owned.resize(index_n);
+        const std::size_t stride =
+            static_cast<std::size_t>(req.row_stride_elems);
+        const std::size_t trip = static_cast<std::size_t>(req.trip_count);
+        for (std::size_t i = 0; i < index_n; ++i) {
+            ranked_owned[i] =
+                static_cast<int>((i / trip) * stride) + index[i];
+        }
+        index = ranked_owned.data();
+    }
     struct ProfileDump {
         ~ProfileDump() { slprof::dump("execute_region_v5"); }
     } profile_dump;
@@ -1815,6 +1831,19 @@ bool run_inspector_executor(
         return sl_iteration_delta(req, delta_array, i, 0);
     };
     const ObjectGenerations generations{1, 1};
+    std::vector<int> ranked_owned;
+    if (req.row_stride_elems > 0) {
+        if (req.trip_count <= 0) return false;
+        ranked_owned.resize(index_n);
+        const std::size_t stride =
+            static_cast<std::size_t>(req.row_stride_elems);
+        const std::size_t trip = static_cast<std::size_t>(req.trip_count);
+        for (std::size_t i = 0; i < index_n; ++i) {
+            ranked_owned[i] =
+                static_cast<int>((i / trip) * stride) + index[i];
+        }
+        index = ranked_owned.data();
+    }
     const long long N = static_cast<long long>(index_n);
     const long long window = static_cast<long long>(req.window_size);
 
