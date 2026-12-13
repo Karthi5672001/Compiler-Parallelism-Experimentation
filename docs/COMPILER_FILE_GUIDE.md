@@ -1,6 +1,6 @@
 # Semantic Leases — Compiler Overview and Complete File Guide
 
-*Every tracked file in this repository: what it is, what it does, which
+*This file (`docs/COMPILER_FILE_GUIDE.md`) describes every tracked file in this repository: what it is, what it does, which
 functions matter, and how it interacts with the rest of the system.
 Companion documents: `docs/HANDOFF.md` (status/verification record),
 `docs/FULL_COMPILER_PLAN.md` (milestone plan), `docs/DEMO_GALLERY.md`
@@ -8,6 +8,46 @@ Companion documents: `docs/HANDOFF.md` (status/verification record),
 `docs/COMPILER_ABI.md` (stability policy).*
 
 ---
+
+> **How to read this guide:** the short path is §1–§3 (overview, graph, map) plus `docs/DEMO_GALLERY.md` for runnable examples. The complete path is every section in order. Deep reference appendices are collapsed — click to expand.
+
+## Contents
+
+- [1. Overview: what this compiler is](#1-overview-what-this-compiler-is)
+- [2. Interaction graph](#2-interaction-graph)
+- [3. Repository map](#3-repository-map)
+- [4. Root files](#4-root-files)
+- [5. CI workflows (`.github/workflows/`)](#5-ci-workflows-githubworkflows)
+- [6. The LLVM frontend — `compiler/indirect_update_pass.cpp` (2932 lines)](#6-the-llvm-frontend-compilerindirect_update_passcpp-2932-lines)
+- [7. LLVM pass test corpora (`compiler/tests/`)](#7-llvm-pass-test-corpora-compilertests)
+- [8. MLIR frontend (`mlir/`)](#8-mlir-frontend-mlir)
+- [9. Runtime headers and build (`semantic-leases-v5_16/include/`, build files)](#9-runtime-headers-and-build-semantic-leases-v5_16include-build-files)
+- [10. Runtime core sources (`semantic-leases-v5_16/src/`)](#10-runtime-core-sources-semantic-leases-v5_16src)
+- [11. Scripts (`scripts/`)](#11-scripts-scripts)
+- [12. Demos (`demo/`) and integration suites (`tests/`)](#12-demos-demo-and-integration-suites-tests)
+- [13. Documentation tree (`docs/`, 64 files)](#13-documentation-tree-docs-64-files)
+- [14. Export mirror and checkpoints](#14-export-mirror-and-checkpoints)
+- [Appendix A — End-to-end pipeline walkthrough](#appendix-a-end-to-end-pipeline-walkthrough)
+- [Appendix B — Contract schema reference](#appendix-b-contract-schema-reference)
+- [Appendix C — Function inventories for the core sources](#appendix-c-function-inventories-for-the-core-sources)
+- [Appendix D — Documentation and plan files, expanded](#appendix-d-documentation-and-plan-files-expanded)
+- [Appendix E — Complete tracked-file index](#appendix-e-complete-tracked-file-index)
+- [Appendix F — Runtime internals reference](#appendix-f-runtime-internals-reference)
+- [Appendix G — Experiments catalogue, demos, and build/CI wiring](#appendix-g-experiments-catalogue-demos-and-buildci-wiring)
+- [Appendix H — Worked examples and deep references](#appendix-h-worked-examples-and-deep-references)
+- [Appendix I — Documentation files, expanded](#appendix-i-documentation-files-expanded)
+- [Appendix J — Pass and runtime deep dives](#appendix-j-pass-and-runtime-deep-dives)
+- [Appendix K — Runtime internals, deep dive](#appendix-k-runtime-internals-deep-dive)
+- [Appendix L — Demos, suites, and export tree detail](#appendix-l-demos-suites-and-export-tree-detail)
+- [Appendix M — Three end-to-end traces](#appendix-m-three-end-to-end-traces)
+- [Appendix N — Platform/build reference and glossary](#appendix-n-platformbuild-reference-and-glossary)
+- [Appendix O — Test-harness and remaining-internals detail](#appendix-o-test-harness-and-remaining-internals-detail)
+- [Appendix P — Build/CI wiring, kernel inventories, data formats](#appendix-p-buildci-wiring-kernel-inventories-data-formats)
+- [Appendix Q — Harnesses, tools, and remaining files in detail](#appendix-q-harnesses-tools-and-remaining-files-in-detail)
+- [Appendix R — Experiments and test-suite inventories](#appendix-r-experiments-and-test-suite-inventories)
+- [Appendix S — Contract schema field reference](#appendix-s-contract-schema-field-reference)
+- [Appendix T — Lifecycle deep dives](#appendix-t-lifecycle-deep-dives)
+- [15. Closing: how to read this tree](#15-closing-how-to-read-this-tree)
 
 ## 1. Overview: what this compiler is
 
@@ -104,7 +144,7 @@ flowchart TB
     MTL["Metal adapter<br/>metal_backend.mm"]
     NVX["NVPTX adapter<br/>nvptx_backend.cpp (dlopen libcuda, embedded PTX)"]
   end
-  subgraph VER["Verification"],
+  subgraph VER["Verification"]
     FM["Formal models<br/>formal_model.cpp"]
     SPEC["lifecycle_spec.py → CBMC<br/>scripts/mechanisation/"]
     COQ["Coq DeltaEquivalence.v"]
@@ -1341,6 +1381,8 @@ excluded), `scripts/` 20, `demo/` 17, `.github/` 3, plus root
 files and a `schema/` copy. Every mirror file's function is its
 canonical counterpart's (§4–§13) — this section exists so the
 284 files are accounted for without duplicating 284 entries.
+including this guide's own mirror at
+`export_latest/docs/COMPILER_FILE_GUIDE.md`.
 `export_latest.zip` + `.sha256` (root) is this tree zipped;
 `scripts/package_release.sh` instead tarballs the directory for
 GitHub releases (fresh-extract verified).
@@ -1486,19 +1528,9 @@ Embedded SEML records carry the identical per-region JSON
 `"SEML"|u32le version|u32le length|bytes`), which is why
 by-hash dispatch needs no sidecar file.
 
-## 15. Closing: how to read this tree
 
-New contributors: `README.md` → §1–2 here → `docs/HANDOFF.md`
-(latest status) → `docs/DEMO_GALLERY.md` (run things) →
-`docs/FULL_COMPILER_PLAN.md` (what's next). The three load-bearing
-source files are `compiler/indirect_update_pass.cpp` (recognition),
-`semantic-leases-v5_16/include/semantic_leases.hpp` (the runtime's
-vocabulary), and `scripts/semantic-leases-clang.sh` (how user code
-meets both). Everything else either feeds those three, executes
-their output, tests them, or documents them — and every claim in
-the documentation tree is expected to trace to a runnable gate in
-`compiler/tests/`, `mlir/tests/`, `tests/`, or a `contract_test`
-mode named in `docs/DEMO_GALLERY.md`.
+<details>
+<summary>Appendix C — Function inventories for core sources (click to expand)</summary>
 
 ## Appendix C — Function inventories for the core sources
 
@@ -1583,6 +1615,8 @@ embedding).
 - `stage6_tests.cpp`: `test_setenv`/`test_unsetenv` (portable env
   mutation), dispatcher tests, mutation tier driver, plus the
   lifecycle/async/capability test battery.
+
+</details>
 
 ## Appendix D — Documentation and plan files, expanded
 
@@ -1670,6 +1704,9 @@ embedding).
 
 
 
+
+<details>
+<summary>Appendix E — Complete tracked-file index (all 588 paths; click to expand)</summary>
 
 ## Appendix E — Complete tracked-file index
 
@@ -2299,6 +2336,11 @@ Every tracked file (588), grouped by top-level directory. `export_latest/` entri
 - `tests/run_tests.sh`
 - `tests/validate_contracts.py`
 
+</details>
+
+<details>
+<summary>Appendix F — Runtime internals reference (click to expand)</summary>
+
 ## Appendix F — Runtime internals reference
 
 ### F.1 `semantic_leases.hpp` type inventory
@@ -2497,6 +2539,10 @@ in-shader against the span. The staged variant mirrors NVPTX
 staging semantics. CPU-class vs near-memory-class adapter
 split mirrors the NVPTX design (component ids 0/1).
 
+</details>
+
+<details>
+<summary>Appendix G — Experiments catalogue, demos, and build/CI wiring (click to expand)</summary>
 
 ## Appendix G — Experiments catalogue, demos, and build/CI wiring
 
@@ -2582,6 +2628,8 @@ split mirrors the NVPTX design (component ids 0/1).
   2026-12-13, including three formula bugs found only by
   actually running it: staging-dir `cd`, DSL move semantics
   for headers/`llvm_env.sh`, and the driver's 0644 mode).
+
+</details>
 
 ## Appendix H — Worked examples and deep references
 
@@ -3046,6 +3094,9 @@ own operands — tensor outputs never match (by design, §8).
 2-index requirement that the indirect matcher refuses
 elsewhere.
 
+<details>
+<summary>Appendix K — Runtime internals, deep dive (click to expand)</summary>
+
 ## Appendix K — Runtime internals, deep dive
 
 ### K.1 Header type inventory (`semantic_leases.hpp`)
@@ -3202,6 +3253,11 @@ reallocation; `copy_back_span` moves only authorised spans.
 Failure policy: any driver error → backend unavailable →
 scheduler falls to CPU tiers (never partial GPU writes).
 
+</details>
+
+<details>
+<summary>Appendix L — Demos, suites, and export tree detail (click to expand)</summary>
+
 ## Appendix L — Demos, suites, and export tree detail
 
 ### L.1 Demo internals
@@ -3292,6 +3348,8 @@ artefact copy), root singles (`README.md`, `LICENSE`,
 extracts — if a file matters, it exists identically in both
 trees (the sync asserts walk-equality in CI by construction:
 export is regenerated from canonical sources per commit).
+
+</details>
 
 ## Appendix M — Three end-to-end traces
 
@@ -3427,6 +3485,9 @@ export is regenerated from canonical sources per commit).
 - **Kill switch** — `SEMANTIC_LEASES_DISABLE=1` automation fallback.
 - **Drift gate** — CI check that spec/model/code counts agree
   (mechanisation WP3).
+
+<details>
+<summary>Appendix O — Test-harness and remaining-internals detail (click to expand)</summary>
 
 ## Appendix O — Test-harness and remaining-internals detail
 
@@ -3602,6 +3663,11 @@ loop runs 2..63).
   driver emitting the README tables; each cell checks exact
   match + charge conservation before timing is recorded.
 
+</details>
+
+<details>
+<summary>Appendix P — Build/CI wiring, kernel inventories, data formats (click to expand)</summary>
+
 ## Appendix P — Build/CI wiring, kernel inventories, data formats
 
 ### P.1 CI job map (`.github/workflows/ci.yml`)
@@ -3729,6 +3795,8 @@ tier's 0-accepted claim is over both.
 | Metal FP rejected | determinism refusal by design (§F.2) |
 | Driver can't find plugin | `llvm_env.sh` discovery trace; symlink canonicalisation (§11) |
 | Brew install fails | formula comments (consume semantics, staging dir, chmod) — each was a real bug |
+
+</details>
 
 ## Appendix Q — Harnesses, tools, and remaining files in detail
 
@@ -4033,6 +4101,9 @@ additive-by-version only.
   FP/wavefront documents extend these vocabularies in the
   same closed manner; anything outside rejects.
 
+<details>
+<summary>Appendix T — Lifecycle deep dives (click to expand)</summary>
+
 ## Appendix T — Lifecycle deep dives
 
 ### T.1 A1 automation transform, step by step
@@ -4173,3 +4244,18 @@ labelled as such everywhere it is used.
   tripwire); the threat model (T1–T12) records why a forged
   contract degrades to sequential even *without* signing —
   signing is defence in depth, evidence is the wall.
+
+</details>
+
+## 15. Closing: how to read this tree
+New contributors: `README.md` → §1–2 here → `docs/HANDOFF.md`
+(latest status) → `docs/DEMO_GALLERY.md` (run things) →
+`docs/FULL_COMPILER_PLAN.md` (what's next). The three load-bearing
+source files are `compiler/indirect_update_pass.cpp` (recognition),
+`semantic-leases-v5_16/include/semantic_leases.hpp` (the runtime's
+vocabulary), and `scripts/semantic-leases-clang.sh` (how user code
+meets both). Everything else either feeds those three, executes
+their output, tests them, or documents them — and every claim in
+the documentation tree is expected to trace to a runnable gate in
+`compiler/tests/`, `mlir/tests/`, `tests/`, or a `contract_test`
+mode named in `docs/DEMO_GALLERY.md`.
