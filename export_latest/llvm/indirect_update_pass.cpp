@@ -1190,6 +1190,7 @@ bool waveCollect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
   llvm::Value *iv = waveFindIV(L, SE);
   if (!iv || waveHasCall(L)) { return false; }
   base = nullptr;
+  long long coeff = -1;  // uniform IV coefficient across accesses
   for (auto *bb : L->blocks()) {
     for (auto &I : *bb) {
       llvm::Value *ptr = nullptr;
@@ -1209,11 +1210,13 @@ bool waveCollect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
       long long a = 0, b = 0, c = 0;
       if (!waveDecompose(gep->getOperand(1), iv, nullptr, 1, a, b, c, 0,
                          loopIVAlloca(L)) ||
-          a != 1) return false;
+          a < 1) return false;
+      if (coeff < 0) coeff = a;
+      else if (a != coeff) return false;
       llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
       if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
       else if (b0 != base) { return false; }
-      out.push_back(WaveAccess{0, 0, c, isWrite, b0});
+      out.push_back(WaveAccess{a, 0, c, isWrite, b0});
       (void)isWrite;
       out.back().isWrite = llvm::isa<llvm::StoreInst>(&I);
     }
@@ -1239,11 +1242,19 @@ bool waveDetect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
     hasR |= !wa.isWrite; hasW |= wa.isWrite;
   }
   if (!hasR || !hasW) return false;
+  const long long coeff = acc[0].dO;  // uniform stride (validated)
+  if (coeff < 1) return false;
   for (auto &src : acc) for (auto &snk : acc) {
-    // Flow: write -> read. Anti: read -> write.
+    // Flow: write -> read. Anti: read -> write. Element offsets
+    // convert to iteration lag by the uniform coefficient; pairs
+    // whose offset difference is not a multiple of the stride
+    // touch different elements and carry no dependence.
     if (src.isWrite == snk.isWrite) continue;
     const long long delta = src.offConst - snk.offConst;
-    if (delta > 0) best = best < 0 ? delta : std::min(best, delta);
+    if (delta > 0 && delta % coeff == 0) {
+      const long long lag = delta / coeff;
+      best = best < 0 ? lag : std::min(best, lag);
+    }
   }
   if (best < 1) return false;
   info.kind = "wavefront_direct";
