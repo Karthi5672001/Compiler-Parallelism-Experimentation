@@ -51,6 +51,7 @@ class SemanticLeases < Formula
     # libexec/.../include, after which the driver could not find
     # semantic_leases.hpp under libexec). cp -R leaves the libexec
     # tree complete for the driver's runtime-archive cache.
+    (include/"semantic-leases").mkpath
     system "cp", "-R", libexec/"semantic-leases-v5_16/include",
            include/"semantic-leases"
     # The driver script is 0644 in git/tarball; the bin symlink
