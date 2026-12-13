@@ -92,6 +92,13 @@ then recognizer, then runtime smoke. Exit gate per family:
 corpus green + no new false-positive emissions (runtime
 disproof rate measured and reported).
 
+**Status (2026-12-13):** S4 stencil generality increment done —
+1-D uniform strides (any coefficient ≥1) and 2-D strided columns
+(uniform inner coefficient B>1 with exact `A = B·trip` tiling and
+trip-count width claims; corpus `wavefront_strided1d`,
+`wavefront_strided2d`). General 2-D affine residuals remain
+bounded at ±4 cells; flattened-dynamic emission and MLIR
+linalg/tensor patterns remain open.
 **Status (2026-12-12): S1 DONE** (multi-TU driver v2: llvm-link
 bitcode flow, -I/-D forwarding incl. separate form, runtime
 archive linking; demo/multi_tu verified end-to-end).

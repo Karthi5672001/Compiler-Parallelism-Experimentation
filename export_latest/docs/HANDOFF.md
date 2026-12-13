@@ -576,6 +576,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   uses epoch-stamped tables with fused bounds/span/sector
   passes (V5.9b) — further fusion assessed and rejected
   (would add table scans). Details in `FULL_COMPILER_PLAN.md` P4.
+- M4 stencil-generality increment (2026-12-13): wavefront
+  recognizers generalised — 1-D uniform strides (any coefficient
+  ≥1, lag in iteration units) and 2-D strided columns (uniform
+  inner coefficient B>1, stride-grid cell decomposition,
+  trip-count width claim requiring exact `A = B·trip` tiling;
+  B=1 legacy emission unchanged). New corpora
+  `wavefront_strided1d` / `wavefront_strided2d` pass; compiler
+  suite green; `-O2` parity 73% (19/26, wavefront cases remain
+  standalone-only per the PipelineStartEP measurement).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

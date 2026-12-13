@@ -1282,6 +1282,7 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
   llvm::Value *base = nullptr;
   std::string baseStr;
   long long width = -1;
+  long long colCoeff = -1;  // uniform inner-IV coefficient
   for (auto *bb : Inner->blocks()) {
     for (auto &I : *bb) {
       llvm::Value *ptr = nullptr;
@@ -1319,7 +1320,9 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
           ty = vec->getElementType();
         }
       }
-      if (B != 1) { return false; }              // column coefficient must be 1
+      if (B < 1) { return false; }
+      if (colCoeff < 0) colCoeff = B;
+      else if (B != colCoeff) { return false; }  // uniform column stride
       if (width < 0) width = A;
       if (A != width || width <= 1) { return false; }
       // Cell decomposition of C: choose row quotient q (floor or
@@ -1328,12 +1331,25 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
       long long q = C / width;
       if (C % width != 0 && ((C < 0) != (width < 0))) --q;  // floor
       long long r0 = C - q * width;
-      long long dO, dI;
-      // Choose the quotient minimising |column residual|; wider
-      // stencils (S4) accept residuals up to +-4 cells.
-      if (r0 == 0) { dO = q; dI = 0; }
-      else if (std::llabs(r0) <= std::llabs(r0 - width)) { dO = q; dI = r0; }
-      else { dO = q + 1; dI = r0 - width; }
+      long long dO = 0, dI = 0;
+      // Candidates (q, r0) and (q+1, r0-width) in element units;
+      // the column residual must land on the stride grid
+      // (dI is then in inner-iteration units).
+      bool haveCell = false;
+      long long bestAbsDI = -1;
+      const long long candQ[2] = {q, q + 1};
+      const long long candR[2] = {r0, r0 - width};
+      for (int ci = 0; ci < 2; ++ci) {
+        if (candR[ci] % colCoeff != 0) continue;
+        const long long candDI = candR[ci] / colCoeff;
+        if (!haveCell || std::llabs(candDI) < bestAbsDI) {
+          haveCell = true;
+          bestAbsDI = std::llabs(candDI);
+          dO = candQ[ci];
+          dI = candDI;
+        }
+      }
+      if (!haveCell) return false;
       if (dO < -4 || dO > 4 || dI < -4 || dI > 4) return false;
       llvm::Value *b0 = resolveUnderlying(gep->getPointerOperand(), F);
       if (!base) { base = b0; baseStr = baseName(b0, "A", F); }
@@ -1361,9 +1377,29 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
     if (dO + dI < 1) { return false; }
   }
   if (!carried) { return false; }
+  long long claimWidth = width;
+  if (colCoeff > 1) {
+    // Strided columns: the runtime partitions by iteration index,
+    // so the claimed width must be the inner trip count, and the
+    // row stride must tile exactly (A == colCoeff * trip).
+    unsigned smallTrip = SE.getSmallConstantTripCount(Inner);
+    if (smallTrip == 0) {
+      // Alloca-form IVs have no canonical PHI for SCEV to count;
+      // fall back to the structural counter used by the indirect
+      // matcher.
+      const long long structural =
+          structuralTripCount(Inner, loopIVAlloca(Inner), F);
+      if (structural > 0) smallTrip = static_cast<unsigned>(structural);
+    }
+    if (smallTrip == 0 ||
+        width != colCoeff * static_cast<long long>(smallTrip)) {
+      return false;
+    }
+    claimWidth = static_cast<long long>(smallTrip);
+  }
   info.kind = "wavefront_direct";
   info.wavefront = true;
-  info.waveWidth = width;
+  info.waveWidth = claimWidth;
   info.waveMinDistance = 1;
   info.indexBase = baseStr;
   info.outputBase = baseStr;
