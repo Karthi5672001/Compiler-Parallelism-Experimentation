@@ -642,6 +642,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   Gate verdict: met at gate workload on x86_64 (total below
   plain sequential), missed at benefit-demo scale — documented
   in PERFORMANCE_ANALYSIS §4 / FULL_COMPILER_PLAN P4.
+- Plans written 2026-12-13 (not yet implemented):
+  `docs/plans/AUTOMATION.md` A1 detailed design (preheader
+  dispatch, no body cloning needed for replay regions; no public
+  `outlineLoop` in LLVM 18 headers — checked; hash-keyed
+  dispatcher lookup WP A1.1 → transform A1.2 → gates A1.3;
+  ~1 week), `docs/plans/INSTALLER.md` (install.sh + ccache-style
+  shims + driver auto-link/-c fixes; ~3 days),
+  `docs/plans/PIC_FOLLOWUPS.md` (CIC-4 heavy deposition, FP plan
+  reuse cache, cross-step certificate reuse; ~3–4 days total).
 - Automation A0 dispatcher (2026-12-13): `src/dispatcher.cpp`
   (`sl_dispatch_region_int/fp`): internal-copy execution with
   commit-only-on-success, fallback-on-any-failure (incl.

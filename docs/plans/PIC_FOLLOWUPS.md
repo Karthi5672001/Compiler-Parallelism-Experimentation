@@ -1,0 +1,71 @@
+# PIC follow-ups plan (2026-12-13)
+
+Baseline: `demo/pic_sim/` (see its README for the first sweep).
+Open questions it left: (1) does leased execution win anywhere at
+realistic per-particle work? (2) can FP plan reuse across steps
+remove the ~11× FP leased overhead?
+
+## F1 — Cloud-in-cell (CIC) deposition variant
+
+Real PIC codes split each particle's charge over the 4 nearest
+grid cells (bilinear weights), so deposition does 4 scatters per
+particle. Two forms to test:
+
+- **Flat interleaved (primary):** binning writes interleaved
+  `idx4[4p+k]` / `w4[4p+k]` arrays; one loop over `4P` iterations
+  = one recognised region (same shape as today, 4× iterations).
+- **Four-store loop (probe):** single loop with 4 stores to
+  `rho[idx]`, `rho[idx+1]`, `rho[idx+G]`, `rho[idx+G+1]` with
+  delta arrays w0..w3. First task: run the pass and record
+  whether it emits 4 regions, 1 region, or refuses (corpus
+  candidate either way — `compiler/tests/positive|negative/
+  pic_cic4.cpp`).
+
+Implementation: `--scheme cic1|cic4` in `pic_sim.cpp` (binning
+computes base cell + bilinear weights; flat form reuses existing
+leased/seq/atomic/priv paths on the 4× streams). Sweep λ×cluster
+as before. Success criterion: a measured break-even statement —
+either leased wins at some (λ, scheme) with numbers, or a
+documented bound on per-iteration work needed (extrapolated from
+CIC-4 vs CIC-1 deltas). Estimate 1–2 days.
+
+## F2 — FP segment-plan reuse across steps
+
+`execute_region_fp` rebuilds a certified segment plan per window
+per call (`build_fp_segment_plan` at `execution.cpp` preflight);
+the PIC sweep showed this dominating (~11× sequential at λ=10).
+
+Design: bounded plan cache inside `execute_region_fp` keyed by
+(requirements_hash, window_begin, window_end, witness_digest of
+index slice, delta digest, digest of initial A slice) — the
+digests make stale reuse impossible by construction (any input
+change misses). Cache cap ~64 entries, FIFO eviction; validation
+(`validate_fp_certification`) still runs per call (cheap relative
+to plan build's sort/grouping). Sim side: `--freeze-index` flag
+(bin once, deposit many steps) creates the reuse opportunity
+that subcycling PIC codes have; measure leased-fp with/without
+reuse and with/without freeze. Correctness gate: identical
+tolerance checks vs sequential oracle with cache on (plan reuse
+must not change results beyond the certified bound — assert
+maxdiff still 0 at tested scales or within bound). Estimate
+1–2 days. Risk: digest computation O(window) per lookup eats
+part of the win — measure; if digest cost ≈ build cost at
+window 4096, restrict caching to whole-region plans.
+
+## F3 — Cross-step certificate reuse measurement (int)
+
+`RegionCache` exists in the pipeline/experiments but the sim's
+leased mode builds a fresh pipeline per step. Add a `--reuse`
+variant mirroring the experiments' cache pattern (same
+index/delta with `--freeze-index`), measuring evidence+validation
+amortisation across steps. This quantifies the "certificate
+reuse" term in the proposal's break-even equation. Estimate
+1 day including README/PERFORMANCE updates.
+
+## Sequencing
+
+F1 (CIC-4) → F2 (FP plan reuse) → F3 (reuse measurement), each
+landing with sweep numbers in `demo/pic_sim/README.md` and a
+`PERFORMANCE_ANALYSIS.md` update. No runtime behaviour changes
+except F2's cache (gated by digest keying; covered by stage-6
+FP tests + sim oracle checks).

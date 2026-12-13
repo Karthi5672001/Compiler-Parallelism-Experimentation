@@ -67,6 +67,75 @@ PIC `leased` modes then switch from explicit pipeline calls to
 outlined kernels. Kill switches: `SEMANTIC_LEASES_DISABLE=1`
 (runtime), `--semantic-leases-no-automate` (build).
 
+## A1 detailed design (2026-12-13)
+
+Key simplification found during planning: replay-model regions
+(`indirect_update`, int and FP) need **no body outlining at all**.
+The A0 dispatcher replays the contract semantics from the
+index/delta streams — the original loop body is never cloned.
+A1 therefore only inserts a *preheader dispatch + conditional
+branch over the original loop*:
+
+```
+preheader:
+  %ok = call i1 @sl_dispatch_region_int_by_hash(ptr null, ptr @hash,
+          ptr %index_base, i64 %n, ptr %output_base, ptr %delta_or_null)
+  br i1 %ok, label %exit, label %loop_header
+```
+
+On `true` the dispatcher has committed results and the loop is
+skipped; on `false` the original loop executes untouched
+(copy-commit discipline makes this safe). This also avoids any
+dependence on LLVM loop-outlining utilities (checked 2026-12-13:
+no public `outlineLoop` API in LLVM 18 headers — the clang OpenMP
+outliner is internal CodeGen).
+
+Work packages:
+
+- **A1.1 Hash-keyed dispatcher lookup (0.5 d).** Add
+  `sl_dispatch_region_{int,fp}_by_hash(hash, ...)`; embedded
+  flatten + match `requirements_hash` (robust to record ordering
+  and multi-TU linking, unlike positional region indices).
+  Stage-6 tests alongside existing dispatcher tests.
+- **A1.2 Operand extraction + eligibility (1 d).** Store loop
+  preheader operands in `RegionInfo` during collection (index/
+  output/delta base SSA values are alloca loads at -O0 — loaded
+  once in the preheader, loop-invariant; trip count from the
+  exiting comparison bound minus IV start). Transform eligibility
+  (all must hold, else annotation-only as today): kind is
+  `indirect_update`; not masked (v1); no unknown calls; no
+  landing pads in loop; single exit block (`Loop::getExitBlock`);
+  deltaKind ∈ {array, constant, work}; FP only when width == 32
+  (`execute_region_fp` is float-only; f64 regions stay manual).
+  Extract failures refuse the transform, never the region.
+- **A1.3 Transform (1–2 d).** In `IndirectUpdateModulePass`, when
+  env `INDIRECT_UPDATE_AUTOMATE=1` (set by driver flag
+  `--semantic-leases-automate`, mirroring the existing
+  `INDIRECT_UPDATE_REQUIREMENTS_OUT` env channel), insert the
+  dispatch call + conditional branch per eligible region after
+  dedup; return `PreservedAnalyses::none()` if anything changed.
+  Dispatcher size gate inside the call (trip < 8192 ⇒ skip leased
+  path inside dispatcher via fallback return — actually implement
+  as: pass checks `n` against a threshold constant before the
+  branch? No: keep threshold in dispatcher so the call is
+  unconditional and cheap when disabled).
+- **A1.4 Gates + acceptance (1 d).** Corpus: transformed IR
+  contains the dispatch call + branch to exit for eligible
+  cases, absence for masked/wavefront/unknown-call cases;
+  default (flag off) suite byte-identical behaviour (all existing
+  tests green). Acceptance demos: benefit demo rebuilt with
+  `--semantic-leases-automate` and its `sl_run_workload` call
+  removed → identical results, `SL_PROFILE` shows leased modes;
+  PIC `leased` methods switch to outlined kernels (sim source
+  unchanged apart from removing explicit pipeline calls).
+
+Risks: alloca-form operand edge cases (mitigated by refuse-safe
+eligibility), multiple-exit loops (refused), hash collisions
+across TUs (64-bit FNV + function name in hash input — verify in
+A1.1), debug-info drift (original loop retained verbatim, so
+fallback paths keep exact locations; dispatcher frames are
+runtime-library frames).
+
 ## Risks / open items
 
 - Mid-run backend failures after `started` cannot roll back an
