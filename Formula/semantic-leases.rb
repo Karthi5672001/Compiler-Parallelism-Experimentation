@@ -1,7 +1,10 @@
 # Homebrew formula for Semantic Leases (source build).
 #
 # Install from this repository checkout (or a release tarball):
-#   brew install --build-from-source ./Formula/semantic-leases.rb
+#   brew install --build-from-source "$PWD/Formula/semantic-leases.rb"
+# (absolute path: recent Homebrew parses relative formula paths as
+# tap references; a local tap works too:
+#   brew install --build-from-source karthi5672001/sl/semantic-leases)
 #
 # Distribution decision (2026-12-12): source builds only. No
 # notarization/signing of binaries until binary distribution is
@@ -23,27 +26,27 @@ class SemanticLeases < Formula
   def install
     llvm_bin = Formula["llvm"].opt_bin
 
-    # The release tarball wraps everything in export_latest/
-    # (llvm/ layout inside; build_llvm_plugin.sh discovers either).
-    cd "export_latest" do
-      ENV["LLVM_BIN"] = llvm_bin
-      system "bash", "scripts/build_llvm_plugin.sh"
+    # The release tarball wraps everything in a single top-level
+    # export_latest/ directory, which Homebrew stages directly as
+    # the build directory (no extra cd). llvm/ layout inside;
+    # build_llvm_plugin.sh discovers compiler/ or llvm/.
+    ENV["LLVM_BIN"] = llvm_bin
+    system "bash", "scripts/build_llvm_plugin.sh"
 
-      # Runtime + C ABI shared library.
-      system "cmake", "-S", "semantic-leases-v5_16", "-B", "build",
-             "-DCMAKE_BUILD_TYPE=Release", "-G", "Ninja",
-             "-DLLVM_BIN=#{llvm_bin}"
-      system "cmake", "--build", "build", "-j"
-      lib.install "build/libsemantic_leases.dylib"
+    # Runtime + C ABI shared library.
+    system "cmake", "-S", "semantic-leases-v5_16", "-B", "build",
+           "-DCMAKE_BUILD_TYPE=Release", "-G", "Ninja",
+           "-DLLVM_BIN=#{llvm_bin}"
+    system "cmake", "--build", "build", "-j"
+    lib.install "build/libsemantic_leases.dylib"
 
-      # Driver tree (scripts + runtime sources for the driver's
-      # runtime-archive cache + headers), preserved as one layout so
-      # semantic-leases-clang's ROOT resolution keeps working.
-      libexec.install "scripts"
-      libexec.install "semantic-leases-v5_16"
-      libexec.install "llvm"
-      include.install "semantic-leases-v5_16/include" => "semantic-leases"
-    end
+    # Driver tree (scripts + runtime sources for the driver's
+    # runtime-archive cache + headers), preserved as one layout so
+    # semantic-leases-clang's ROOT resolution keeps working.
+    libexec.install "scripts"
+    libexec.install "semantic-leases-v5_16"
+    libexec.install "llvm"
+    include.install "semantic-leases-v5_16/include" => "semantic-leases"
     bin.install_symlink libexec/"scripts/semantic-leases-clang.sh" => "semantic-leases-clang"
   end
 
