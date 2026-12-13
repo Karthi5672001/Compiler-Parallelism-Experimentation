@@ -999,6 +999,17 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   negatives refuse. LLVM suite 79 PASS (WSL2/18); plugin
   compile-verified MSYS2/LLVM 23. Remaining: K3 re-test in
   this larger space, external-LLM benchmarking.
+- Plan P K3 re-test PASS (2026-12-13): enlarged proposal
+  space (legacy tolerances, unavailable backends, over-budget
+  windows, fuse kind) drops random hit-rates; policy reaches
+  confirmed wins in 2 steps on int_dup/int_cf/dual_fp vs
+  random medians 4/3/3 (tails to 11). First attempt exposed
+  sub-ms timing noise flipping confirmations (median-of-5
+  harness timings + policy window-escalation budget cap
+  fixed it, disclosed). Session-LLM arm: dual_fp fused
+  first-shot accept; int 2 rounds (Phase 2 smoke). Plan P
+  phases 0-4 + 3b complete; remaining: external-LLM
+  benchmarking, pattern-specialised executors.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

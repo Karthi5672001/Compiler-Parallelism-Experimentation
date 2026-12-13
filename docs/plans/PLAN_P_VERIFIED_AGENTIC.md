@@ -27,8 +27,13 @@ steps (random median 1; policy bounded <=2).
 fusion pass (`indirect-update-fuse`, promoted IR, proved
 legality conjunction; fused loop emits 2 regions; runtime
 equivalence gated; LLVM 18 suite 79 PASS + MSYS2/LLVM 23
-compile-verified). Remaining: K3 re-test in the fusion
-space, external-LLM benchmarking under the same protocol.
+compile-verified). **K3 re-test DONE 2026-12-13**: enlarged
+space (fuse kind, legacy tolerances, unavailable backends,
+over-budget windows) - policy 2 steps vs random medians
+4/3/3 on int_dup/int_cf/dual_fp, K3 PASS (first attempt
+timing-noise cycle diagnosed and fixed via median-of-5
+timings + escalation cap). Remaining: external-LLM
+benchmarking under the same protocol.
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).
 

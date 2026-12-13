@@ -1,0 +1,8 @@
+[{"proposal_version": 1, "target": {"workload": "dual_fp"},
+  "transforms": [
+    {"kind": "fp_plan", "rel_tol": 1e-4, "abs_ulps": 4.0},
+    {"kind": "fuse"},
+    {"kind": "backend", "prefer": "cpu"},
+    {"kind": "window", "size": 4096},
+    {"kind": "parallelise", "mode": "auto"}],
+  "rationale": "LLM k3 arm: fused certified dual output, budget-respecting window (phase3 measured fused win)"}]

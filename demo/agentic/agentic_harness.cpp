@@ -205,7 +205,7 @@ Baseline compute_baseline(const Workload& w, int work_scale) {
         // Median-of-3 timings: single sub-ms runs on a shared
         // host are noise-dominated (Phase 4 diagnosis).
         std::vector<double> reps;
-        for (int rep = 0; rep < 3; ++rep) {
+        for (int rep = 0; rep < 5; ++rep) {
             std::vector<float> A = w.initial_f;
             std::vector<float> B = w.initial_f2;
             const auto t0 = std::chrono::steady_clock::now();
@@ -226,7 +226,7 @@ Baseline compute_baseline(const Workload& w, int work_scale) {
             reps.push_back(now_ms(t0));
         }
         std::sort(reps.begin(), reps.end());
-        b.seq_ms = reps[1];
+        b.seq_ms = reps[2];
     } else {
         b.exact_i = w.initial_i;
         for (long long i = 0; i < n; ++i) {
@@ -234,7 +234,7 @@ Baseline compute_baseline(const Workload& w, int work_scale) {
                 work(i, work_scale);
         }
         std::vector<double> reps;
-        for (int rep = 0; rep < 3; ++rep) {
+        for (int rep = 0; rep < 5; ++rep) {
             Data tmp = w.initial_i;
             const auto t0 = std::chrono::steady_clock::now();
             for (long long i = 0; i < n; ++i) {
@@ -245,7 +245,7 @@ Baseline compute_baseline(const Workload& w, int work_scale) {
             reps.push_back(now_ms(t0));
         }
         std::sort(reps.begin(), reps.end());
-        b.seq_ms = reps[1];
+        b.seq_ms = reps[2];
     }
     return b;
 }
@@ -618,7 +618,7 @@ int main(int argc, char** argv) {
             double ms_exec = 0.0;
             {
                 std::vector<double> reps;
-                for (int rep = 0; rep < 3; ++rep) {
+                for (int rep = 0; rep < 5; ++rep) {
                     A = w.initial_f;
                     B = w.initial_f2;
                     LeaseManager leases_a, leases_b;
@@ -767,7 +767,7 @@ int main(int argc, char** argv) {
             double ms = 0.0;
             {
                 std::vector<double> reps;
-                for (int rep = 0; rep < 3; ++rep) {
+                for (int rep = 0; rep < 5; ++rep) {
                     A = w.initial_f;
                     LeaseManager leases;
                     started = false;
@@ -849,7 +849,7 @@ int main(int argc, char** argv) {
             double ms = 0.0;
             {
                 std::vector<double> reps;
-                for (int rep = 0; rep < 3; ++rep) {
+                for (int rep = 0; rep < 5; ++rep) {
                     A = w.initial_i;
                     started = false;
                     // Integer executor consumes pipeline-issued

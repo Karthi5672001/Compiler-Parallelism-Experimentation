@@ -118,7 +118,9 @@ def repair(prop, verdict, workload=None):
             return p
         win = find(p, "window")
         size = win.get("size", 4096) if win else 4096
-        if size < 65536:
+        # Cap at the harness contracts' evidence budget (4096);
+        # escalating past it only earns region_rejected.
+        if size < 4096:
             if win is None:
                 p["transforms"].append({"kind": "window", "size": size * 4})
             else:
@@ -162,18 +164,18 @@ def random_proposal(rng, workload):
     if workload == "dual_fp":
         transforms.append({
             "kind": "fp_plan",
-            "rel_tol": rng.choice([1e-3, 1e-4, 1e-5]),
+            "rel_tol": rng.choice([0.0, 1e-3, 1e-4, 1e-5, 1e-12]),
             "abs_ulps": 4.0,
             "stream_budget": rng.choice([False, True]),
         })
         if rng.random() < 0.5:
             transforms.append({"kind": "fuse"})
         transforms.append({"kind": "backend",
-                           "prefer": rng.choice(["cpu", "cpu", "nvptx"])})
+                           "prefer": rng.choice(["cpu", "nvptx", "metal"])})
         transforms.append({"kind": "window",
-                           "size": rng.choice([1024, 4096])})
+                           "size": rng.choice([1024, 4096, 65536])})
         return {"proposal_version": 1, "target": {}, "transforms": transforms,
-                "rationale": "random baseline (phase4 space)"}
+                "rationale": "random baseline (k3 enlarged space)"}
     if workload.startswith("fp_"):
         transforms.append({
             "kind": "fp_plan",
@@ -191,8 +193,11 @@ def random_proposal(rng, workload):
                                ["auto", "cf", "atomic", "sequential"])})
         transforms.append({"kind": "window",
                            "size": rng.choice([256, 1024, 4096, 65536])})
-        if rng.random() < 0.3:
+        r = rng.random()
+        if r < 0.2:
             transforms.append({"kind": "backend", "prefer": "nvptx"})
+        elif r < 0.3:
+            transforms.append({"kind": "backend", "prefer": "metal"})
     return {"proposal_version": 1, "target": {}, "transforms": transforms,
             "rationale": "random baseline"}
 

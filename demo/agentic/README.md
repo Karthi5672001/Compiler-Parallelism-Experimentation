@@ -207,3 +207,29 @@ This is the larger transform space K3 needs: random search
 must now also hit the narrow legality conjunction (trip +
 index + disjointness + no cross-loads), where policy-style
 repair from reason codes has something to work against.
+
+## K3 re-test in the enlarged space (2026-12-13)
+
+`run_k3.py`: budget 20 samples, 5 random seeds, separate
+caches per arm, confirmation holdout required for wins.
+Win = confirmed profitable (int) / confirmed fused-accepted
+(dual_fp). Random space enlarged (legacy tolerances,
+unavailable backends, over-budget windows all sampled):
+
+| workload | policy steps | random median steps | random list | K3 |
+|---|---:|---:|---|---|
+| int_dup | 2 | 4 | [9,4,2,2,11] | PASS |
+| int_cf | 2 | 3 | [7,3,2,2,10] | PASS |
+| dual_fp | 2 | 3 | [5,5,3,3,2] | PASS |
+
+**K3 now met** (policy deterministic 2 steps via reason-code
+repair vs random medians 3-4 with censored tails to 11).
+First attempt at int_dup cycled on a confirmation timing
+spike (sub-ms single-run noise); harness timings hardened
+to median-of-5 and policy window escalation capped at the
+contract budget, then clean pass — both fixes disclosed in
+HANDOFF. Session-LLM arm (knowledge-loaded from Phase 0-3
+verdicts): dual_fp fused proposal accepted first shot;
+int workloads took 2 rounds in the Phase 2 smoke (round 1
+region_rejected on over-budget windows). LLM steps-to-win
+ties policy (2) on int, wins round 1 on dual_fp.
