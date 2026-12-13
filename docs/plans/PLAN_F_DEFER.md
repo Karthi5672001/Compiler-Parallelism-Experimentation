@@ -199,7 +199,7 @@ honest comparator DEFER must approach), fallback correctness.
 - **Platform:** ARM64 native end-to-end; Linux VM (stub/JIT
   via LLVM availability); x86-64 compile-only audit.
 
-## 7. Novelty audit
+## 7. Prior-art audit
 
 | Prior art | Overlap | DEFER delta |
 |---|---|---|
@@ -210,7 +210,7 @@ honest comparator DEFER must approach), fallback correctness.
 | Fat LTO objects / `-fembed-bitcode` | IR preserved in binary | Those preserve IR for *link-time* optimisation; DEFER lowers at *run time* with runtime facts — different consumer and timing |
 | PGO/BOLT | Profile-directed reoptimisation | BOLT rewrites offline from stripped binary+profile; DEFER needs no profile file and keeps AOT body |
 
-**Verdict: medium-high novelty as a combination**, with the
+**Verdict: medium-high differentiation as a combination**, with the
 honest caveat that every ingredient exists. The unoccupied
 point is precisely: *signed, faithful, hot-region IR inside an
 AOT binary, lowered at first use under measured facts, with

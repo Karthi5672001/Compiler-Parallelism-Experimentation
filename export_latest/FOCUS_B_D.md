@@ -2,11 +2,11 @@
 
 Status: narrowed scope (A GUARD and C STREAMPAIR parked — see
 `INTEGRATION_PLANS.md` §9 ranking; both remain documented for later).
-Date: 2026-12-12. Detail: `PLAN_B_DISTANCE.md`, `PLAN_D_SEG_CERT.md`.
+Date: 2026-12-12. Detail: `docs/plans/PLAN_B_DISTANCE.md`, `docs/plans/PLAN_D_SEG_CERT.md`.
 
 ## Why these two, in this order
 
-| Order | Plan | Measured benefit | Novelty |
+| Order | Plan | Measured benefit | Differentiation |
 |---|---|---|---|
 | 1 | B. DISTANCE | 2.27× @4096² DP (tiled, CPU) | systems (runtime-verified distance bounds) |
 | 2 | D. SEG-CERT | 1.5× vs uniform-Fp64 / 2.1× vs current Tree, at bound compliance | strongest conceptually (adaptive per-segment certified FP) |

@@ -9,7 +9,7 @@ profile with an explicit trust split.
 Devices: **CPU ✓ (policy model + stats) · Metal ◐ (residency only)
 · hardware model ◐ (gemm5)**.
 
-Novelty: medium-low to medium. The *goal* (drop/reprioritise dead
+Differentiation: medium-low to medium. The *goal* (drop/reprioritise dead
 lines) is researched in hardware; the *channel* (verified per-object
 lifetime/reuse descriptors from a compiler) was not found.
 

@@ -80,7 +80,7 @@ Static facts (write-only output, stride-1) are not rechecked: they
 gate *entry into the versioned region at compile time* and are
 recorded only implicitly by which bodies exist.
 
-## 4. Novelty positioning
+## 4. Prior-art positioning
 
 | Prior work | Relationship |
 |---|---|

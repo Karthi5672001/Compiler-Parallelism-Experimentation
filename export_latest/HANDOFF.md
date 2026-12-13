@@ -614,7 +614,7 @@ is in `SEMANTIC_HINTS_SURVEY.md`: 15 candidate optimisations
 mapped to prior art (Prodigy DIG, ATP metadata instructions,
 LoopFrog, Themis, Magellan, PG-MDP), transfer mechanisms
 (NOP-space hint instructions, sidecar sections, PTE bits,
-MPAM/CAT), and the defensible novelty core (verified
+MPAM/CAT), and the defensible contribution core (verified
  descriptors licensing speculation/energy gating).
 
 A third proposal, `DISTANCE_PROPOSAL.md`, is a different
@@ -635,11 +635,11 @@ with §7 device-benefit matrix (ARM CPU / x86 CPU / Apple GPU /
 discrete GPU / near-memory).
 
 Standalone detailed plans (concept, phases, test suites,
-interference analysis): `PLAN_A_GUARD.md`, `PLAN_B_DISTANCE.md`,
-`PLAN_C_PREFETCH.md`, `PLAN_D_SEG_CERT.md`; cross-plan
+interference analysis): `docs/plans/PLAN_A_GUARD.md`, `docs/plans/PLAN_B_DISTANCE.md`,
+`docs/plans/PLAN_C_PREFETCH.md`, `docs/plans/PLAN_D_SEG_CERT.md`; cross-plan
 interference matrix in `INTEGRATION_PLANS.md` §8.
 
-A fifth plan, `PLAN_E_DENSITY.md`, was added later:
+A fifth plan, `docs/plans/PLAN_E_DENSITY.md`, was added later:
 sparsity-adaptive compaction (measured 4.8x @1% density CPU,
 crossover ~15-20%); see `INTEGRATION_PLANS.md` §11.
 
@@ -651,12 +651,12 @@ which files do not exist in the bundle and why)
 (NVPTX backend/tests, NEXT_AGENT_HANDOFF, gpu spike, Dockerfile)
 that must be preserved from the Windows tree.
 
-A sixth plan, `PLAN_F_DEFER.md`, emerged from the PhD-proposal
+A sixth plan, `docs/plans/PLAN_F_DEFER.md`, emerged from the PhD-proposal
 theme analysis: deferred lowering of hot regions from signed
 embedded IR at first execution (fact-signature-keyed JIT
 specialisation with AOT fallback).
 
-An eighth, radical proposal, `PLAN_H_CONSTRAINT_BINARY.md`,
+An eighth, radical proposal, `docs/plans/PLAN_H_CONSTRAINT_BINARY.md`,
 rethinks the translation model itself: ship dependence
 constraints + transformation alternatives + numeric contracts
 as the primary artifact, with conventional machine code demoted
@@ -664,13 +664,13 @@ to one fallback linearization. Includes assumptions audit,
 random-schedule equivalence testing, and gem5 oracle headroom
 as Phase-0 kill gate.
 
-A ninth plan, `PLAN_I_ML.md`, applies ML inside the brief:
+A ninth plan, `docs/plans/PLAN_I_ML.md`, applies ML inside the brief:
 learned prediction of runtime facts/mode rankings with the
 lease inspector as verifier ("ML proposes, verification
-disposes"), novelty-audited against MLGO/LOOPer/LLM-Compiler/
+disposes"), prior-art-audited against MLGO/LOOPer/LLM-Compiler/
 Verified-Learning/Seer/Pythia. Branch plan (Phases 0-2,
 flag-gated, shadow-mode kill gate before any live path):
-`PLAN_I_BRANCH.md` (working copy in `ml-work/`). Executed
+`docs/plans/PLAN_I_BRANCH.md` (working copy in `ml-work/`). Executed
 2026-12-12 on branch `semantic-leases-ml/`: dataset (1600 rows)
 + trainer + shadow mode built; kill gate FAILS on fact recall
 (LOPO 0.75 < 0.95, stride fold 0) while dispatch regret beats
@@ -683,7 +683,7 @@ fact classes by certificate structure, sampling-geometry
 diagnosis of the stride fold, 2-week starting experiment):
 `THEORY_ML_VERIFICATION.md`.
 
-A tenth plan, `PLAN_J_MEMORY_SEMANTICS.md`, implements the
+A tenth plan, `docs/plans/PLAN_J_MEMORY_SEMANTICS.md`, implements the
 memory-semantics channel on the test compiler: per-object
 semantic classes (read-only-shared, thread-private,
 producer-consumer, streaming/persistent/index) emitted by both
@@ -700,20 +700,20 @@ OoO cores (hint-buffer MDP bypass + predictor gating),
 mapped question-by-question to the brief, with PG-MDP as
 the asserted predecessor to beat.
 
-A seventh, deliberately broad proposal, `PLAN_G_LIVING_BINARY.md`:
+A seventh, deliberately broad proposal, `docs/plans/PLAN_G_LIVING_BINARY.md`:
 whole-program semantic manifest (signed ELF section) +
 embedded hot IR + deferred fact-driven lowering with AOT
 fallback + persistent signed specialisation cache across runs
-("living binary"). Novelty audit vs BinRec/ShareJIT/fat-LTO/
+("living binary"). Prior-art audit vs BinRec/ShareJIT/fat-LTO/
 BOLT/DWARF found the composition unoccupied (ingredients all
 published).
 
-Theory foundations + novelty doubt-check for B and D:
+Theory foundations + prior-art doubt-check for B and D:
 `THEORY_B_D.md` (level-schedule legality/blocked-wavefront
 theorems, FP bitwise conditions, inspector soundness; FP
 error-model derivations, adaptive-selection optimality,
 reproducibility conditions; honest audits: B's core concept
-is published for sparse codes SC'16/PLDI'19 - novelty is the
+is published for sparse codes SC'16/PLDI'19 - the contribution is the
 verified distance-bound contracts + generality; D has no
 direct scoop found, FPAN'25 caveat on Neumaier bounds).
 

@@ -2,9 +2,9 @@
 
 Active set narrowed 2026-12-12 (A, F, G, H, I, K, L, M, O parked
 behind their gates; see `IMPLEMENTATION_OUTLOOK.md`).
-Detail: `PLAN_D_SEG_CERT.md`, `PLAN_B_DISTANCE.md`,
-`PLAN_E_DENSITY.md`, `PLAN_N_CERTIFIED_WRITE_STREAMS.md`,
-`PLAN_J_MEMORY_SEMANTICS.md`, `PLAN_C_PREFETCH.md`;
+Detail: `docs/plans/PLAN_D_SEG_CERT.md`, `docs/plans/PLAN_B_DISTANCE.md`,
+`docs/plans/PLAN_E_DENSITY.md`, `docs/plans/PLAN_N_CERTIFIED_WRITE_STREAMS.md`,
+`docs/plans/PLAN_J_MEMORY_SEMANTICS.md`, `docs/plans/PLAN_C_PREFETCH.md`;
 tests: `TEST_SUITE_PLAN.md` (rows for these six apply verbatim).
 
 ## Order and rationale
@@ -12,7 +12,7 @@ tests: `TEST_SUITE_PLAN.md` (rows for these six apply verbatim).
 | # | Plan | Why here | First spike | Gate to continue |
 |---|---|---|---|---|
 | 0 | **Shared substrate** | certv3 + fused inspector unblock all six; done once | Field layout + one-scan inspector skeleton (`evidence.cpp`, `hpp:174`) | Legacy certs byte-identical; gate green |
-| 1 | **D SEG-CERT** | Strongest novelty; Phase 1 is standalone (no frontend/substrate wait) | `fp_segment.cpp`: one-sort plan, bounds, ladder + randomized harness | 0 bound violations ≥10⁴ configs; promotion ≤25% @1e-5 (else workshop-only) |
+| 1 | **D SEG-CERT** | Strongest contribution; Phase 1 is standalone (no frontend/substrate wait) | `fp_segment.cpp`: one-sort plan, bounds, ladder + randomized harness | 0 bound violations ≥10⁴ configs; promotion ≤25% @1e-5 (else workshop-only) |
 | 2 | **B DISTANCE** | Largest measured CPU win (2.27× tiled DP) | Hand-contract tiled executor in experiments mode | ≥2× @4096² through real pipeline; bitwise oracle |
 | 3 | **N CWS** | Smallest cert consumer; validates substrate end-to-end | Coverage disposition + staging-model bytes | Exactness corpus + ≥20% traffic reduction modeled |
 | 4 | **E DENSITY** | Largest conditional win (4.8× @1%) | Phase 0 rerun ≥8× cache, then compact mode | ≥2× @≤5% incl. scan; signed-zero corpus |

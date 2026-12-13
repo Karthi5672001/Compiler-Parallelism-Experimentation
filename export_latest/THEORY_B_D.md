@@ -1,23 +1,23 @@
-# Theory of B (DISTANCE) and D (SEG-CERT), with Novelty Audit
+# Theory of B (DISTANCE) and D (SEG-CERT), with differentiation Audit
 
 Purpose: writing-grade theoretical foundations for the two focused
-plans (`PLAN_B_DISTANCE.md`, `PLAN_D_SEG_CERT.md`,
-`FOCUS_B_D.md`), plus an aggressive novelty doubt-check performed
+plans (`docs/plans/PLAN_B_DISTANCE.md`, `docs/plans/PLAN_D_SEG_CERT.md`,
+`FOCUS_B_D.md`), plus an aggressive prior-art doubt-check performed
 2026-12-12 (scoop-hunting searches, not confirmation searches).
 Verdicts up front:
 
-- **B (DISTANCE): concept NOT novel for sparse codes** — SC '16 /
+- **B (DISTANCE): concept not new for sparse codes** — SC '16 /
   PLDI '19 already automate inspector-generated wavefront
-  parallelisation there. Residual novelty: distance-*bound*
+  parallelisation there. Residual contribution: distance-*bound*
   contracts (vs exact dependence collection), general LLVM loops
   (dense + indirect, not polyhedral sparse IR), lease-permission
-  integration and cross-backend execution. **System novelty: medium.
-  Concept novelty: low-medium.**
+  integration and cross-backend execution. **System differentiation: medium.
+  Concept differentiation: low-medium.**
 - **D (SEG-CERT): no direct scoop found.** Components are all
   published (bounds, modes, reproducibility), but the combination —
   per-segment runtime-adaptive selection for *scattered* FP under a
   contract bound with certificate and fail-closed refusal — was not
-  found in the literature searched. **Novelty: medium-high, with the
+  found in the literature searched. **Differentiation: medium-high, with the
   FPAN-verification caveat on Neumaier bounds (§D.6).**
 
 ---
@@ -127,11 +127,11 @@ previous-sweep values: any order is bitwise-safe). The plan
 therefore restricts the FP bitwise claim to w=(1,1) GS shapes
 and verifies it by test rather than asserting it generally.
 
-## B.5 Novelty audit — DISTANCE (doubt-check)
+## B.5 Prior-art audit — DISTANCE (doubt-check)
 
 | Prior art | What it already does | What DISTANCE adds | Threat level |
 |---|---|---|---|
-| **Automating Wavefront Parallelization for Sparse Matrix Computations (SC '16)** | Compiler+runtime framework: *automatically generated runtime inspector* collects dependences, wavefront execution; polyhedral framework extended for sparse codes; ILU + symmetric GS in PCG; **2.97× median on 12 cores, within 6% of manual** | General LLVM loops (dense DP/GS + indirect), distance-*bound* contracts instead of exact dependence collection, lease permissions, CPU-pool/Metal backends | **HIGH — core concept published.** Must cite as foundation; novelty cannot be claimed here |
+| **Automating Wavefront Parallelization for Sparse Matrix Computations (SC '16)** | Compiler+runtime framework: *automatically generated runtime inspector* collects dependences, wavefront execution; polyhedral framework extended for sparse codes; ILU + symmetric GS in PCG; **2.97× median on 12 cores, within 6% of manual** | General LLVM loops (dense DP/GS + indirect), distance-*bound* contracts instead of exact dependence collection, lease permissions, CPU-pool/Metal backends | **HIGH — core concept published.** Must cite as foundation; differentiation cannot be claimed here |
 | **Sparse dependence simplification for compiler-generated inspectors (PLDI '19)** | Compile-time equality/subset simplifications to cut inspector overhead; 2–8× on 5 large matrices | Same delta as above; our inspector-cost argument must beat/compare with simplified inspectors | **HIGH** (same lineage) |
 | Speculative polyhedral compilation (thesis '15; memoized speculative loop optimiser, CC '20) | Runtime-checked speculative polyhedral transforms with versioning/rollback | DISTANCE verifies *before* execution (no rollback needed for claimed sites), non-polyhedral loops included | Medium |
 | OpenMP DOACROSS / taskloop speculative DOACROSS ('23) | Programmer-annotated wavefront; speculative variants | Automation (no source change) + verification | Medium (baseline, not scoop) |
@@ -139,7 +139,7 @@ and verifies it by test rather than asserting it generally.
 | LoopFrog (MICRO '25) | In-core HW hints parallelise loops | Compiler contracts, verified, cross-device | Medium (different layer) |
 | Tiramisu/pluto polyhedral | Static affine scheduling proofs | Runtime distances for non-affine/indirect | Low (complementary) |
 
-**Residual defensible novelty (after audit):**
+**Residual defensible differentiation (after audit):**
 (1) distance *lower-bound contracts* verified by measurement —
 cheaper obligations than exact dependence-set collection, with
 blocked-wavefront block size derived from the measured bound;
@@ -267,7 +267,7 @@ rounding model"). SEG-CERT v1 stays worst-case (sound for
 certificates); the paper should discuss tightness empirically
 (claimed-vs-achieved bound ratios) rather than hide it.
 
-## D.6 Novelty audit — SEG-CERT (doubt-check)
+## D.6 Prior-art audit — SEG-CERT (doubt-check)
 
 | Prior art | What it already does | SEG-CERT delta | Threat |
 |---|---|---|---|
@@ -279,7 +279,7 @@ certificates); the paper should discuss tightness empirically
 | Deterministic segment ops in ML frameworks | Deterministic unsorted-segment sums via sorting | Error bounds, adaptivity, cross-device bitwise, refusal semantics | Low |
 | P4016 canonical reduction ('26 prop.) | Language-level fixed association for dense reduce/scan | Scattered pattern + error-bound contracts | Low |
 
-**Residual defensible novelty:** the combination — (1) scattered
+**Residual defensible differentiation:** the combination — (1) scattered
 FP pattern recognised in ordinary loops, (2) runtime per-segment
 evidence (n, S, κ) unknowable statically, (3) cheapest-feasible
 mode selection per segment against a contract bound (optimality
@@ -325,5 +325,5 @@ validation at scale) is the contribution, stated as systems work.
 - Both: the shared thesis that survives audit is *verified
   contracts over asserted hints* — the runtime re-derives what
   the compiler claims, and failure degrades safely. That
-  framing is novel as a system stance even where components
+  framing is new as a system stance even where components
   are known.

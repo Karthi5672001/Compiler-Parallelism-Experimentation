@@ -4,7 +4,7 @@ Standalone plan. Devices: **CPU ✓ (binding solver + existing
 mechanisms), Metal ◐ (bindings limited to what the backend can
 honour), hardware model ◐ (gem5)**.
 
-Novelty: medium-high as a system; high on the specific question of
+Differentiation: medium-high as a system; high on the specific question of
 a *conflict algebra* among compiler-driven hardware mechanisms.
 No two-way per-region semantic binding protocol was found in the
 sweeps performed (partial; Crossref rate-limited at times).
@@ -117,7 +117,7 @@ hash of (service set, parameters, model version).
   own signed service set.
 - Regression: gate suite green; no-intent contracts byte-identical.
 
-## 7. Novelty audit
+## 7. Prior-art audit
 
 | Prior art | Delta |
 |---|---|

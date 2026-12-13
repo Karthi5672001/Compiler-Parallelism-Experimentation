@@ -100,7 +100,7 @@ existing obligation vocabulary (bounds, distinctness, ranges,
 distance minima — Plans B/D/E predicates reused verbatim);
 (iii) `on_fail` is always `l0` in v1 (no partial schedules);
 (iv) alternatives are *closed* sets per region (scheduler may
-not invent transformations — novelty dies if it must).
+not invent transformations — the contribution dies if it must).
 
 ## 3. Correctness obligations (what the compiler must guarantee)
 
@@ -270,7 +270,7 @@ in any paper must state which term and which consumer.
   audit (scheduler path is portable C++); Linux VM runtime;
   ASan/UBSan on scheduler + parser (untrusted-input surface).
 
-## 9. Novelty audit (summary; detail in §6 of the survey pass)
+## 9. Prior-art audit (summary; detail in §6 of the survey pass)
 
 Dataflow machines and multiscalar research had the graphs but
 no shippable format and no fallback; BinRec recovers graphs

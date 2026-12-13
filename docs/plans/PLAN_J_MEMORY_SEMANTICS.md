@@ -218,7 +218,7 @@ scope until the software half passes Phase 5.
 - **Performance/overhead:** verification adds no extra scan in
   v1 (fused) — assert measured inspector delta <2% at N=200k.
 
-## 9. Novelty and risks (honest)
+## 9. Positioning and risks (honest)
 
 - Must cite and differentiate from DeNovo (region coherence),
   COMPSAC'17 compiler-coherence work, MPK/MPAM/MTE/CHERI
@@ -226,7 +226,7 @@ scope until the software half passes Phase 5.
 - The defensible contribution: per-object semantic classes from a
   general compiler, verified at runtime with the existing evidence
   machinery, consumed as policy with AOT fallback. It is a
-  systems composition (medium novelty), not a new concept.
+  systems composition (medium differentiation), not a new concept.
 - Main risks: MPK/MPAM reviewers ("16 keys are enough"); model-
   level results dismissed as simulation; class extraction
   precision (streaming/persistent heuristics are advisory by
@@ -270,7 +270,7 @@ producer-consumer *handoff* as a first-class class, evaluated
 against a baseline coherence protocol. Without the verification
 angle and a measured gem5 win, this would be judged an
 incremental composition of MPK + DeNovo + Memento; with them it
-is a medium-novelty systems paper (workshop-to-main-track
+is a medium-differentiation systems paper (workshop-to-main-track
 realistic, ISCA/ASPLOS main track unlikely without the hardware
 result).
 

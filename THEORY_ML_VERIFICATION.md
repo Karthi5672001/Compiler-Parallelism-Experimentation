@@ -5,7 +5,7 @@ verified compiler/runtime (our Semantic Leases architecture:
 pass → contracts → inspector → leased executor), what the
 theory says its limits are, why our branch experiment behaved
 as it did, and the concrete first experiment this theory
-prescribes. Companion: `PLAN_I_ML.md` (plan),
+prescribes. Companion: `docs/plans/PLAN_I_ML.md` (plan),
 `ml-work/RESULTS.md` (measured branch outcome).
 
 ---
@@ -173,7 +173,7 @@ negative ⇒ a clean characterisation of where sampled-feature
 fact prediction breaks (rare-collision regime), which is
 itself the honest boundary the field needs.
 
-## 8. Novelty positioning (updated after this sweep)
+## 8. Prior-art positioning (updated after this sweep)
 
 - The *pattern* (learned ranking inside a complete verifier)
   is established: premise selection (2011–), Graph-Q-SAT,

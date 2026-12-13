@@ -40,7 +40,7 @@ single-threaded. Unlocking them — without source changes, with a
 sequential fallback that is *checked*, not assumed — is a bigger
 win than another independence sub-pattern.
 
-## 2. Novelty positioning (checked against recent literature)
+## 2. Prior-art positioning (checked against recent literature)
 
 | Prior work | What it does | Gap DISTANCE occupies |
 |---|---|---|
@@ -269,7 +269,7 @@ workshop earlier on Phase-1/2 results. Artifact: existing gate +
   useful and easy (reuses segment-sort machinery), but same theme as
   the existing indirect pass — not "something different".
 - **Stencil temporal-blocking pass**: overlaps mature polyhedral
-  (Pochoir/Pluto) and FEATURE_LIST F1.4; novelty claim weak.
+  (Pochoir/Pluto) and FEATURE_LIST F1.4; contribution claim weak.
 - **Pure-kernel memoisation pass** (cache invariant loop results across
   calls, generation-verified): sparse prior art but narrow win
   condition (only repeated identical inputs) and correctness rests on

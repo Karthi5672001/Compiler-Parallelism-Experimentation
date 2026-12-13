@@ -244,7 +244,7 @@ Devices: ARM CPU ✓ · x86 CPU ◐ · Apple GPU ✗ as-is · discrete ?.
    Proc. IEEE/ACM MICRO. DOI:10.1145/3725843.3756051 — Hardware-
    hint competitor for loop parallelism; differentiation is
    compiler contracts + runtime verification + cross-device
-   scheduling. Obtain full text before Phase 2 novelty claims.
+   scheduling. Obtain full text before Phase 2 contribution claims.
 7. *A Hybrid Multithreaded Direct Sparse Triangular Solver*
    (2016). SIAM. DOI:10.1137/1.9781611974690.ch2 — Level/
    task scheduling for triangular solves on shared memory.

@@ -46,7 +46,7 @@ Thesis: error certification converts "fast-math on faith" into an
 auditable contract term — the same philosophy as the existing
 lease system, applied to numerics instead of legality.
 
-## 2. Novelty positioning (checked against 2024–26 literature)
+## 2. Prior-art positioning (checked against 2024–26 literature)
 
 | Prior work | What it covers | Gap SEG-CERT occupies |
 |---|---|---|

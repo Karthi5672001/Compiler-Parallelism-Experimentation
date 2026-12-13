@@ -215,7 +215,7 @@ GPU host-side only.
    work; differentiation: it learns/fingerprints parameters over
    repeated invocations for speculative parallelisation, GUARD is
    static compiler-fact guards for schedule selection. Read before
-   claiming novelty.
+   claiming a new contribution.
 2. Colin, R. (2025). *Automatic Multi-Versioning of Computation
    Kernels.* HAL (preprint). — Recent direct neighbour; obtain full
    text and diff mechanism before Phase 2.

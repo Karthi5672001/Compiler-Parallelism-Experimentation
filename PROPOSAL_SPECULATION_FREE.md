@@ -176,7 +176,7 @@ must measure identical (validates Q3).
   hint-buffer occupancy/lookup latency reported (must be
   off the critical path: lookup in parallel with decode).
 
-## 7. Novelty statement (post-audit, honest)
+## 7. Positioning statement (post-audit, honest)
 
 Published neighbours: PG-MDP (asserted load labels bypass MDP —
 closest, differs by verification + region granularity +

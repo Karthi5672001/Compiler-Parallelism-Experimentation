@@ -197,7 +197,7 @@ from INTEGRATION_PLANS §8, now within one binary).
   size budgets asserted on corpus; `make gate` + Linux VM run
   (JIT via LLVM available there) green.
 
-## 5. Novelty audit (scoop-hunt performed)
+## 5. Prior-art audit (scoop-hunt performed)
 
 | Prior art | Overlap | Living-binary delta |
 |---|---|---|
@@ -210,7 +210,7 @@ from INTEGRATION_PLANS §8, now within one binary).
 | Smalltalk-family images | Whole-program persistent image | Development-environment persistence (objects+code), not optimisation specialisation of native binaries |
 | Hallou/Hildenbrand runtime binary optimisation | Runtime re-optimisation on target | Recover from binary; Living starts from compiler IR + manifest, signed, persistent |
 
-**Verdict: medium-high novelty for the composition.** No
+**Verdict: medium-high differentiation for the composition.** No
 searched prior art combines (whole-program semantic manifest as
 a standard signed section) × (embedded faithful hot IR) ×
 (deferred fact-driven lowering with AOT fallback) × (persistent

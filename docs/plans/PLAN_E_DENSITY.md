@@ -133,7 +133,7 @@ signed-zero corner, tested explicitly).
   tests only if Phase 3 happens (Metal compaction kernel +
   bitwise vs CPU compact).
 
-## 4. Novelty audit
+## 4. Prior-art audit
 
 | Prior art | Delta |
 |---|---|
@@ -142,7 +142,7 @@ signed-zero corner, tested explicitly).
 | Sparse BLAS inspector-executor (MKL etc.) | Library routines with given CSR structure; DENSITY starts from dense arrays, no format exists yet |
 | Dynamic sparsity in ML frameworks (activation sparsity detection) | Framework-specific tensor ops; no compiler contract/pass |
 
-**Verdict: medium novelty** — the components (compaction,
+**Verdict: medium differentiation** — the components (compaction,
 prefix sums, sparsity detection) are classical; the unsolved
 combination is pass-recognised dense loops + runtime density
 measurement + verified zero-identity conditions + adaptive
@@ -150,7 +150,7 @@ dense/compact dispatch with fallback. Strongest when framed
 as inspector-executor for *density*, parallel to B's inspector
 for *distance* and D's for *segment conditioning*.
 
-### Deeper novelty check (scoop-hunt, 2026-12-12)
+### Deeper prior-art check (scoop-hunt, 2026-12-12)
 
 Targeted searches on dynamic sparsity detection, dense→sparse
 runtime conversion, zero-skipping, and inspector-executor lineage
@@ -165,7 +165,7 @@ surfaced closer neighbours than the first audit:
 | MLIR sparse tensor compiler support (TACO '22, DOI:10.1145/3544559) | Sparsity as a tensor property lowered by compiler | Requires declared sparse tensors in MLIR; DENSITY needs no declaration — density is measured |
 | Classical inspector-executor (Saltz et al.) | Runtime inspection of sparsity structure, executor consumes it | The founding principle itself; DENSITY is an application to *densely-written* loops with zero-identity proof obligations and signed-zero corner handling |
 
-**Revised verdict: LOW-MEDIUM novelty** (downgraded from medium).
+**Revised verdict: LOW-MEDIUM differentiation** (downgraded from medium).
 The inspector-executor principle and runtime-derived
 representations are established; PIT proves runtime-unknown
 sparsity is a recognised hard problem in DL. DENSITY's

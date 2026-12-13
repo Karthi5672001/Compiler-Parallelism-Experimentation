@@ -3,7 +3,7 @@
 Standalone plan. Devices: **CPU ✓ (near-memory staging model),
 Metal ✓ (staged transfers), hardware model ◐ (gem5)**.
 
-Novelty: medium. Write-allocate policies and non-temporal stores
+Differentiation: medium. Write-allocate policies and non-temporal stores
 are old; the unclaimed point is runtime-certified coverage
 evidence licensing write-allocate elision, with the certificate
 as trust root.
@@ -94,7 +94,7 @@ evaluator/validator split), fail-closed, generation-bound.
 - Regression: legacy contracts byte-identical; gate green;
   sanitizers.
 
-## 7. Novelty audit
+## 7. Prior-art audit
 
 | Prior art | Delta |
 |---|---|

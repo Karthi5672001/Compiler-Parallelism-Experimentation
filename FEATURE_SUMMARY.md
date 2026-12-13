@@ -204,7 +204,7 @@ the validator. Hardware consumption (gem5) is future work.
 `streaming`, `persistent`, `index_stream`), fail-closed
 parsing (duplicates, read-only-on-output, window order).
 Advisory today; exact verification is Phase 2 (not yet
-implemented). See `PLAN_J_MEMORY_SEMANTICS.md`.
+implemented). See `docs/plans/PLAN_J_MEMORY_SEMANTICS.md`.
 
 ## 11. Numerical semantics modes
 

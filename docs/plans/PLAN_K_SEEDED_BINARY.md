@@ -4,11 +4,11 @@ Standalone plan. Devices: **ARM64/x86-64 CPU ✓ (gem5 model) ·
 Metal ✗ (no predictor-state interface) · real hardware ✗ (no
 seed interface exists; gem5 is the evaluation vehicle)**.
 
-Novelty position: the compiler-seeded microarchitectural state
+Prior-art position: the compiler-seeded microarchitectural state
 channel was not found in the literature checked (warm-up work is
 simulation-focused; predictor state save/restore exists for
 context switches; PGO informs code layout, not hardware tables).
-Verdict: medium novelty, narrow-but-real benefit (cold start).
+Verdict: medium differentiation, narrow-but-real benefit (cold start).
 
 ---
 
@@ -118,7 +118,7 @@ on the short-process corpus ⇒ stop.
 - **Performance gates:** cold-start IPC gain on short-process
   corpus; long-running regression ≤1%; seed bytes per DSO.
 
-## 7. Novelty audit
+## 7. Prior-art audit
 
 | Prior art | Delta |
 |---|---|

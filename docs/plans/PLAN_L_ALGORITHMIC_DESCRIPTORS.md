@@ -4,7 +4,7 @@ Standalone plan. Devices: **CPU ✓ (software substitution + bounds),
 Metal ✓ (FP32 kernel substitution with SEG-CERT bound checks),
 tensor engines ◐ (modelled/substituted where available)**.
 
-Novelty: medium. Adjacent prior art is substantial (skeletons,
+Differentiation: medium. Adjacent prior art is substantial (skeletons,
 MLIR named ops, AMX/SME, GPU work graphs, DX100, TACO);
 the unclaimed composition is descriptors extracted from
 unmodified C loops, surviving into the binary, bearing
@@ -128,7 +128,7 @@ of checking, vs reference.
 - **Security:** forged descriptor/contract rejected by signature;
   a descriptor cannot widen the contract it was signed with.
 
-## 7. Novelty audit
+## 7. Prior-art audit
 
 | Prior art | Delta |
 |---|---|

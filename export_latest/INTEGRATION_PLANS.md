@@ -348,13 +348,13 @@ Effort to first measurable benefit: C (Phase 0: days) < D
 
 Per-plan bibliographies (verified via Crossref/OpenAlex/arXiv,
 with DOIs and relevance notes) live at the end of each plan:
-`PLAN_A_GUARD.md` (multi-versioning, alias-analysis waste,
+`docs/plans/PLAN_A_GUARD.md` (multi-versioning, alias-analysis waste,
 cache-bypassing, speculative runtimes) ·
-`PLAN_B_DISTANCE.md` (DOACROSS/taskloop, SC'23 loop-carried
+`docs/plans/PLAN_B_DISTANCE.md` (DOACROSS/taskloop, SC'23 loop-carried
 composition, wavefront diamond blocking, Tiramisu, SpTRSV
-level scheduling, LoopFrog) · `PLAN_C_PREFETCH.md` (Mowry'92,
+level scheduling, LoopFrog) · `docs/plans/PLAN_C_PREFETCH.md` (Mowry'92,
 Luk'96, GRP'03, ATP'20, Prodigy'21, Magellan'25, Tyche'24,
-pattern classification) · `PLAN_D_SEG_CERT.md` (reproducible
+pattern classification) · `docs/plans/PLAN_D_SEG_CERT.md` (reproducible
 summation, Ogita/Higham bounds, FPTuner, RealCake, Chassis,
 verified-FP translation validation, P4016).
 Cross-cutting survey with mechanism taxonomy:
@@ -365,7 +365,7 @@ Cross-cutting survey with mechanism taxonomy:
 Runtime-verified compaction for dense loops whose arrays are
 sparse at runtime: measured 4.8× @1% density and 2.8× @5%
 (scan included, CPU), crossover ~15–20%, losses above (dense
-fallback). Full plan: `PLAN_E_DENSITY.md`. Device marks:
+fallback). Full plan: `docs/plans/PLAN_E_DENSITY.md`. Device marks:
 ARM CPU ✓ conditional · x86 ◐ · GPU ◐ expected (unmeasured).
 Conditional benefit exceeds B/D when density is low; placement
 in the §9 order depends on workload density prevalence —

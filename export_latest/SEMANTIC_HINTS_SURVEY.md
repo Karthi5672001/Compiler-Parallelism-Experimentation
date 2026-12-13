@@ -88,7 +88,7 @@ feature-discovered via ID register; nothing changes for
 non-augmented binaries (brief question 3) because hint instructions
 are NOPs and the section is ignored.
 
-## 4. What is *not* taken — the defensible novelty core
+## 4. What is *not* taken — the defensible contribution core
 
 After this sweep, the differentiated contribution available is:
 
@@ -120,7 +120,7 @@ After this sweep, the differentiated contribution available is:
 - **Magellan** (ISCA '25) — loop-guided indirect prefetcher.
 - **Tyche** (TACO '24), **Triangel** (ISCA '24), **ICP** (ISCA '26) — HW-only indirect/temporal prefetchers (the "reconstruct at runtime" baseline the brief criticises).
 - **Profile-Guided Temporal Prefetching** (ISCA '25); **Themis** ('26, PTE-bit hints, profile-guided filtering). *Software-defined prefetching is the current frontier — timing matters.*
-- **LoopFrog** (MICRO '25) — in-core hint-based loop parallelisation. *Read full text before claiming loop-parallelism novelty.*
+- **LoopFrog** (MICRO '25) — in-core hint-based loop parallelisation. *Read full text before claiming loop-parallelism differentiation.*
 - **Ember** (CGO '26) + DAE speculation (CC '25) — compiler support for decoupled access-execute is active *now*.
 - **PG-MDP** ('26) — profile-guided memory dependence prediction for area-constrained cores. *Closest to row 6; differentiation = verified vs profile-guessed.*
 - **Trail** ('26) — temporal TLB prefetch deltas in PTE spare bits (channel-C precedent).
@@ -128,12 +128,12 @@ After this sweep, the differentiated contribution available is:
 - **GRP** (ISCA '03), **BLISS** lineage, **DAE** (Smith '84) — classic foundations.
 - **Indexed dependence metadata** (thesis '10) — early statement of iteration-indexed dependence descriptors; cite as intellectual ancestor.
 
-## 6. Recommended shortlist for this project (novelty × solo feasibility)
+## 6. Recommended shortlist for this project (differentiation × solo feasibility)
 
 1. **Verified-independence speculation/energy gating (row 6)** —
    gem5: region descriptor disables/relaxes MDP and predictor
    accesses in proven-independent regions; measure accesses/energy
-   proxy + perf. *Most defensible novelty; directly uses the lease
+   proxy + perf. *Most defensible contribution; directly uses the lease
    checker as the trust root.*
 2. **Descriptor-seeded indirect prefetch (row 1) as ablation only** —
    must be benchmarked against ATP/Prodigy/Magellan numbers and
@@ -243,7 +243,7 @@ ask for it.
   the same way — a selling point vs profile-guided schemes, at the
   cost of runtime validation work.
 
-### 8.3 Updated novelty verdict after the longer sweep
+### 8.3 Updated verdict after the longer sweep
 
 Still open, unchanged: (1) verified region descriptors licensing
 speculation *removal*/energy gating (PG-MDP is profile-asserted,

@@ -183,7 +183,7 @@ relationship to test workloads (no train/test leakage).
 - **Ultimate fallback:** deleting model weights ⇒ system
   identical to today's priors path.
 
-## 6. Novelty audit
+## 6. Prior-art audit
 
 | Prior art | Overlap | ML-gated delta |
 |---|---|---|
@@ -194,7 +194,7 @@ relationship to test workloads (no train/test leakage).
 | Seer (CGO'24) | Runtime kernel selection by decision tree | Selection restricted to inspector-feasible modes; online learning; CPU+GPU executor scope |
 | Pythia (MICRO'21) | RL prefetcher in hardware | Prefetching is one ranked action; predictor here is software-side and verification-gated |
 
-**Verdict: medium novelty.** "ML proposes, verification
+**Verdict: medium differentiation.** "ML proposes, verification
 disposes" for *runtime data-dependent facts* was not found;
 the Verified-Learning paper establishes the pattern for IR
 rewrites, which both validates the framing and bounds the
