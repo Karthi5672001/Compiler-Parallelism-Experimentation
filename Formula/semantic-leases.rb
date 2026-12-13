@@ -15,7 +15,7 @@ class SemanticLeases < Formula
   url "https://github.com/Karthi5672001/Compiler-Parallelism-Experimentation/releases/download/v2026.12.12/semantic-leases-20261212.tar.gz"
   version "2026.12.12"
   license "Apache-2.0"
-  sha256 "46081c291368bac6b0e88c815868e5b09926b5d044eeebc4f1d5a43c5382b818"
+  sha256 "1110ec0cc6cf04e8037dfd04f966ad64c3c283bde0aa319098a3448c7911c85f"
 
   depends_on "cmake" => :build
   depends_on "ninja" => :build
