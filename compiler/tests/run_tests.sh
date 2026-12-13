@@ -459,6 +459,9 @@ fuse_try positive dual_scatter fused
 fuse_try negative dual_alias refused
 fuse_try negative dual_diff_trip refused
 fuse_try negative dual_cross refused
+fuse_try positive dual_scatter_fp fused
+fuse_try negative dual_fp_cross refused
+fuse_try positive dual_scatter_cond fused
 
 # Runtime equivalence: fused vs unfused dual_scatter outputs.
 cat > "$TMP/fuse_driver.cpp" <<'EOF'
@@ -515,6 +518,123 @@ if "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -c "$TMP/fuse_driver.cpp" -o "$TMP/fuse_d
   fi
 else
   echo "FAIL: fusion runtime equivalence (build failed)"
+  failures=$((failures+1))
+fi
+
+# FP fusion runtime equivalence (bitwise: fusion preserves
+# per-output iteration order).
+cat > "$TMP/fuse_driver_fp.cpp" <<'EOF'
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+extern "C" void dual_scatter_fp(const int *, const float *,
+                                const float *, float *, float *,
+                                long long);
+int main() {
+  const long long n = 100000;
+  const int span = 1024;
+  std::uint64_t rs = 1442695040888963407ULL;
+  auto nx = [&]() {
+    rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+    return rs >> 32;
+  };
+  std::vector<int> idx(n);
+  std::vector<float> w1(n), w2(n);
+  for (long long i = 0; i < n; ++i) {
+    idx[i] = static_cast<int>(nx() % span);
+    w1[i] = static_cast<float>(nx() % 1000) * 0.001f;
+    w2[i] = static_cast<float>(nx() % 1000) * 0.002f;
+  }
+  std::vector<float> A(span), B(span), A0(span), B0(span);
+  for (int d = 0; d < span; ++d) { A[d] = A0[d] = d * 0.5f; B[d] = B0[d] = d * 0.25f; }
+  dual_scatter_fp(idx.data(), w1.data(), w2.data(), A.data(), B.data(), n);
+  for (long long i = 0; i < n; ++i) A0[idx[i]] += w1[i];
+  for (long long i = 0; i < n; ++i) B0[idx[i]] += w2[i];
+  const bool ok = std::memcmp(A.data(), A0.data(), span * sizeof(float)) == 0 &&
+                  std::memcmp(B.data(), B0.data(), span * sizeof(float)) == 0;
+  std::printf("%s\n", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+EOF
+FP_LL="$TMP/fuse_dual_scatter_fp.ll"
+FP_OUT="$TMP/fuse_dual_scatter_fp.out.ll"
+if "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -c "$TMP/fuse_driver_fp.cpp" -o "$TMP/fuse_driver_fp.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -c "$HERE/positive/dual_scatter_fp.cpp" -o "$TMP/dual_fp_unfused.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" "$TMP/fuse_driver_fp.o" "$TMP/dual_fp_unfused.o" -o "$TMP/dual_fp_unfused" 2>/dev/null \
+   && SL_FUSE_DEBUG=1 "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" \
+        -passes='mem2reg,simplifycfg,indirect-update-fuse' "$FP_LL" -S -o "$FP_OUT" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" -c "$FP_OUT" -o "$TMP/dual_fp_fused.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" "$TMP/fuse_driver_fp.o" "$TMP/dual_fp_fused.o" -o "$TMP/dual_fp_fused" 2>/dev/null; then
+  FP_UNFUSED_OUT=$("$TMP/dual_fp_unfused") || true
+  FP_FUSED_OUT=$("$TMP/dual_fp_fused") || true
+  if [[ "$FP_UNFUSED_OUT" == PASS && "$FP_FUSED_OUT" == PASS ]]; then
+    echo "PASS: FP fusion runtime equivalence (bitwise)"
+  else
+    echo "FAIL: FP fusion runtime equivalence unfused=[$FP_UNFUSED_OUT] fused=[$FP_FUSED_OUT]"
+    failures=$((failures+1))
+  fi
+else
+  echo "FAIL: FP fusion runtime equivalence (build failed)"
+  failures=$((failures+1))
+fi
+
+# Multi-block fusion runtime equivalence (conditional body).
+cat > "$TMP/fuse_driver_cond.cpp" <<'EOF'
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+extern "C" void dual_scatter_cond(const int *, const std::uint64_t *,
+                                  const std::uint64_t *, std::uint64_t *,
+                                  std::uint64_t *, long long);
+int main() {
+  const long long n = 100000;
+  const int span = 1024;
+  std::uint64_t rs = 88172645463325252ULL;
+  auto nx = [&]() {
+    rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17;
+    return rs;
+  };
+  std::vector<int> idx(n);
+  std::vector<std::uint64_t> w1(n), w2(n);
+  for (long long i = 0; i < n; ++i) {
+    idx[i] = static_cast<int>(nx() % span);
+    w1[i] = nx() % 1000;
+    w2[i] = nx() % 1000;
+  }
+  std::vector<std::uint64_t> A(span), B(span), A0(span), B0(span);
+  for (int d = 0; d < span; ++d) { A[d] = A0[d] = d * 3; B[d] = B0[d] = d * 5; }
+  dual_scatter_cond(idx.data(), w1.data(), w2.data(), A.data(), B.data(), n);
+  for (long long i = 0; i < n; ++i) A0[idx[i]] += w1[i];
+  for (long long i = 0; i < n; ++i) {
+    if (w2[i] & 1) B0[idx[i]] += w2[i];
+  }
+  std::uint64_t sum = 0;
+  for (int d = 0; d < span; ++d) sum += A[d] * 1000003ULL + B[d];
+  std::printf("%s checksum=%llu\n", (A == A0 && B == B0) ? "PASS" : "FAIL",
+              static_cast<unsigned long long>(sum));
+  return (A == A0 && B == B0) ? 0 : 1;
+}
+EOF
+COND_LL="$TMP/fuse_dual_scatter_cond.ll"
+COND_OUT="$TMP/fuse_dual_scatter_cond.out.ll"
+if "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -c "$TMP/fuse_driver_cond.cpp" -o "$TMP/fuse_driver_cond.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -c "$HERE/positive/dual_scatter_cond.cpp" -o "$TMP/dual_cond_unfused.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" "$TMP/fuse_driver_cond.o" "$TMP/dual_cond_unfused.o" -o "$TMP/dual_cond_unfused" 2>/dev/null \
+   && SL_FUSE_DEBUG=1 "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" \
+        -passes='mem2reg,simplifycfg,indirect-update-fuse' "$COND_LL" -S -o "$COND_OUT" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" -c "$COND_OUT" -o "$TMP/dual_cond_fused.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" "$TMP/fuse_driver_cond.o" "$TMP/dual_cond_fused.o" -o "$TMP/dual_cond_fused" 2>/dev/null; then
+  COND_UNFUSED_OUT=$("$TMP/dual_cond_unfused") || true
+  COND_FUSED_OUT=$("$TMP/dual_cond_fused") || true
+  if [[ "$COND_UNFUSED_OUT" == PASS* && "$COND_UNFUSED_OUT" == "$COND_FUSED_OUT" ]]; then
+    echo "PASS: multi-block fusion runtime equivalence ($COND_FUSED_OUT)"
+  else
+    echo "FAIL: multi-block fusion runtime equivalence unfused=[$COND_UNFUSED_OUT] fused=[$COND_FUSED_OUT]"
+    failures=$((failures+1))
+  fi
+else
+  echo "FAIL: multi-block fusion runtime equivalence (build failed)"
   failures=$((failures+1))
 fi
 check_negative_none fp_work

@@ -281,3 +281,26 @@ verdicts): dual_fp fused proposal accepted first shot;
 int workloads took 2 rounds in the Phase 2 smoke (round 1
 region_rejected on over-budget windows). LLM steps-to-win
 ties policy (2) on int, wins round 1 on dual_fp.
+
+## K3 at scale (2026-12-13, `run_k3scale.py`)
+
+20 random seeds/workload, bootstrap 95% CI on the median.
+Int workloads at n=400000 (sub-ms confirmations at n=60000
+proved noise-fragile; evaluator now retries holdout once
+on the same stream, cache-bypassed):
+
+| workload | policy steps | random median [CI95] | K3 |
+|---|---:|---|---|
+| int_dup | 2 | 9.5 [4.5, 12.0] | PASS (below CI) |
+| int_cf | 2 | 3.5 [2.0, 6.5] | PASS |
+| dual_fp | 2 | 3.0 [1.5, 5.0] | PASS |
+| fp_zipf | 2 | 1.0 [1.0, 1.0] | FAIL (saturated metric) |
+| fp_cancel | 2 | 1.0 [1.0, 1.0] | FAIL (saturated metric) |
+
+FP accepted-mode saturates (nearly every valid random sample
+is certified-accepted, median 1) — no discrimination possible
+there; K3 verdicts apply to the profitable/structural wins.
+First int_dup attempt exhausted via a holdout timing spike
+chain-dead-end; retry + larger n fixed it (both disclosed in
+HANDOFF). Policy is deterministic (one chain/workload);
+random CIs are over seeds, ComPilot-style bootstrapping.

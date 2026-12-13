@@ -3241,35 +3241,52 @@ bool fuseTryPair(llvm::Function &F, llvm::Loop *L1, llvm::Loop *L2,
   if (!trip1 || llvm::isa<llvm::SCEVUnknown>(trip1) || trip1 != trip2)
     return refuse("trip_mismatch");
 
-  // L2 block chain: header -> body... -> latch, all straight-line.
+  // L2 clone set: blocks reachable from the header's single
+  // in-loop successor without passing the header again (the
+  // latch is included when it carries body ops). Every cloned
+  // block's successors must stay within {clone set, header,
+  // latch}; anything else refuses.
   llvm::BasicBlock *header = L2->getHeader();
   llvm::BasicBlock *latch = fuseLatch(L2);
   if (!header || !latch) return refuse("no_latch");
-  std::vector<llvm::BasicBlock *> bodyChain;
+  std::vector<llvm::BasicBlock *> cloneBlocks;
+  llvm::BasicBlock *entryBlock = nullptr;
   {
-    // Walk the straight-line chain from the header's in-loop
-    // successor until the backedge to the header. The final
-    // block (whose successor is the header) is the de-facto
-    // latch and its ops are part of the body (clang merges
-    // body+latch into one block in the common case).
-    llvm::BasicBlock *cur = nullptr;
     auto *hterm = header->getTerminator();
     for (unsigned i = 0; i < hterm->getNumSuccessors(); ++i) {
       llvm::BasicBlock *succ = hterm->getSuccessor(i);
       if (L2->contains(succ)) {
-        if (cur) return refuse("header_multi_body");
-        cur = succ;
+        if (entryBlock) return refuse("header_multi_body");
+        entryBlock = succ;
       }
     }
-    if (!cur) return refuse("header_no_body");
-    while (true) {
-      bodyChain.push_back(cur);
-      if (bodyChain.size() > 8) return refuse("body_too_long");
-      llvm::BasicBlock *next = cur->getSingleSuccessor();
-      if (!next) return refuse("body_branch");
-      if (next == header) break;
-      if (!L2->contains(next)) return refuse("chain_escapes");
-      cur = next;
+    if (!entryBlock) return refuse("header_no_body");
+    std::vector<llvm::BasicBlock *> work{entryBlock};
+    std::set<llvm::BasicBlock *> seen;
+    while (!work.empty()) {
+      llvm::BasicBlock *bb = work.back();
+      work.pop_back();
+      if (bb == header || seen.count(bb)) continue;
+      seen.insert(bb);
+      cloneBlocks.push_back(bb);
+      if (cloneBlocks.size() > 16) return refuse("body_too_large");
+      auto *term = bb->getTerminator();
+      if (!term) return refuse("no_terminator");
+      for (unsigned i = 0; i < term->getNumSuccessors(); ++i) {
+        llvm::BasicBlock *succ = term->getSuccessor(i);
+        if (succ == header || succ == latch) continue;
+        if (!L2->contains(succ)) return refuse("chain_escapes");
+        work.push_back(succ);
+      }
+    }
+    // Latch terminator operands must not depend on uncloned
+    // L2-body values other than iv2 (its terminator is cloned
+    // into the join block with iv2 -> iv1 remapping).
+    for (llvm::Value *op : latch->getTerminator()->operands()) {
+      auto *def = llvm::dyn_cast<llvm::Instruction>(stripCasts(op));
+      if (def && def->getParent() != header &&
+          LI.getLoopFor(def->getParent()) == L2 && def != iv2)
+        return refuse("latch_term_operand");
     }
   }
 
@@ -3326,17 +3343,112 @@ bool fuseTryPair(llvm::Function &F, llvm::Loop *L1, llvm::Loop *L2,
   if (s2.indexLoad != s1.indexLoad) vmap[s2.indexLoad] = s1.indexLoad;
   llvm::BasicBlock *latch1 = fuseLatch(L1);
   if (!latch1) return refuse("no_latch1");
-  llvm::Instruction *latchTerm = latch1->getTerminator();
-  for (llvm::BasicBlock *bb : bodyChain) {
+  auto remapValue = [&](llvm::Value *v) -> llvm::Value * {
+    auto it = vmap.find(v);
+    return it != vmap.end() ? it->second : v;
+  };
+  // Create cloned blocks, PHIs first (incoming fixed up later).
+  std::map<llvm::BasicBlock *, llvm::BasicBlock *> blockMap;
+  for (llvm::BasicBlock *bb : cloneBlocks) {
+    auto *nb = llvm::BasicBlock::Create(F.getContext(), "", &F);
+    blockMap[bb] = nb;
+    for (llvm::PHINode &phi : bb->phis()) {
+      auto *np = llvm::PHINode::Create(phi.getType(),
+                                       phi.getNumIncomingValues(), "");
+      np->insertInto(nb, nb->end());
+      vmap[&phi] = np;
+    }
+  }
+  // Join block: cloned latch terminator lands here, then flows
+  // back to L1's header (or out to L2's exit on latch exit edge).
+  llvm::BasicBlock *joinBlock =
+      llvm::BasicBlock::Create(F.getContext(), "", &F);
+  auto mapSucc = [&](llvm::BasicBlock *succ) -> llvm::BasicBlock * {
+    if (succ == header) return joinBlock;
+    if (succ == latch) {
+      auto it = blockMap.find(latch);
+      return it != blockMap.end() ? it->second : joinBlock;
+    }
+    auto it = blockMap.find(succ);
+    return it != blockMap.end() ? it->second : nullptr;
+  };
+  for (llvm::BasicBlock *bb : cloneBlocks) {
+    llvm::BasicBlock *nb = blockMap[bb];
     for (llvm::Instruction &inst : *bb) {
-      if (inst.isTerminator() || llvm::isa<llvm::PHINode>(inst)) continue;
+      if (llvm::isa<llvm::PHINode>(inst)) continue;
       llvm::Instruction *clone = inst.clone();
-      clone->insertBefore(latchTerm);
+      clone->insertInto(nb, nb->end());
       for (unsigned oi = 0; oi < clone->getNumOperands(); ++oi) {
-        auto it = vmap.find(clone->getOperand(oi));
-        if (it != vmap.end()) clone->setOperand(oi, it->second);
+        clone->setOperand(oi, remapValue(clone->getOperand(oi)));
       }
       vmap[&inst] = clone;
+      if (inst.isTerminator()) {
+        auto *cterm = llvm::cast<llvm::Instruction>(clone);
+        for (unsigned si = 0; si < cterm->getNumSuccessors(); ++si) {
+          llvm::BasicBlock *mapped = mapSucc(cterm->getSuccessor(si));
+          if (!mapped) return refuse("clone_succ_unmapped");
+          cterm->setSuccessor(si, mapped);
+        }
+      }
+    }
+  }
+  // PHI incomings (all values/blocks now mapped).
+  for (llvm::BasicBlock *bb : cloneBlocks) {
+    for (llvm::PHINode &phi : bb->phis()) {
+      auto *np = llvm::cast<llvm::PHINode>(vmap[&phi]);
+      for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+        llvm::BasicBlock *pred = phi.getIncomingBlock(i);
+        llvm::BasicBlock *mappedPred = nullptr;
+        if (pred == header) mappedPred = latch1;
+        else if (pred == latch) mappedPred = blockMap[latch];
+        else {
+          auto it = blockMap.find(pred);
+          if (it == blockMap.end()) return refuse("phi_pred_unmapped");
+          mappedPred = it->second;
+        }
+        llvm::Value *mv = remapValue(phi.getIncomingValue(i));
+        np->addIncoming(mv, mappedPred);
+      }
+    }
+  }
+  // Join terminator: clone of L2 latch terminator, remapped
+  // (header -> L1 header, exit stays exit2).
+  {
+    llvm::Instruction *jterm = latch->getTerminator()->clone();
+    jterm->insertInto(joinBlock, joinBlock->end());
+    for (unsigned oi = 0; oi < jterm->getNumOperands(); ++oi) {
+      jterm->setOperand(oi, remapValue(jterm->getOperand(oi)));
+    }
+    for (unsigned si = 0; si < jterm->getNumSuccessors(); ++si) {
+      llvm::BasicBlock *succ = jterm->getSuccessor(si);
+      llvm::BasicBlock *mapped = nullptr;
+      if (succ == header) mapped = L1->getHeader();
+      else if (succ == exit2) mapped = exit2;
+      else if (succ == latch) mapped = joinBlock;
+      else {
+        auto it = blockMap.find(succ);
+        if (it != blockMap.end()) mapped = it->second;
+      }
+      if (!mapped) return refuse("join_succ_unmapped");
+      jterm->setSuccessor(si, mapped);
+    }
+  }
+  // Entry edge: L1 latch terminator's back-edge now enters the
+  // cloned chain instead of L1's header directly.
+  {
+    llvm::Instruction *latchTerm = latch1->getTerminator();
+    llvm::BasicBlock *entryClone = blockMap[entryBlock];
+    for (unsigned si = 0; si < latchTerm->getNumSuccessors(); ++si) {
+      if (latchTerm->getSuccessor(si) == L1->getHeader())
+        latchTerm->setSuccessor(si, entryClone);
+    }
+    // L1 header PHIs named latch1 as the back-edge predecessor;
+    // the join block is that predecessor now.
+    for (llvm::PHINode &phi : L1->getHeader()->phis()) {
+      for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i) {
+        if (phi.getIncomingBlock(i) == latch1)
+          phi.setIncomingBlock(i, joinBlock);
+      }
     }
   }
   if (sharedBlock) {

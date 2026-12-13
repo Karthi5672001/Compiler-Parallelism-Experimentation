@@ -1059,6 +1059,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   fallback. Oracle-verified in suite (76 PASS); bench at
   parity with flat staged (4.68 vs 4.76ms dense, 7.21 vs
   7.37ms sparse-regime) - managed copy-ins dominate here.
+- Plan P K3 at scale (2026-12-13): 20 seeds x 5 workloads,
+  bootstrap CIs. Policy (2 steps everywhere) beats random
+  medians int_dup 9.5 [4.5,12], int_cf 3.5 [2,6.5], dual_fp
+  3.0 [1.5,5] - K3 PASS where discriminating; FP accepted-mode
+  saturates at median 1 (no discrimination, reported).
+  Int confirmations needed n=400k + one same-stream holdout
+  retry (sub-ms timing noise diagnosed twice). Fusion
+  extensions (FP bodies, multi-block CFG cloning) shipped
+  same day: LLVM suite 82 PASS, MSYS2/LLVM23 compile-verified.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

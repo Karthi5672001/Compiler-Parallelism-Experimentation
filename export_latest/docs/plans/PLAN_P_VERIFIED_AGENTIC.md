@@ -32,8 +32,13 @@ space (fuse kind, legacy tolerances, unavailable backends,
 over-budget windows) - policy 2 steps vs random medians
 4/3/3 on int_dup/int_cf/dual_fp, K3 PASS (first attempt
 timing-noise cycle diagnosed and fixed via median-of-5
-timings + escalation cap). Remaining: external-LLM
-benchmarking under the same protocol.
+timings + escalation cap). **K3 at scale + fusion extensions
+DONE 2026-12-13**: 20 seeds x 5 workloads with bootstrap CIs
+(policy 2 steps vs random medians 9.5/3.5/3.0 on the
+discriminating workloads; FP accepted-mode saturates);
+fusion pass extended to FP bodies and multi-block CFG
+cloning (LLVM suite 82 PASS, LLVM 23 compile-verified).
+Remaining: external-LLM benchmarking under the same protocol.
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).
 
