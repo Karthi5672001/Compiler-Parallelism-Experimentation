@@ -1842,8 +1842,9 @@ inline void sl_asan_unpoison_container(const void* ptr, std::size_t bytes) {
 #  if __has_feature(address_sanitizer)
     if (ptr && bytes) {
         const char* begin = static_cast<const char*>(ptr);
+        // (beg, end, old_mid, new_mid): mark [beg, end) valid.
         __sanitizer_annotate_contiguous_container(begin, begin + bytes,
-                                                  begin + bytes, true);
+                                                  begin, begin + bytes);
     }
 #else
     (void)ptr;
