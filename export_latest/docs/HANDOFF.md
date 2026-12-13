@@ -19,13 +19,12 @@ Mac stages keep their numbers. The roadmap docs `FEATURE_LIST.md`,
 `SEMANTIC_HINTS_SURVEY.md` live at the PC tree root.
 
 Transfer update (2026-12-12): a fresh Mac equivalence bundle
-(`Transfer from macOS 121226/pc_transfer/`, see its `AGENT_MESSAGE.md`
-and this tree's `MERGE_PLAN.md`) was merged host-side: the `PLAN_*`/
+(`Transfer from macOS 121226/pc_transfer/`, see this tree's
+`MERGE_PLAN.md`) was merged host-side: the `PLAN_*`/
 `THEORY_*` proposal docs now live at the root, `scripts/energy_check.sh`
 and `scripts/verify_linux_vm.sh` took the newer Mac versions, and all
 other shared files were verified as PC supersets (NVPTX additions).
-Full re-verification is pending container recreation (see
-`NEXT_AGENT_HANDOFF.md`).
+Full re-verification is pending container recreation.
 Second transfer (2026-12-12 evening, `COmpiler export latest/`):
 Mac Focus-6 (SEG-CERT `fp_segment.cpp`, DISTANCE wavefront,
 write coverage, memory classes, density) + Scaling S0-S7 merged
@@ -644,11 +643,9 @@ sparsity-adaptive compaction (measured 4.8x @1% density CPU,
 crossover ~15-20%); see `INTEGRATION_PLANS.md` §11.
 
 PC transfer: `pc_transfer/` is the assembled equivalence bundle
-(with `pc_transfer/AGENT_MESSAGE.md` addressed to the PC agent:
-which files do not exist in the bundle and why)
 (built 2026-12-12, fresh-copy build+gate verified) with
 `pc_transfer/MANIFEST.md` listing contents and the PC-only files
-(NVPTX backend/tests, NEXT_AGENT_HANDOFF, gpu spike, Dockerfile)
+(NVPTX backend/tests, GPU spike proofs, Dockerfile)
 that must be preserved from the Windows tree.
 
 A sixth plan, `docs/plans/PLAN_F_DEFER.md`, emerged from the PhD-proposal

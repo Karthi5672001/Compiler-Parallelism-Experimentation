@@ -1,7 +1,7 @@
 # Decision List for the Incoming Agent/Model (PC takeover)
 
 Purpose: let the agent decide autonomously with full context.
-Read `AGENT_MESSAGE.md` first (what's missing and why), then this
+Read `MANIFEST.md` first (bundle contents + PC-only files), then this
 file. Defaults below are pre-approved by the Mac side; deviate
 only when the stated criterion is met, and record deviations in
 `HANDOFF.md`.
@@ -23,7 +23,7 @@ only when the stated criterion is met, and record deviations in
   Linux VM (ARM64/LLVM18) green on final export.
 - Your machine adds: NVIDIA GPU + CUDA toolkit, x86_64 Linux/
   WSL2. The NVPTX backend/tests exist **only on your tree**
-  (see AGENT_MESSAGE.md) — preserve them.
+  (see MANIFEST.md) — preserve them.
 - Known findings to respect: Metal compiler reassociates FP
   adds (deterministic FP contracts fail closed there — measure
   NVPTX separately, don't assume); certv3 substrate tax ≈10%

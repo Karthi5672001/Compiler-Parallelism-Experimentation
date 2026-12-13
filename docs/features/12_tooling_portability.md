@@ -27,6 +27,6 @@ default executor reference-free of Apple frameworks.
 
 ## PC bundle
 `pc_transfer/` (built 2026-12-12) carries this tree to the
-Windows machine; `pc_transfer/MANIFEST.md` + `docs/AGENT_MESSAGE.md`
+Windows machine; `pc_transfer/MANIFEST.md`
 list contents and the PC-only NVPTX files that must be
 preserved from the Windows tree.

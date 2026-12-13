@@ -99,7 +99,7 @@ Companion to `FEATURE_SUMMARY.md` (features) and `docs/features/`
 | `TECHNICAL_REPORT.md` | Long-form report | Methodology/results of the original programme | Archival record; summaries point here for depth |
 | `WINDOWS.md` | Platform guide | WSL2 setup + continuing development | Windows path is a supported, documented route |
 | `CUDA_BACKEND_NOTES.md` | Constraints note | Why CUDA is deferred (no hardware/toolkit) | Prevents repeated rediscovery of blocked work |
-| `FILES_NEEDED.md` + `pc_transfer/MANIFEST.md` + `AGENT_MESSAGE.md` | Transfer docs | What the PC needs, what exists only there, handover steps | Two-machine continuity without git history |
+| `FILES_NEEDED.md` + `pc_transfer/MANIFEST.md` | Transfer docs | What the PC needs, what exists only there, handover steps | Two-machine continuity without git history |
 
 ## Deliberately excluded from this guide
 

@@ -2,7 +2,6 @@
 
 Workspace: `C:\Users\Karthi\Compiler work`
 Previous session ID: `session_id.txt` → `ses_d9cf08e10ffeA9Px4bz5zMoILi`
-Full narrative handoff: `NEXT_AGENT_HANDOFF.md` (read that second).
 
 ## Tier 1 — must read first (context)
 
@@ -13,7 +12,7 @@ Full narrative handoff: `NEXT_AGENT_HANDOFF.md` (read that second).
 | `FEATURE_LIST.md` | Roadmap F1–F7 with acceptance criteria — what to do after the transplant |
 | `WINDOWS.md` | PC environment setup (WSL2 tarball import, Docker, MSYS2 paths) |
 | `compiler/BUGS.md` | Canonical bug list (also copied to `export_latest/BUGS.md`) |
-| `MERGE_PLAN.md`, `AGENT_MESSAGE.md`, `MANIFEST.md` | Mac-transfer merge decisions + bundle instructions (added 2026-12-12) |
+| `MERGE_PLAN.md`, `MANIFEST.md` | Mac-transfer merge decisions + bundle instructions (added 2026-12-12) |
 | `PLAN_A..PLAN_O_*.md`, `THEORY_*.md`, `FOCUS_B_D.md`, `INTEGRATION_PLANS.md`, `PROPOSAL_SPECULATION_FREE.md` | Proposal/theory docs copied from the Mac bundle 2026-12-12 |
 
 ## Tier 2 — runtime sources (the transplant lives here, all uncommitted)
@@ -32,7 +31,7 @@ Full narrative handoff: `NEXT_AGENT_HANDOFF.md` (read that second).
 | `semantic-leases-v5_16/src/experiments.cpp` | Sweeps/holdout/energy/FP experiments |
 | `semantic-leases-v5_16/src/c_api.cpp` + `include/semantic_leases_c.h` | New C API from transplant (untracked) |
 | `semantic-leases-v5_16/src/fp_segment.cpp` | SEG-CERT segment-plan library (Focus-6, second transfer) |
-| `DECISION_LIST.md`, `COPY_VERIFICATION.md`, `FEATURE_SUMMARY.md`, `FILE_GUIDE.md`, `FOCUS_SIX.md`, `PERFORMANCE_ANALYSIS.md`, `RESULTS_2026-12-12.md`, `docs/features/01-13_*.md` | Second-transfer notes/guides (read before merging/verifying) |
+| `DECISION_LIST.md`, `FEATURE_SUMMARY.md`, `FILE_GUIDE.md`, `FOCUS_SIX.md`, `PERFORMANCE_ANALYSIS.md`, `RESULTS_2026-12-12.md`, `docs/features/01-13_*.md` | Second-transfer notes/guides (read before merging/verifying) |
 | `semantic-leases-v5_16/CMakeLists.txt`, `Makefile`, `CMakePresets.json` | Build definitions (Linux `-ldl` for NVPTX loader is in the Makefile) |
 | `semantic-leases-v5_16/src/stage5_tests.cpp`, `stage6_tests.cpp`, `evidence.cpp`, `formal_model.cpp`, `pipeline.cpp`, `adversarial.cpp`, `fuzz.cpp`, `numerical.cpp`, `metadata.cpp` | Remaining runtime + test suites (`make gate` runs stage5 + executor) |
 
@@ -76,7 +75,7 @@ Full narrative handoff: `NEXT_AGENT_HANDOFF.md` (read that second).
 
 ## Minimal transfer set (if sending only part of the tree)
 
-`HANDOFF.md`, `FIX_PLAN.md`, `NEXT_AGENT_HANDOFF.md`, `session_id.txt`,
+`HANDOFF.md`, `FIX_PLAN.md`, `session_id.txt`,
 `semantic-leases-v5_16/` (sources only), `compiler/`, `mlir/`, `scripts/`,
 `tests/`, `contract_from_llvm.json`, `.gitignore`, `.gitattributes`.
-Then recreate `export_latest/` from those (see `NEXT_AGENT_HANDOFF.md` §6).
+Then recreate `export_latest/` from those (see `MANIFEST.md` equivalence checklist).

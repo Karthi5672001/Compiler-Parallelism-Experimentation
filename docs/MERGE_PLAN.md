@@ -2,7 +2,7 @@
 
 Source bundle: `Transfer from macOS 121226/pc_transfer/` (Mac Stage 17,
 verified on Mac) + `Transfer from macOS 121226/export_latest.zip`.
-Rule from bundle `AGENT_MESSAGE.md`: **keep PC additions, take Mac
+Rule from the Mac bundle: **keep PC additions, take Mac
 versions for everything else.** Analysis method: per-file hash + line-diff
 (bundle → PC) over mapped dirs (`compiler/`, `mlir/` excl. `build/`,
 `semantic-leases-v5_16/`, `scripts/`, `tests/`, `.github/`, `schema/` →
@@ -45,7 +45,7 @@ Totals: 112 identical · 22 differing · 30 bundle-only · 38 PC-only
 - Root docs: `PLAN_A..PLAN_O_*.md` family (16 files), `THEORY_B_D.md`,
   `THEORY_ML_VERIFICATION.md`, `FOCUS_B_D.md`, `INTEGRATION_PLANS.md`,
   `PROPOSAL_SPECULATION_FREE.md`, `CUDA_BACKEND_NOTES.md`,
-  `GUARD_PROPOSAL.md`, `AGENT_MESSAGE.md`, `MANIFEST.md`
+  `GUARD_PROPOSAL.md`, `MANIFEST.md`
 - `.github/workflows/ci.yml` (root `full-tests.yml` also kept)
 
 ### SKIPPED deliberately
@@ -102,7 +102,7 @@ branches), schema (JSON union), Makefile (-ldl block), CMake
 (+fp_segment.cpp -- missing on Mac CMake -- + nvptx lines).
 New files copied: fp_segment.cpp, wavefront/FP compiler tests,
 wavefront_gs.mlir, o2_parity/package_release scripts, docs/features/*,
-DECISION_LIST/COPY_VERIFICATION/FEATURE_SUMMARY/FILE_GUIDE/
+DECISION_LIST/FEATURE_SUMMARY/FILE_GUIDE/
 FOCUS_SIX/IMPLEMENTATION_OUTLOOK/PERFORMANCE_ANALYSIS/RESULTS/
 SCALING_PLAN/TEST_SUITE_PLAN. HANDOFF.md re-merged (Focus-6/Scaling
 paras inserted, old B+D focus para removed). Export re-synced,

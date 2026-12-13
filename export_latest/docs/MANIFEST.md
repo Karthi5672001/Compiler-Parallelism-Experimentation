@@ -1,8 +1,7 @@
 # PC transfer bundle — manifest (rebuilt 2026-12-12)
 
-Read `COPY_VERIFICATION.md` first (sentinel hashes + merge proof),
-then `AGENT_MESSAGE.md` (what's missing and why), then
-`DECISION_LIST.md` (autonomous decisions D1–D10).
+Read `DECISION_LIST.md` first (autonomous decisions D1–D10) for
+the merge rules and sentinel-file list.
 
 Purpose: bring the PC tree to equivalence with the current macOS
 version (Semantic Leases Stage 17 + Focus-6 + Scaling S0–S4/S6/S7),
@@ -34,7 +33,7 @@ LLVM/MLIR suites, ASan, fuzz campaign, Linux VM — see
 |---|---|
 | `semantic-leases-v5_16/src/nvptx_backend.cpp` | NVPTX backend (PC transplant; Mac has no CUDA hw/toolkit) |
 | `semantic-leases-v5_16/src/nvptx_tests.cpp` | Its hardware test suite |
-| `NEXT_AGENT_HANDOFF.md`, `session_id.txt` | PC session artifacts |
+| `session_id.txt` | PC session artifact (gitignored, local only) |
 | `mlir/tests/gpu_lowering_check.sh`, `gpu_kernel_launch.mlir` | MLIR→NVPTX spike proofs |
 | `scripts/docker/Dockerfile.dev` | PC dev-container recipe |
 
@@ -53,10 +52,10 @@ merge (`scripts/package_release.sh` automates + verifies).
 
 ## Equivalence checklist (PC agent)
 
-1. Verify copy via `COPY_VERIFICATION.md` sentinel hashes.
+1. Verify the copy landed (sentinel files named in `DECISION_LIST.md`).
 2. Merge over workspace root preserving PC-only files (above).
 3. `bash scripts/build_llvm_plugin.sh` (see hint in Step 4 of
-   COPY_VERIFICATION for LLVM version conditionals).
+   DECISION_LIST D2 for LLVM version conditionals).
 4. `make -C semantic-leases-v5_16 gate` green.
 5. `nvptx_tests` on the Nvidia machine; record results; claim
    GPU wins only for what ran (`DECISION_LIST.md` D3/D4).
