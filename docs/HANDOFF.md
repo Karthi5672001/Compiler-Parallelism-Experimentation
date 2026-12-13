@@ -1072,6 +1072,21 @@ fact classes by certificate structure, sampling-geometry
 diagnosis of the stride fold, 2-week starting experiment):
 `THEORY_ML_VERIFICATION.md`.
 
+Plan P (`docs/plans/PLAN_P_VERIFIED_AGENTIC.md`, expanded
+2026-12-13, not yet implemented): verified agentic
+optimisation - an external proposer (LLM/RL/mutator) emits
+transform descriptors; the evidence layer discharges each as
+a runtime proof obligation per window (bounds/distinctness/
+level/FP bounds) with fail-closed fallback. Positioned
+against ComPilot (PACT'25: 36.1% runnable, static polyhedral
+legality), Pearl (ICS'25 RL in Tiramisu) and LOOPRAG
+(ASPLOS'26: empirical differential testing): the delta is
+runtime-verified acceptance for data-dependent transforms
+static checkers must refuse, plus certified FP proposals.
+Phases: 0 schema+mutator+harness, 1 feedback policy,
+2 LLM agent, 3 gated clones, 4 cost-aware acceptance;
+kill criteria K1-K4 pre-registered.
+
 A tenth plan, `docs/plans/PLAN_J_MEMORY_SEMANTICS.md`, implements the
 memory-semantics channel on the test compiler: per-object
 semantic classes (read-only-shared, thread-private,
