@@ -1763,6 +1763,9 @@ bool execute_region_fp(const SemanticRequirements& req,
         // the ones executed below, preserving the fail-closed
         // preflight property (nothing executed on any failure).
         std::vector<float> simA = A;
+        // Digest memo scoped to this call: index/deltas are
+        // immutable while simA evolves between windows.
+        FpDigestMemo digest_memo;
         for (std::size_t w = 0; w < certs_owned.size(); ++w) {
             std::string pwhy;
             const std::vector<double> credits_in = local_credits;
@@ -1770,7 +1773,8 @@ bool execute_region_fp(const SemanticRequirements& req,
             if (!build_fp_segment_plan(
                     req, index, deltas, simA, certs_owned[w].window_begin,
                     certs_owned[w].window_end, fp64_ok, plans[w], pwhy,
-                    p4_ok, tree_ok, &local_credits, &cache_hit)) {
+                    p4_ok, tree_ok, &local_credits, &cache_hit,
+                    &digest_memo)) {
                 return false;
             }
             Certificate& c = certs_owned[w];
@@ -1798,7 +1802,7 @@ bool execute_region_fp(const SemanticRequirements& req,
             } else if (!validate_fp_certification(
                            c, req, index, deltas, simA, c.window_begin,
                            c.window_end, fp64_ok, plans[w], vwhy, p4_ok,
-                           tree_ok, &credits_in)) {
+                           tree_ok, &credits_in, &digest_memo)) {
                 return false;
             }
             std::string swhy;
