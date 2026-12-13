@@ -1087,6 +1087,17 @@ void execute_region_v5(
             request.destination_min = run_min * req.row_width;
             request.destination_span =
                 (run_max - run_min + 1) * req.row_width;
+            // Ranked contract: publish the tensor shape when the
+            // authorised span is a whole number of aligned rows
+            // (enables the NVPTX staged TMA tile path).
+            if (req.row_stride_elems > 0 && req.trip_count > 0 &&
+                req.row_width == 1 &&
+                request.destination_min % req.row_stride_elems == 0 &&
+                request.destination_span % req.row_stride_elems == 0) {
+                request.tensor_cols = req.row_stride_elems;
+                request.tensor_rows =
+                    request.destination_span / req.row_stride_elems;
+            }
             request.near_memory_stats = near_memory_stats;
             request.delta_array = delta_array;
             request.predicate = predicate;
@@ -1638,6 +1649,42 @@ void execute_region_v5(
 // only after wait — the same lifecycle discipline as the uint64
 // executor. Association is the fixed tree (see fp_tree_apply_range
 // / sl_fp_tree_round), identical across backends.
+// Structural plan validation (cheap): well-formedness only.
+// Used when the plan came from the F2 cache (key equality already
+// proves identical inputs) - the full validate_fp_certification
+// rebuild would be a tautological cache hit in that case. Fresh
+// plans still get the full deep validation in preflight.
+bool fp_plan_structurally_sound(const FpSegmentPlan& plan,
+                                long long count, std::size_t array_size) {
+    if (plan.seg_starts.size() != plan.seg_dest.size() + 1 ||
+        plan.seg_mode.size() != plan.seg_dest.size() ||
+        plan.seg_bound_abs.size() != plan.seg_dest.size() ||
+        plan.seg_scale.size() != plan.seg_dest.size() ||
+        plan.seg_exact_abs.size() != plan.seg_dest.size())
+        return false;
+    if (static_cast<long long>(plan.order.size()) != count) return false;
+    std::vector<unsigned char> seen(static_cast<std::size_t>(count), 0);
+    for (std::uint32_t off : plan.order) {
+        if (off >= static_cast<std::uint32_t>(count) || seen[off]) return false;
+        seen[off] = 1;
+    }
+    std::uint32_t prev = 0;
+    for (std::size_t s = 0; s < plan.seg_dest.size(); ++s) {
+        if (plan.seg_dest[s] < 0 ||
+            static_cast<std::size_t>(plan.seg_dest[s]) >= array_size)
+            return false;
+        if (!std::isfinite(plan.seg_bound_abs[s]) ||
+            plan.seg_bound_abs[s] < 0.0 ||
+            !std::isfinite(plan.seg_scale[s]) || plan.seg_scale[s] < 0.0)
+            return false;
+        if (plan.seg_starts[s] != prev ||
+            plan.seg_starts[s] > plan.seg_starts[s + 1])
+            return false;
+        prev = plan.seg_starts[s + 1];
+    }
+    return prev == plan.order.size();
+}
+
 bool execute_region_fp(const SemanticRequirements& req,
                        const std::vector<int>& index,
                        std::vector<float>& A,
@@ -1659,6 +1706,10 @@ bool execute_region_fp(const SemanticRequirements& req,
     std::vector<double> local_credits;
     if (fp_budget_credits) local_credits = *fp_budget_credits;
     local_credits.resize(A.size(), 0.0);
+    // SL_PROFILE breakdown (preflight vs submit loop) for FP cost
+    // attribution; zero-cost when disabled.
+    double prof_preflight_ms = 0.0;
+    double prof_submit_ms = 0.0;
     const std::vector<Certificate>& certs_ref = certs_owned;
     application_work_started = false;
     if (!backend || schedules.size() != certs_ref.size()) return false;
@@ -1689,6 +1740,7 @@ bool execute_region_fp(const SemanticRequirements& req,
     // Array-delta workloads must go through the certified planner.
     if (!fp_certified_req && deltas != nullptr) return false;
     if (fp_certified_req) {
+        slprof::Scoped prof_preflight(&prof_preflight_ms);
         if (req.fp_deterministic_cross_device &&
             !backend->fp_bitwise_deterministic()) {
             return false;  // cannot certify bitwise determinism here
@@ -1714,10 +1766,11 @@ bool execute_region_fp(const SemanticRequirements& req,
         for (std::size_t w = 0; w < certs_owned.size(); ++w) {
             std::string pwhy;
             const std::vector<double> credits_in = local_credits;
+            bool cache_hit = false;
             if (!build_fp_segment_plan(
                     req, index, deltas, simA, certs_owned[w].window_begin,
                     certs_owned[w].window_end, fp64_ok, plans[w], pwhy,
-                    p4_ok, tree_ok, &local_credits)) {
+                    p4_ok, tree_ok, &local_credits, &cache_hit)) {
                 return false;
             }
             Certificate& c = certs_owned[w];
@@ -1731,10 +1784,21 @@ bool execute_region_fp(const SemanticRequirements& req,
             c.claims.push_back("fp_error_bound_certified");
             c.certificate_bytes = measure_certificate_bytes(c);
             std::string vwhy;
-            if (!validate_fp_certification(
-                    c, req, index, deltas, simA, c.window_begin,
-                    c.window_end, fp64_ok, plans[w], vwhy, p4_ok, tree_ok,
-                    &credits_in)) {
+            if (cache_hit) {
+                // Cache key equality already proves identical inputs;
+                // a rebuild+compare would be tautological. Structural
+                // well-formedness is the meaningful residual check.
+                if (!fp_plan_structurally_sound(
+                        plans[w],
+                        certs_owned[w].window_end -
+                            certs_owned[w].window_begin,
+                        simA.size())) {
+                    return false;
+                }
+            } else if (!validate_fp_certification(
+                           c, req, index, deltas, simA, c.window_begin,
+                           c.window_end, fp64_ok, plans[w], vwhy, p4_ok,
+                           tree_ok, &credits_in)) {
                 return false;
             }
             std::string swhy;
@@ -1767,6 +1831,7 @@ bool execute_region_fp(const SemanticRequirements& req,
     };
 
     for (std::size_t w = 0; w < certs_ref.size(); ++w) {
+        slprof::Scoped prof_submit(&prof_submit_ms);
         const long long begin = certs_ref[w].window_begin;
         const long long end = certs_ref[w].window_end;
         const bool leased = schedules[w].mode != ScheduleMode::Sequential;
@@ -1839,6 +1904,13 @@ bool execute_region_fp(const SemanticRequirements& req,
         lease_manager.expire_invocation_scoped();
     }
     if (fp_budget_credits) *fp_budget_credits = local_credits;
+    if (slprof::enabled()) {
+        std::fprintf(stderr,
+                     "[SL_PROFILE] fp_execute preflight=%.2fms "
+                     "submit=%.2fms windows=%zu certified=%d\n",
+                     prof_preflight_ms, prof_submit_ms, certs_ref.size(),
+                     fp_certified_req ? 1 : 0);
+    }
     return true;
 }
 

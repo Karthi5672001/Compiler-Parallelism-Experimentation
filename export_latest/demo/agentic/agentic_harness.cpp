@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -511,7 +512,9 @@ int main(int argc, char** argv) {
             } else if (backend_pref == "metal") {
                 backend = make_metal_fp_backend(why);
             } else {
-                backend = make_nvptx_fp_backend(why);
+                backend = std::getenv("SL_NVPTX_FP_RESIDENT")
+                      ? make_nvptx_fp_resident_backend(why)
+                      : make_nvptx_fp_backend(why);
             }
             if (!backend) {
                 verdict["oracle_ok"] = false;
@@ -689,7 +692,9 @@ int main(int argc, char** argv) {
             } else if (backend_pref == "metal") {
                 backend = make_metal_fp_backend(why);
             } else {
-                backend = make_nvptx_fp_backend(why);
+                backend = std::getenv("SL_NVPTX_FP_RESIDENT")
+                      ? make_nvptx_fp_resident_backend(why)
+                      : make_nvptx_fp_backend(why);
             }
             if (!backend) {
                 verdict["oracle_ok"] = false;

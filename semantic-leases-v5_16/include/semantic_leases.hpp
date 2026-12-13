@@ -899,6 +899,13 @@ struct ExecutionRequest {
     const unsigned char* predicate = nullptr; // masked: 0 = skip iter
     int row_width = 1;                        // embedding rows per iter
     unsigned actions = LeaseCompute;          // LeaseAction bits
+    // Optional tensor shape of the authorised destination span
+    // (Plan P TMA wiring): when >0, the span is a row-major
+    // tensor_rows x tensor_cols tile union aligned to dest_min,
+    // letting the NVPTX staged backend use TMA tile copies.
+    // 0 = flat legacy path.
+    long long tensor_cols = 0;
+    long long tensor_rows = 0;
 };
 
 // Width mask for value_width_bits (64 -> all ones).
@@ -1242,7 +1249,8 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                            FpSegmentPlan& plan, std::string& why,
                            bool partial4_supported = true,
                            bool tree_supported = true,
-                           std::vector<double>* budget_credits = nullptr);
+                           std::vector<double>* budget_credits = nullptr,
+                           bool* cache_hit_out = nullptr);
 
 // V7.0: mechanism-choice accounting for accelerator dispatch. The
 // executor increments this when an accelerator slot (conflict_free /
@@ -1295,10 +1303,12 @@ std::string nvptx_backend_description();
 // device cannot do TMA (CC < 9, no encode API), so callers can
 // distinguish skip from failure.
 bool nvptx_tma_tile_copy_probe(std::string& why);
+struct FpDeviceCache;
 bool run_nvptx_fp_reproducible(const int* index_data,
                                std::size_t index_count,
                                float* output_data, std::size_t output_size,
-                               int work_scale, std::string& why);
+                               int work_scale, std::string& why,
+                               FpDeviceCache* cache = nullptr);
 // Stage-15 FP executor slot on NVPTX (parity with
 // make_metal_fp_backend): synchronous wrapper over
 // run_nvptx_fp_reproducible, so execute_region_fp can lease and
@@ -1306,6 +1316,13 @@ bool run_nvptx_fp_reproducible(const int* index_data,
 // availability (driver, device, PTX JIT) and returns nullptr with
 // `why` when NVPTX is unavailable.
 std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_backend(
+    std::string& why);
+// FP module/allocation cache: the FP backend caches the loaded
+// module and device allocations across submits on one instance
+// (all copy-ins still happen per submit, so host mutation stays
+// sound). The resident factory is retained for API symmetry
+// with make_nvptx_resident_backend; behaviour is identical.
+std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_resident_backend(
     std::string& why);
 
 struct AcceleratorStats {

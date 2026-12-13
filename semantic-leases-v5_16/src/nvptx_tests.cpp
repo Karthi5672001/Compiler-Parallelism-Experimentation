@@ -328,6 +328,45 @@ void test_staged_sparse_direct_submission(ExecutionBackend& staged) {
               "matches the oracle");
 }
 
+void test_staged_tma_direct(ExecutionBackend& staged) {
+    // TMA tile staged path (Plan P production wiring): tensor-
+    // shaped request (64x8) must match the sequential oracle,
+    // including duplicate destinations within tiles.
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    const long long cols = 64, rows = 8;
+    const long long span = cols * rows;
+    std::vector<int> index;
+    std::uint32_t s = 777;
+    for (int i = 0; i < 2000; ++i) {
+        s = s * 1664525u + 1013904223u;
+        index.push_back(static_cast<int>((s >> 8) % span));
+    }
+    Data output(static_cast<std::size_t>(span), 7);
+
+    ExecutionRequest request;
+    request.requirements = &req;
+    request.index = {index.data(), index.size()};
+    request.output = {output.data(), output.size()};
+    request.begin = 0;
+    request.end = static_cast<long long>(index.size());
+    request.mode = ScheduleMode::NearMemoryStaged;
+    request.destination_min = 0;
+    request.destination_span = span;
+    request.tensor_cols = cols;
+    request.tensor_rows = rows;
+
+    CompletionToken token;
+    std::string why;
+    Data expected(static_cast<std::size_t>(span), 7);
+    run_sequential(index, expected, req.work_scale);
+    const bool ok = staged.submit(request, token, why) &&
+                    staged.wait(token, why) && output == expected;
+    check(ok, "NVPTX staged (TMA tile) direct submission matches the "
+              "oracle (" +
+                  why + ")");
+}
+
 void test_direct_subspan_and_poll(ExecutionBackend& nvptx) {
     SemanticRequirements req =
         parse_requirements(make_entry(1, "8899aabbccddeeff"));
@@ -957,6 +996,75 @@ void test_fp_plan_nvptx() {
     }
 }
 
+void test_fp_resident_backend() {
+    // FP resident backend: module/allocations cached across
+    // submits; copy-ins still happen, so host-mutated deltas
+    // between submits must be honoured (soundness contract).
+    const long long n = 5000;
+    std::vector<int> index(static_cast<std::size_t>(n));
+    for (long long i = 0; i < n; ++i) {
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>((i * 7) % 64);
+    }
+    std::vector<float> initial(64);
+    for (std::size_t i = 0; i < initial.size(); ++i) {
+        initial[i] = 100000.0f + static_cast<float>(i % 97) * 0.01f;
+    }
+    std::vector<float> deltas(static_cast<std::size_t>(n));
+    std::uint32_t s = 999;
+    for (long long i = 0; i < n; ++i) {
+        s = s * 1664525u + 1013904223u;
+        deltas[static_cast<std::size_t>(i)] =
+            static_cast<float>((s >> 8) & 0xffffffu) / 8388608.0f - 1.0f;
+    }
+    SemanticRequirements req =
+        parse_requirements(make_entry(1, "8899aabbccddeeff"));
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+    req.numerical_mode = "relaxed";
+    req.window_size = static_cast<int>(n);
+    req.max_inspected_elements = n;
+    req.max_certificate_bytes = 1 << 20;
+    req.fp_error_tolerance_rel = 1e-5;
+    const ObjectGenerations generations{1, 1};
+    std::vector<Certificate> certs{evaluate_window(
+        req, index, initial.size(), 0, 0, n, generations)};
+    std::vector<ScheduleDecision> schedules{
+        {ScheduleMode::AtomicParallel, "nvptx fp resident test"}};
+
+    std::string why;
+    auto resident = make_nvptx_fp_resident_backend(why);
+    check(resident != nullptr,
+          "NVPTX FP resident backend factory succeeds (" + why + ")");
+    if (!resident) return;
+    auto cpu_backend = make_cpu_fp_backend();
+    auto run_one = [&](FloatExecutionBackend* be,
+                       const std::vector<float>& d,
+                       std::vector<float>& out) {
+        out = initial;
+        LeaseManager leases;
+        bool started = false;
+        return execute_region_fp(req, index, out, certs, schedules, leases,
+                                 generations, started, be, true, &d) &&
+               started;
+    };
+    std::vector<float> expected, got;
+    const bool ok1 = run_one(cpu_backend.get(), deltas, expected);
+    const bool ok2 = run_one(resident.get(), deltas, got);
+    check(ok1 && ok2 && got.size() == expected.size() &&
+              std::memcmp(got.data(), expected.data(),
+                          expected.size() * sizeof(float)) == 0,
+          "NVPTX FP resident first submit bitwise equals CPU plan");
+    deltas[0] += 12345.0f;
+    deltas[static_cast<std::size_t>(n - 1)] -= 999.0f;
+    const bool ok3 = run_one(cpu_backend.get(), deltas, expected);
+    const bool ok4 = run_one(resident.get(), deltas, got);
+    check(ok3 && ok4 && got.size() == expected.size() &&
+              std::memcmp(got.data(), expected.data(),
+                          expected.size() * sizeof(float)) == 0,
+          "NVPTX FP resident honours host-mutated deltas on resubmit");
+}
+
 void test_tma_tile_copy() {
     // TMA data path: cp.async.bulk.tensor global->shared->global
     // tile copy verified against the host oracle. Devices or
@@ -1131,6 +1239,7 @@ int run_nvptx_tests() {
     test_atomic_direct_submission(*nvptx);
     if (staged) {
         test_staged_direct_submission(*staged);
+        test_staged_tma_direct(*staged);
         test_staged_sparse_direct_submission(*staged);
     }
     test_direct_subspan_and_poll(*nvptx);
@@ -1149,6 +1258,7 @@ int run_nvptx_tests() {
     test_fp_reproducible();
     test_fp_executor_slot();
     test_fp_plan_nvptx();
+    test_fp_resident_backend();
     test_tma_tile_copy();
     test_resident_backend();
     test_c_api_nvptx();

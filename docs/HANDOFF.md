@@ -1041,6 +1041,24 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   Debugging note: an apparent first-submit doubling was a
   test bug (snapshot taken after submit 2), diagnosed via
   pre-launch device-value prints - backend was correct.
+- FP preflight cost cut + FP cache + TMA staged wiring
+  (2026-12-13): (1) SL_PROFILE split showed FP preflight
+  (plan build+validate+simulate) is ~90% of FP execute cost,
+  submits ~1ms - batching submits would be pointless.
+  Cache-hit plans now get structural validation instead of a
+  tautological rebuild (fresh plans keep full deep
+  validation): preflight 7.4->4.4ms/step PIC freeze.
+  (2) NVPTX FP runners cache module+allocations in the
+  backend instance (copy-ins unchanged): dual_fp NVPTX
+  execute 12.4s -> ~60ms (per-submit JIT was the cost).
+  (3) TMA production wiring: tensor_cols/rows on
+  ExecutionRequest (executor sets from ranked contracts);
+  staged backend takes a TMA tile path (sorted pairs +
+  host tile bounds + cp.async.bulk.tensor load/store with
+  shared atomics) when shape present, else dense/sparse
+  fallback. Oracle-verified in suite (76 PASS); bench at
+  parity with flat staged (4.68 vs 4.76ms dense, 7.21 vs
+  7.37ms sparse-regime) - managed copy-ins dominate here.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

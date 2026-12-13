@@ -193,7 +193,9 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                            bool fp64_supported,
                            FpSegmentPlan& plan, std::string& why,
                            bool partial4_supported, bool tree_supported,
-                           std::vector<double>* budget_credits) {
+                           std::vector<double>* budget_credits,
+                           bool* cache_hit_out) {
+    if (cache_hit_out) *cache_hit_out = false;
     plan = FpSegmentPlan{};
     why.clear();
     if (begin < 0 || end < begin ||
@@ -256,6 +258,7 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
         auto hit = cache.map.find(cache_key);
         if (hit != cache.map.end()) {
             plan = hit->second;
+            if (cache_hit_out) *cache_hit_out = true;
             return true;
         }
     }

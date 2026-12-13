@@ -2319,6 +2319,51 @@ struct BufferSet {
     bool res_pred_ones = false;
 };
 
+struct StagedPair {
+    std::uint64_t dest;
+    std::uint64_t delta;
+};
+
+// Host-side (dest, delta) pair formation shared by the sparse
+// staged path and the TMA staged path: predicate-filtered,
+// bounds-checked against [dest_min, dest_min+span), sorted by
+// relative destination, split into parallel dest/delta arrays.
+bool build_staged_pairs(const ExecutionRequest& request,
+                        long long dest_min, long long span,
+                        std::vector<StagedPair>& pairs,
+                        std::vector<std::uint64_t>& dests,
+                        std::vector<std::uint64_t>& deltas,
+                        std::string& why) {
+    pairs.reserve(static_cast<std::size_t>(request.end - request.begin));
+    for (long long i = request.begin; i < request.end; ++i) {
+        if (request.predicate &&
+            request.predicate[static_cast<std::size_t>(i)] == 0) {
+            continue;
+        }
+        const long long dest = static_cast<long long>(
+            request.index[static_cast<std::size_t>(i)]);
+        if (dest < dest_min || dest >= dest_min + span) {
+            why = "NVPTX staged destination outside the authorised span";
+            return false;
+        }
+        pairs.push_back(StagedPair{
+            static_cast<std::uint64_t>(dest - dest_min),
+            sl_iteration_delta(*request.requirements,
+                               request.delta_array, i, 0)});
+    }
+    std::sort(pairs.begin(), pairs.end(),
+              [](const StagedPair& a, const StagedPair& b) {
+                  return a.dest < b.dest;
+              });
+    dests.resize(pairs.size());
+    deltas.resize(pairs.size());
+    for (std::size_t k = 0; k < pairs.size(); ++k) {
+        dests[k] = pairs[k].dest;
+        deltas[k] = pairs[k].delta;
+    }
+    return true;
+}
+
 struct PendingWork {
     std::size_t buffer_index = 0;
     CUstream stream = nullptr;
@@ -2414,6 +2459,7 @@ struct Kernels {
     CUfunction stage_merge = nullptr;
     CUfunction stage_sparse_add = nullptr;
     CUfunction merge_sparse = nullptr;
+    CUfunction stage_tma = nullptr;  // third module (TMA staged)
 };
 
 class NvptxBackend final : public ExecutionBackend {
@@ -2424,10 +2470,11 @@ public:
                  Kernels kernels, std::vector<CUstream> streams,
                  CUdevice device, bool use_managed, ComponentKind kind,
                  unsigned int block_size, bool graphs_enabled,
-                 bool resident = false)
+                 bool resident = false, CUmodule tma_module = nullptr)
         : api_(std::move(api)),
           module_(module),
           vec4_module_(vec4_module),
+          tma_module_(tma_module),
           kernels_(kernels),
           streams_(std::move(streams)),
           device_(device),
@@ -2453,6 +2500,9 @@ public:
         }
         if (api_.cuModuleUnload && vec4_module_) {
             api_.cuModuleUnload(vec4_module_);
+        }
+        if (api_.cuModuleUnload && tma_module_) {
+            api_.cuModuleUnload(tma_module_);
         }
         if (api_.cuModuleUnload && module_) api_.cuModuleUnload(module_);
         if (api_.cuMemFree) {
@@ -2919,6 +2969,22 @@ private:
             return false;
         }
 
+        // TMA tile path (Plan P production wiring): tensor-shaped
+        // authorised spans (executor sets tensor_cols/rows for
+        // ranked contracts) take the shared-memory tile kernel
+        // when the TMA module loaded; everything else falls
+        // through to the dense/sparse paths below unchanged.
+        if (request.tensor_cols > 0 && request.tensor_rows > 0 &&
+            request.tensor_cols * request.tensor_rows == span &&
+            dest_min % request.tensor_cols == 0 && kernels_.stage_tma &&
+            api_.has_tma_api() && !req.saturating &&
+            req.value_width_bits == 64 &&
+            (req.reduction_op == SemanticRequirements::ReductionOp::Add ||
+             req.reduction_op == SemanticRequirements::ReductionOp::Sub ||
+             req.reduction_op == SemanticRequirements::ReductionOp::Xor)) {
+            return submit_staged_tma(request, token, why, resolved);
+        }
+
         // Wide spans go through the sparse path: compact staging over
         // the distinct destinations instead of one slot per covered
         // destination.
@@ -3057,6 +3123,158 @@ private:
         return true;
     }
 
+    // TMA tile staged submission: host-sorted (dest,delta) pairs,
+    // per-tile row-segment bounds computed host-side, output tile
+    // loaded/stored via cp.async.bulk.tensor, deltas accumulated
+    // with shared atomics in between. Semantics identical to the
+    // dense staged path (output += sum of deltas per destination).
+    bool submit_staged_tma(const ExecutionRequest& request,
+                           CompletionToken& token, std::string& why,
+                           const ResolvedNvptxRequest& resolved) {
+        const long long count = resolved.count;
+        const long long dest_min = resolved.dest_min;
+        const long long span = resolved.span;
+        const long long cols = request.tensor_cols;
+        const long long rows = request.tensor_rows;
+        const SemanticRequirements& req = *request.requirements;
+        std::vector<StagedPair> pairs;
+        std::vector<std::uint64_t> dests, deltas;
+        if (!build_staged_pairs(request, dest_min, span, pairs, dests,
+                                deltas, why)) {
+            return false;
+        }
+        const long long box_cols = std::min(cols, 256LL);
+        const long long box_rows =
+            std::min(rows, std::max(1LL, 1024 / box_cols));
+        const long long tiles_x = (cols + box_cols - 1) / box_cols;
+        const long long tiles_y = (rows + box_rows - 1) / box_rows;
+        const long long tiles = tiles_x * tiles_y;
+        if (tiles <= 0 || tiles > (1LL << 20)) {
+            return submit_staged_sparse(request, token, why, resolved);
+        }
+        // Per-tile row-segment bounds (packed lo|hi<<32), segments
+        // in tile-major order matching the kernel's block layout.
+        std::vector<std::uint64_t> bounds;
+        bounds.reserve(static_cast<std::size_t>(tiles * box_rows));
+        for (long long ty = 0; ty < tiles_y; ++ty) {
+            for (long long tx = 0; tx < tiles_x; ++tx) {
+                for (long long r = 0; r < box_rows; ++r) {
+                    const long long y = ty * box_rows + r;
+                    std::uint64_t lo = pairs.size(), hi = pairs.size();
+                    if (y < rows) {
+                        const std::uint64_t seg_lo =
+                            static_cast<std::uint64_t>(y * cols +
+                                                       tx * box_cols);
+                        const std::uint64_t seg_hi = std::min<std::uint64_t>(
+                            static_cast<std::uint64_t>(y * cols +
+                                                       tx * box_cols +
+                                                       box_cols),
+                            static_cast<std::uint64_t>(span));
+                        lo = static_cast<std::uint64_t>(
+                            std::lower_bound(dests.begin(), dests.end(),
+                                             seg_lo) -
+                            dests.begin());
+                        hi = static_cast<std::uint64_t>(
+                            std::lower_bound(dests.begin(), dests.end(),
+                                             seg_hi) -
+                            dests.begin());
+                    }
+                    bounds.push_back(lo | (hi << 32));
+                }
+            }
+        }
+        const std::size_t span_bytes =
+            static_cast<std::size_t>(span) * sizeof(std::uint64_t);
+        const std::size_t dests_bytes =
+            dests.size() * sizeof(std::uint64_t);
+        const std::size_t deltas_bytes =
+            deltas.size() * sizeof(std::uint64_t);
+        const std::size_t bounds_bytes =
+            bounds.size() * sizeof(std::uint64_t);
+        std::size_t buffer_index = 0;
+        if (!acquire_buffers(0, span_bytes, 128, dests_bytes, deltas_bytes,
+                             bounds_bytes, 0, 0, buffer_index, why)) {
+            return false;
+        }
+        BufferSet& buffers = pool_[buffer_index];
+        CUstream stream = next_stream();
+        if (!quiesce_streams(why)) {
+            release_buffers(buffer_index);
+            return false;
+        }
+        CUresult r = copy_to_device(buffers.dests_ptr, dests.data(),
+                                    dests_bytes, stream);
+        if (r == kCudaSuccess) {
+            r = copy_to_device(buffers.deltas_ptr, deltas.data(),
+                               deltas_bytes, stream);
+        }
+        if (r == kCudaSuccess) {
+            r = copy_to_device(buffers.keys_ptr, bounds.data(), bounds_bytes,
+                               stream);
+        }
+        if (r == kCudaSuccess) {
+            r = copy_to_device(buffers.output_ptr,
+                               request.output.data + dest_min, span_bytes,
+                               stream);
+        }
+        // Tensormap for the device output slice (global address =
+        // device buffer), staged in the first 128B of staging.
+        alignas(64) unsigned char tm[128] = {};
+        if (r == kCudaSuccess) {
+            const std::uint64_t dims[2] = {static_cast<std::uint64_t>(cols),
+                                           static_cast<std::uint64_t>(rows)};
+            const std::uint64_t strides[1] = {
+                static_cast<std::uint64_t>(cols) * sizeof(std::uint64_t)};
+            const std::uint32_t box[2] = {static_cast<std::uint32_t>(box_cols),
+                                          static_cast<std::uint32_t>(box_rows)};
+            const std::uint32_t estrides[2] = {1, 1};
+            r = api_.cuTensorMapEncodeTiled(
+                tm, 4, 2, reinterpret_cast<void*>(buffers.output_ptr), dims,
+                strides, box, estrides, 0, 0, 0, 0);
+            if (r != kCudaSuccess) {
+                release_buffers(buffer_index);
+                why = "NVPTX TMA staged tensormap encode failed: " +
+                      api_.error_string(r);
+                return false;
+            }
+            r = copy_to_device(buffers.staging_ptr, tm, 128, stream);
+        }
+        if (r != kCudaSuccess) {
+            release_buffers(buffer_index);
+            why = "NVPTX TMA staged copy-in failed: " +
+                  api_.error_string(r);
+            return false;
+        }
+        std::uint64_t tma_g = buffers.staging_ptr;
+        CUdeviceptr dev_dests = buffers.dests_ptr;
+        CUdeviceptr dev_deltas = buffers.deltas_ptr;
+        CUdeviceptr dev_bounds = buffers.keys_ptr;
+        std::uint32_t gpu_cols = static_cast<std::uint32_t>(cols);
+        std::uint32_t gpu_tiles_x = static_cast<std::uint32_t>(tiles_x);
+        std::uint32_t gpu_box_cols = static_cast<std::uint32_t>(box_cols);
+        std::uint32_t gpu_box_rows = static_cast<std::uint32_t>(box_rows);
+        std::uint32_t gpu_op = static_cast<std::uint32_t>(req.reduction_op);
+        void* tma_args[] = {&tma_g,     &dev_dests, &dev_deltas, &dev_bounds,
+                            &gpu_cols,  &gpu_tiles_x, &gpu_box_cols,
+                            &gpu_box_rows, &gpu_op};
+        r = api_.cuLaunchKernel(kernels_.stage_tma,
+                                static_cast<unsigned int>(tiles), 1, 1, 256,
+                                1, 1, 0, stream, tma_args, nullptr);
+        if (r != kCudaSuccess) {
+            release_buffers(buffer_index);
+            why = "NVPTX TMA staged kernel launch failed: " +
+                  api_.error_string(r);
+            return false;
+        }
+        register_pending(token, buffer_index, stream, request.output,
+                         dest_min, span);
+        ++stat_submissions_;
+        stat_iterations_ += count;
+        stat_bytes_transferred_ += static_cast<long long>(
+            dests_bytes + deltas_bytes + bounds_bytes + 128 + 2 * span_bytes);
+        return true;
+    }
+
     // Sparse staged submission for wide destination spans: the host
     // forms (destination, delta) pairs with the exact work()
     // arithmetic and sorts out the distinct keys; the device then
@@ -3068,41 +3286,18 @@ private:
         const long long count = resolved.count;
         const long long dest_min = resolved.dest_min;
         const long long span = resolved.span;
-        struct Pair {
-            std::uint64_t dest;
-            std::uint64_t delta;
-        };
-        std::vector<Pair> pairs;
-        pairs.reserve(static_cast<std::size_t>(count));
-        for (long long i = request.begin; i < request.end; ++i) {
-            if (request.predicate &&
-                request.predicate[static_cast<std::size_t>(i)] == 0) {
-                continue;
-            }
-            const long long dest = static_cast<long long>(
-                request.index[static_cast<std::size_t>(i)]);
-            if (dest < dest_min || dest >= dest_min + span) {
-                why = "NVPTX staged destination outside the authorised span";
-                return false;
-            }
-            pairs.push_back(Pair{static_cast<std::uint64_t>(dest - dest_min),
-                                 sl_iteration_delta(*request.requirements,
-                                                    request.delta_array, i, 0)});
+        std::vector<StagedPair> pairs;
+        std::vector<std::uint64_t> dests, deltas;
+        if (!build_staged_pairs(request, dest_min, span, pairs, dests,
+                                deltas, why)) {
+            return false;
         }
-        std::sort(pairs.begin(), pairs.end(),
-                  [](const Pair& a, const Pair& b) { return a.dest < b.dest; });
         std::vector<std::uint64_t> keys;
         keys.reserve(pairs.size());
-        for (const Pair& pair : pairs) {
+        for (const StagedPair& pair : pairs) {
             if (keys.empty() || keys.back() != pair.dest) {
                 keys.push_back(pair.dest);
             }
-        }
-        std::vector<std::uint64_t> dests(pairs.size());
-        std::vector<std::uint64_t> deltas(pairs.size());
-        for (std::size_t k = 0; k < pairs.size(); ++k) {
-            dests[k] = pairs[k].dest;
-            deltas[k] = pairs[k].delta;
         }
 
         const std::size_t span_bytes =
@@ -3545,6 +3740,7 @@ private:
     DriverApi api_;
     CUmodule module_ = nullptr;
     CUmodule vec4_module_ = nullptr;
+    CUmodule tma_module_ = nullptr;
     Kernels kernels_;
     std::vector<CUstream> streams_;
     CUdevice device_ = 0;
@@ -3580,6 +3776,130 @@ std::string select_ptx_source(const char* text, int device_major);
 bool nvptx_load_module(DriverApi& api, const std::string& ptx_source,
                        int major, int minor, CUmodule* out,
                        std::string& why);
+
+// TMA staged tile kernel (Plan P production wiring): one block
+// per tensor tile; TMA-loads the output tile into shared memory
+// (mbarrier-tracked), applies host-sorted (dest,delta) pairs
+// whose destinations fall in the tile via shared atomics, then
+// TMA-stores the tile back. Bounds per tile row-segment are
+// host-computed (packed lo/hi u32 pairs). Ops: 0 add, 1 sub
+// (negated delta), 2 xor. smem tile cap 1024 u64 (8 KiB).
+const char kNvptxTmaStagedKernelSource[] = R"PTX(
+.version 8.8
+.target sm_90a
+.address_size 64
+.visible .entry sl_stage_tma(
+    .param .u64 tma_g,
+    .param .u64 dests_g,
+    .param .u64 deltas_g,
+    .param .u64 bounds_g,
+    .param .u32 cols,
+    .param .u32 tiles_x,
+    .param .u32 box_cols,
+    .param .u32 box_rows,
+    .param .u32 op)
+{
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<20>;
+    .reg .pred %p<10>;
+    .shared .align 8 .b64 mbar;
+    .shared .align 1024 .b64 smem[1024];
+
+    ld.param.u64 %rd1, [tma_g];
+    ld.param.u64 %rd2, [dests_g];
+    ld.param.u64 %rd3, [deltas_g];
+    ld.param.u64 %rd4, [bounds_g];
+    ld.param.u32 %r20, [cols];
+    ld.param.u32 %r21, [tiles_x];
+    ld.param.u32 %r22, [box_cols];
+    ld.param.u32 %r23, [box_rows];
+    ld.param.u32 %r24, [op];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, smem;
+    mov.u32 %r4, mbar;
+    rem.u32 %r5, %r2, %r21;
+    div.u32 %r6, %r2, %r21;
+    mul.lo.u32 %r7, %r5, %r22;
+    mul.lo.u32 %r8, %r6, %r23;
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 mbarrier.init.shared::cta.b64 [%r4], 1;
+    @%p1 fence.mbarrier_init.release.cluster;
+    bar.sync 0;
+    mul.lo.u32 %r9, %r22, %r23;
+    shl.b32 %r9, %r9, 3;
+    @%p1 mbarrier.arrive.expect_tx.shared::cta.b64 %rd5, [%r4], %r9;
+    @%p1 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r3], [%rd1, {%r7, %r8}], [%r4];
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p2, [%r4], 0;
+    @!%p2 bra WAIT;
+    fence.proxy.async.shared::cta;
+    cvt.u64.u32 %rd6, %r2;
+    cvt.u64.u32 %rd7, %r23;
+    mul.lo.u64 %rd6, %rd6, %rd7;
+    shl.b64 %rd6, %rd6, 3;
+    add.u64 %rd4, %rd4, %rd6;
+    mov.u32 %r10, 0;
+    mov.u32 %r14, %ntid.x;
+ROWLOOP:
+    setp.ge.u32 %p3, %r10, %r23;
+    @%p3 bra DONE_ROWS;
+    cvt.u64.u32 %rd8, %r10;
+    shl.b64 %rd8, %rd8, 3;
+    add.u64 %rd9, %rd4, %rd8;
+    ld.global.u64 %rd10, [%rd9];
+    mov.b64 %rd11, %rd10;
+    shr.b64 %rd11, %rd11, 32;
+    cvt.u32.u64 %r11, %rd10;
+    cvt.u32.u64 %r12, %rd11;
+    add.u32 %r13, %r11, %r1;
+PAIRLOOP:
+    setp.ge.u32 %p4, %r13, %r12;
+    @%p4 bra NEXTROW;
+    cvt.u64.u32 %rd12, %r13;
+    shl.b64 %rd12, %rd12, 3;
+    add.u64 %rd12, %rd2, %rd12;
+    ld.global.u64 %rd13, [%rd12];
+    cvt.u32.u64 %r15, %rd13;
+    div.u32 %r16, %r15, %r20;
+    mul.lo.u32 %r17, %r16, %r20;
+    sub.u32 %r18, %r15, %r17;
+    sub.u32 %r19, %r16, %r8;
+    mul.lo.u32 %r19, %r19, %r22;
+    sub.u32 %r27, %r18, %r7;
+    add.u32 %r19, %r19, %r27;
+    cvt.u64.u32 %rd14, %r13;
+    shl.b64 %rd14, %rd14, 3;
+    add.u64 %rd14, %rd3, %rd14;
+    ld.global.u64 %rd15, [%rd14];
+    mov.u32 %r28, smem;
+    shl.b32 %r29, %r19, 3;
+    add.u32 %r28, %r28, %r29;
+    setp.eq.u32 %p5, %r24, 2;
+    @%p5 bra DOXOR;
+    setp.eq.u32 %p6, %r24, 1;
+    @!%p6 bra DOADD;
+    neg.u64 %rd15, %rd15;
+DOADD:
+    red.shared.add.u64 [%r28], %rd15;
+    bra ADV;
+DOXOR:
+    red.shared.xor.u64 [%r28], %rd15;
+ADV:
+    add.u32 %r13, %r13, %r14;
+    bra PAIRLOOP;
+NEXTROW:
+    add.u32 %r10, %r10, 1;
+    bra ROWLOOP;
+DONE_ROWS:
+    bar.sync 0;
+    fence.proxy.async.shared::cta;
+    @%p1 cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd1, {%r7, %r8}], [%r3];
+    @%p1 cp.async.bulk.commit_group;
+    @%p1 cp.async.bulk.wait_group.read 0;
+    ret;
+}
+)PTX";
 
 std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
     BackendKind kind, unsigned int stream_count, std::string& why,
@@ -3706,6 +4026,33 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
             }
         }
     }
+    // Optional TMA staged module (sm_90a; retargeted to the
+    // device 'a' variant on CC >= 10 like the probe kernel).
+    // Failure leaves stage_tma null: staged submits fall back
+    // to the dense/sparse paths.
+    CUmodule tma_module = nullptr;
+    if (major >= 9 && api.has_tma_api()) {
+        std::string tma_src = kNvptxTmaStagedKernelSource;
+        if (major >= 10) {
+            const std::string from = ".target sm_90a";
+            const std::size_t at = tma_src.find(from);
+            if (at != std::string::npos) {
+                tma_src.replace(at, from.size(),
+                                ".target sm_" + std::to_string(major) +
+                                    std::to_string(minor) + "a");
+            }
+        }
+        std::string twhy;
+        if (nvptx_load_module(api, tma_src, major, minor, &tma_module,
+                              twhy)) {
+            if (api.cuModuleGetFunction(&kernels.stage_tma, tma_module,
+                                        "sl_stage_tma") != kCudaSuccess) {
+                kernels.stage_tma = nullptr;
+                api.cuModuleUnload(tma_module);
+                tma_module = nullptr;
+            }
+        }
+    }
 
     std::vector<CUstream> streams;
     for (unsigned int i = 0; i < stream_count; ++i) {
@@ -3800,7 +4147,8 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
                           (kernels.cf_vec4 ? ", vec4" : "") + ")";
     return std::unique_ptr<ExecutionBackend>(new NvptxBackend(
         std::move(api), module, vec4_module, kernels, std::move(streams),
-        device, use_managed, kind, block_size, graphs_enabled, resident));
+        device, use_managed, kind, block_size, graphs_enabled, resident,
+        tma_module));
 }
 
 // The embedded PTX targets sm_90 (compute capability 9.0). For
@@ -4003,10 +4351,72 @@ std::string nvptx_backend_description() {
 // gathered into (destination, iteration) order and reduced by
 // fixed-shape pairwise tree rounds on device, so the association --
 // and every rounded result -- depends only on segment lengths.
+// FP resident cache (Plan P): module + functions + grow-only
+// allocations reused across submits on one backend instance.
+// All copy-ins still happen per submit (sound under arbitrary
+// host mutation); only JIT load and alloc/free churn is cached.
+struct FpDeviceCache {
+    DriverApi api;
+    bool api_loaded = false;
+    CUdevice device = 0;
+    CUcontext context = nullptr;
+    CUmodule module = nullptr;
+    CUfunction seg = nullptr, partial = nullptr, gather = nullptr,
+               tree = nullptr, finish = nullptr;
+    bool ok = false;
+    bool use_managed = true;
+    bool probed = false;
+    CUdeviceptr bufs[20] = {};
+    std::size_t caps[20] = {};
+    void release_all() {
+        if (api.cuMemFree) {
+            for (CUdeviceptr p : bufs) {
+                if (p) api.cuMemFree(p);
+            }
+        }
+        for (auto& p : bufs) p = 0;
+        for (auto& c : caps) c = 0;
+        if (api.cuModuleUnload && module) api.cuModuleUnload(module);
+        module = nullptr;
+        seg = partial = gather = tree = finish = nullptr;
+        if (api.cuDevicePrimaryCtxRelease && context) {
+            api.cuDevicePrimaryCtxRelease(device);
+        }
+        context = nullptr;
+        if (api_loaded) api.close();
+        api_loaded = false;
+        ok = probed = false;
+    }
+};
+
+inline CUdeviceptr fp_cache_buffer(FpDeviceCache& cache, int slot,
+                                   std::size_t bytes, CUresult& r) {
+    CUdeviceptr& ptr = cache.bufs[slot];
+    std::size_t& cap = cache.caps[slot];
+    if (ptr && cap >= bytes) {
+        r = kCudaSuccess;
+        return ptr;
+    }
+    if (ptr && cache.api.cuMemFree) cache.api.cuMemFree(ptr);
+    ptr = 0;
+    cap = 0;
+    if (cache.use_managed) {
+        void* managed = nullptr;
+        r = cache.api.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal,
+                                        0, nullptr);
+        ptr = reinterpret_cast<CUdeviceptr>(managed);
+    } else {
+        r = cache.api.cuMemAlloc(&ptr, bytes);
+    }
+    if (r == kCudaSuccess) cap = bytes;
+    return ptr;
+}
+
 bool run_nvptx_fp_reproducible(const int* index_data,
                                std::size_t index_count,
                                float* output_data, std::size_t output_size,
-                               int work_scale, std::string& why) {
+                               int work_scale, std::string& why,
+                               FpDeviceCache* cache) {
     // Span-native, in place: reads the touched output slice from
     // output_data and writes updated values back to the same
     // buffer (no host-side temp copies).
@@ -4072,24 +4482,34 @@ bool run_nvptx_fp_reproducible(const int* index_data,
         max_segment = std::max(max_segment, len);
     }
 
-    DriverApi api;
-    if (!api.load_all(why)) {
+    DriverApi local_api;
+    if (cache) {
+        if (!cache->api_loaded) {
+            if (!cache->api.load_all(why)) {
+                why = "NVPTX backend unavailable: " + why;
+                return false;
+            }
+            cache->api_loaded = true;
+        }
+    } else if (!local_api.load_all(why)) {
         why = "NVPTX backend unavailable: " + why;
         return false;
     }
+    DriverApi& api = cache ? cache->api : local_api;
     CUmodule module = nullptr;
     CUstream stream = nullptr;
     CUdevice device = 0;
     std::vector<CUdeviceptr> allocs;
     auto cleanup = [&]() {
+        if (api.cuStreamDestroy && stream) api.cuStreamDestroy(stream);
+        stream = nullptr;
+        if (cache) return;  // cached module/allocs/context persist
         if (api.cuMemFree) {
             for (CUdeviceptr ptr : allocs) {
                 if (ptr) api.cuMemFree(ptr);
             }
         }
         allocs.clear();
-        if (api.cuStreamDestroy && stream) api.cuStreamDestroy(stream);
-        stream = nullptr;
         if (api.cuModuleUnload && module) api.cuModuleUnload(module);
         module = nullptr;
         if (api.cuDevicePrimaryCtxRelease) {
@@ -4125,39 +4545,64 @@ bool run_nvptx_fp_reproducible(const int* index_data,
                     ")");
     }
     CUcontext context = nullptr;
-    r = api.cuDevicePrimaryCtxRetain(&context, device);
-    if (r != kCudaSuccess) {
-        return fail("NVPTX FP context retain failed: " +
-                    api.error_string(r));
+    if (cache && cache->context) {
+        context = cache->context;
+        device = cache->device;
+    } else {
+        r = api.cuDevicePrimaryCtxRetain(&context, device);
+        if (r != kCudaSuccess) {
+            return fail("NVPTX FP context retain failed: " +
+                        api.error_string(r));
+        }
+        if (cache) {
+            cache->context = context;
+            cache->device = device;
+        }
     }
     r = api.cuCtxSetCurrent(context);
     if (r != kCudaSuccess) {
         return fail("NVPTX FP context set failed: " + api.error_string(r));
     }
 
-    const std::string ptx_source =
-        select_ptx_source(kNvptxFpKernelSource, major);
-    {
-        std::string load_why;
-        if (!nvptx_load_module(api, ptx_source, major, minor, &module,
-                               load_why)) {
-            return fail(load_why);
-        }
-    }
     CUfunction fp_partial = nullptr, fp_gather = nullptr, fp_tree = nullptr,
                fp_finish = nullptr;
-    const struct {
-        const char* name;
-        CUfunction* slot;
-    } fp_table[] = {{"sl_fp_partial", &fp_partial},
-                    {"sl_fp_gather", &fp_gather},
-                    {"sl_fp_tree_round", &fp_tree},
-                    {"sl_fp_segment_finish", &fp_finish}};
-    for (const auto& entry : fp_table) {
-        r = api.cuModuleGetFunction(entry.slot, module, entry.name);
-        if (r != kCudaSuccess) {
-            return fail(std::string("NVPTX FP kernel lookup failed for ") +
-                        entry.name + ": " + api.error_string(r));
+    if (cache && cache->ok) {
+        module = cache->module;
+        fp_partial = cache->partial;
+        fp_gather = cache->gather;
+        fp_tree = cache->tree;
+        fp_finish = cache->finish;
+    } else {
+        const std::string ptx_source =
+            select_ptx_source(kNvptxFpKernelSource, major);
+        {
+            std::string load_why;
+            if (!nvptx_load_module(api, ptx_source, major, minor, &module,
+                                   load_why)) {
+                return fail(load_why);
+            }
+        }
+        const struct {
+            const char* name;
+            CUfunction* slot;
+        } fp_table[] = {{"sl_fp_partial", &fp_partial},
+                        {"sl_fp_gather", &fp_gather},
+                        {"sl_fp_tree_round", &fp_tree},
+                        {"sl_fp_segment_finish", &fp_finish}};
+        for (const auto& entry : fp_table) {
+            r = api.cuModuleGetFunction(entry.slot, module, entry.name);
+            if (r != kCudaSuccess) {
+                return fail(std::string("NVPTX FP kernel lookup failed for ") +
+                            entry.name + ": " + api.error_string(r));
+            }
+        }
+        if (cache) {
+            cache->module = module;
+            cache->partial = fp_partial;
+            cache->gather = fp_gather;
+            cache->tree = fp_tree;
+            cache->finish = fp_finish;
+            cache->ok = true;
         }
     }
     r = api.cuStreamCreate(&stream, kCuStreamNonBlocking);
@@ -4167,12 +4612,25 @@ bool run_nvptx_fp_reproducible(const int* index_data,
     }
 
     bool use_managed = true;
-    CUdeviceptr probe_ptr = 0;
-    if (api.cuMemAlloc(&probe_ptr, 8) == kCudaSuccess) {
-        use_managed = false;
-        if (api.cuMemFree) api.cuMemFree(probe_ptr);
+    if (cache && cache->probed) {
+        use_managed = cache->use_managed;
+    } else {
+        CUdeviceptr probe_ptr = 0;
+        if (api.cuMemAlloc(&probe_ptr, 8) == kCudaSuccess) {
+            use_managed = false;
+            if (api.cuMemFree) api.cuMemFree(probe_ptr);
+        }
+        if (cache) {
+            cache->use_managed = use_managed;
+            cache->probed = true;
+        }
     }
+    int cache_slot = 0;
     auto alloc = [&](std::size_t bytes, CUdeviceptr& ptr) {
+        if (cache) {
+            ptr = fp_cache_buffer(*cache, cache_slot++, bytes, r);
+            return r;
+        }
         if (use_managed) {
             void* managed = nullptr;
             r = api.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal, 0,
@@ -4314,7 +4772,8 @@ bool run_nvptx_fp_reproducible(const int* index_data,
 bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
                        long long end, int work_scale,
                        const FpSegmentPlan& plan, float* output_data,
-                       std::size_t output_size, std::string& why) {
+                       std::size_t output_size, std::string& why,
+                       FpDeviceCache* cache = nullptr) {
     // Span-native, in place (see run_nvptx_fp_reproducible).
     if (!output_data || output_size == 0) {
         why = "NVPTX FP plan run has an empty output buffer";
@@ -4346,24 +4805,34 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
     }
     const long long span = dest_max - dest_min + 1;
 
-    DriverApi api;
-    if (!api.load_all(why)) {
+    DriverApi local_api;
+    if (cache) {
+        if (!cache->api_loaded) {
+            if (!cache->api.load_all(why)) {
+                why = "NVPTX backend unavailable: " + why;
+                return false;
+            }
+            cache->api_loaded = true;
+        }
+    } else if (!local_api.load_all(why)) {
         why = "NVPTX backend unavailable: " + why;
         return false;
     }
+    DriverApi& api = cache ? cache->api : local_api;
     CUmodule module = nullptr;
     CUstream stream = nullptr;
     CUdevice device = 0;
     std::vector<CUdeviceptr> allocs;
     auto cleanup = [&]() {
+        if (api.cuStreamDestroy && stream) api.cuStreamDestroy(stream);
+        stream = nullptr;
+        if (cache) return;  // cached module/allocs/context persist
         if (api.cuMemFree) {
             for (CUdeviceptr ptr : allocs) {
                 if (ptr) api.cuMemFree(ptr);
             }
         }
         allocs.clear();
-        if (api.cuStreamDestroy && stream) api.cuStreamDestroy(stream);
-        stream = nullptr;
         if (api.cuModuleUnload && module) api.cuModuleUnload(module);
         module = nullptr;
         if (api.cuDevicePrimaryCtxRelease) {
@@ -4399,30 +4868,49 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
                     ")");
     }
     CUcontext context = nullptr;
-    r = api.cuDevicePrimaryCtxRetain(&context, device);
-    if (r != kCudaSuccess) {
-        return fail("NVPTX FP context retain failed: " +
-                    api.error_string(r));
+    if (cache && cache->context) {
+        context = cache->context;
+        device = cache->device;
+    } else {
+        r = api.cuDevicePrimaryCtxRetain(&context, device);
+        if (r != kCudaSuccess) {
+            return fail("NVPTX FP context retain failed: " +
+                        api.error_string(r));
+        }
+        if (cache) {
+            cache->context = context;
+            cache->device = device;
+        }
     }
     r = api.cuCtxSetCurrent(context);
     if (r != kCudaSuccess) {
         return fail("NVPTX FP context set failed: " + api.error_string(r));
     }
 
-    const std::string ptx_source =
-        select_ptx_source(kNvptxFpKernelSource, major);
-    {
-        std::string load_why;
-        if (!nvptx_load_module(api, ptx_source, major, minor, &module,
-                               load_why)) {
-            return fail(load_why);
-        }
-    }
     CUfunction fp_seg = nullptr;
-    r = api.cuModuleGetFunction(&fp_seg, module, "sl_fp_seg_plan");
-    if (r != kCudaSuccess) {
-        return fail("NVPTX FP plan kernel lookup failed: " +
-                    api.error_string(r));
+    if (cache && cache->ok) {
+        module = cache->module;
+        fp_seg = cache->seg;
+    } else {
+        const std::string ptx_source =
+            select_ptx_source(kNvptxFpKernelSource, major);
+        {
+            std::string load_why;
+            if (!nvptx_load_module(api, ptx_source, major, minor, &module,
+                                   load_why)) {
+                return fail(load_why);
+            }
+        }
+        r = api.cuModuleGetFunction(&fp_seg, module, "sl_fp_seg_plan");
+        if (r != kCudaSuccess) {
+            return fail("NVPTX FP plan kernel lookup failed: " +
+                        api.error_string(r));
+        }
+        if (cache) {
+            cache->module = module;
+            cache->seg = fp_seg;
+            cache->ok = true;
+        }
     }
     r = api.cuStreamCreate(&stream, kCuStreamNonBlocking);
     if (r != kCudaSuccess) {
@@ -4431,12 +4919,25 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
     }
 
     bool use_managed = true;
-    CUdeviceptr probe_ptr = 0;
-    if (api.cuMemAlloc(&probe_ptr, 8) == kCudaSuccess) {
-        use_managed = false;
-        if (api.cuMemFree) api.cuMemFree(probe_ptr);
+    if (cache && cache->probed) {
+        use_managed = cache->use_managed;
+    } else {
+        CUdeviceptr probe_ptr = 0;
+        if (api.cuMemAlloc(&probe_ptr, 8) == kCudaSuccess) {
+            use_managed = false;
+            if (api.cuMemFree) api.cuMemFree(probe_ptr);
+        }
+        if (cache) {
+            cache->use_managed = use_managed;
+            cache->probed = true;
+        }
     }
+    int cache_slot = 0;
     auto alloc = [&](std::size_t bytes, CUdeviceptr& ptr) {
+        if (cache) {
+            ptr = fp_cache_buffer(*cache, cache_slot++, bytes, r);
+            return r;
+        }
         if (use_managed) {
             void* managed = nullptr;
             r = api.cuMemAllocManaged(&managed, bytes, kCuMemAttachGlobal, 0,
@@ -4461,6 +4962,7 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
         return api.cuLaunchKernel(kernel, grid, 1, 1, 256, 1, 1, 0, stream,
                                   args, nullptr);
     };
+    cache_slot = 10;
     std::vector<std::uint32_t> modes;
     modes.reserve(plan.seg_mode.size());
     for (FpMode mode : plan.seg_mode) {
@@ -4605,6 +5107,9 @@ WAIT:
     ret;
 }
 )PTX";
+
+
+
 
 bool nvptx_tma_tile_copy_probe(std::string& why) {
     DriverApi api;
@@ -4858,6 +5363,8 @@ namespace {
 // protocol needs no async FP path.
 class NvptxFpBackend final : public FloatExecutionBackend {
 public:
+    explicit NvptxFpBackend(bool resident = false) : resident_(resident) {}
+    ~NvptxFpBackend() { cache_.release_all(); }
     const Component& component() const override {
         static Component relaxed = [] {
             Component cpu = make_cpu_component();
@@ -4899,7 +5406,8 @@ public:
                                    request.end,
                                    request.requirements->work_scale,
                                    *request.plan, request.output.data,
-                                   request.output.size, why)) {
+                                   request.output.size, why,
+                                   &cache_)) {
                 token.state = ExecutionCompletion::Failed;
                 return false;
             }
@@ -4910,7 +5418,8 @@ public:
                 request.index.data + static_cast<std::size_t>(request.begin),
                 static_cast<std::size_t>(request.end - request.begin),
                 request.output.data, request.output.size,
-                request.requirements->work_scale, why)) {
+                request.requirements->work_scale, why,
+                &cache_)) {
             token.state = ExecutionCompletion::Failed;
             return false;
         }
@@ -4928,6 +5437,10 @@ public:
         }
         return true;
     }
+
+private:
+    bool resident_ = false;
+    FpDeviceCache cache_;
 };
 
 }  // namespace
@@ -4942,6 +5455,17 @@ std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_backend(
     probe.reset();
     why.clear();
     return std::unique_ptr<FloatExecutionBackend>(new NvptxFpBackend());
+}
+
+// Resident FP variant: caches module + allocations across
+// submits on this instance (copy-ins still happen per submit).
+std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_resident_backend(
+    std::string& why) {
+    std::unique_ptr<ExecutionBackend> probe = make_nvptx_backend(why);
+    if (!probe) return nullptr;
+    probe.reset();
+    why.clear();
+    return std::unique_ptr<FloatExecutionBackend>(new NvptxFpBackend(true));
 }
 
 #else  // !__linux__
@@ -4978,7 +5502,8 @@ bool query_nvptx_backend_stats(ExecutionBackend*, NvptxBackendStats&) {
 }
 
 bool run_nvptx_fp_reproducible(const int*, std::size_t, float*,
-                               std::size_t, int, std::string& why) {
+                               std::size_t, int, std::string& why,
+                               FpDeviceCache*) {
     why = "NVPTX backend unavailable: requires Linux with libcuda "
           "(run on Linux, WSL2, or a GPU-enabled Docker container)";
     return false;
@@ -4995,6 +5520,11 @@ std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_backend(
           "libcuda (run on Linux, WSL2, a GPU-enabled Docker "
           "container, or native Windows)";
     return nullptr;
+}
+
+std::unique_ptr<FloatExecutionBackend> make_nvptx_fp_resident_backend(
+    std::string& why) {
+    return make_nvptx_fp_backend(why);
 }
 
 std::string nvptx_backend_description() {
