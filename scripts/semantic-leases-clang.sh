@@ -184,7 +184,7 @@ fi
 # 4. Compile annotated IR and link.
 LINK_FLAGS=()
 if [[ -n "$RUNTIME_LIB" ]]; then
-  LINK_FLAGS+=("$RUNTIME_LIB")
+  LINK_FLAGS+=("$RUNTIME_LIB" -fopenmp)
   if [[ "$(uname -s)" == "Linux" ]]; then
     LINK_FLAGS+=(-ldl)
   fi
