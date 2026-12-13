@@ -99,10 +99,13 @@ schedules with per-window plan builds):
   at λ≥10) — consistent with the driver-621.40 managed-memory
   behaviour documented in `docs/HANDOFF.md`.
 - **Certified FP leased execution is correct but ~11× slower**
-  than sequential at λ=10: per-window segment-plan builds in
-  `execute_region_fp` dominate. Plan reuse across steps (when
-  index generations are unchanged) is the obvious optimisation
-  target if this path matters.
+  than sequential at λ=10. A digest-keyed segment-plan cache
+  (`SL_FP_PLAN_CACHE`, default on) was added and measured in the
+  `--freeze` repeated-kernel regime: 850 ms vs 927 ms cache-off
+  over 10 steps at λ=10 (~8%) — plan builds were *not* the
+  dominant cost; per-window pipeline machinery is. Whole-pipeline
+  certificate reuse across steps is the remaining lever
+  (`docs/plans/PIC_FOLLOWUPS.md` F3).
 - **Privatisation-and-merge** only becomes competitive at high λ
   (merge cost amortises); at λ≤1 it is the slowest method.
 - Break-even hypothesis for future work: leased execution should

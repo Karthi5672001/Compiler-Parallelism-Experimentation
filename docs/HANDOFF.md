@@ -689,6 +689,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- PIC F2 FP plan reuse (2026-12-13): digest-keyed
+  `FpSegmentPlan` cache inside `build_fp_segment_plan` (key:
+  hash+window+index witness+delta+initial digests+tolerances/
+  flags; FIFO 64; `SL_FP_PLAN_CACHE=0` disables) + sim
+  `--freeze` repeated-kernel mode. Freeze A/B at λ=10: 850 ms
+  (cache on) vs 927 ms (off) over 10 steps — ~8% only; plan
+  builds were not the dominant FP leased cost (per-window
+  pipeline machinery is). Stage-6 FP suites + full gate green
+  in WSL2 (207 PASS).
 - PIC CIC-4 follow-up F1 (2026-12-13): `--scheme cic4` flat
   interleaved deposition (exact fixed-point bilinear split) +
   four-store probe corpus `pic_cic4` (4 regions). Recogniser

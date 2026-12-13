@@ -1,5 +1,15 @@
 # PIC follow-ups plan (2026-12-13)
 
+**Status: F2 done 2026-12-13** (digest-keyed FP plan cache in
+`build_fp_segment_plan`: key = contract hash + window + index
+witness digest + delta digest + initial-slice digest +
+tolerances/work-scale/backend flags; FIFO cap 64; disable via
+`SL_FP_PLAN_CACHE=0`. Measured in the freeze regime (identical
+kernel per step): 850 ms vs 927 ms cache-off over 10 steps at
+λ=10 — only ~8%, because per-window pipeline machinery, not plan
+builds, dominates the FP leased cost. Cache is correctness-
+transparent (stage-6 FP suites green). F3 (whole-pipeline cert
+reuse) is the remaining lever for that gap.
 **Status: F1 done 2026-12-13** (CIC-4 implemented in
 `demo/pic_sim` as `--scheme cic4`; four-store probe
 `compiler/tests/positive/pic_cic4.cpp` emits 4 regions after two

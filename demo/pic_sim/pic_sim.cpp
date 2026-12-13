@@ -116,6 +116,7 @@ struct Config {
     double cluster = 0.0;    // fraction in central Gaussian beam
     int steps = 10;
     bool fp_weights = false;
+    bool freeze = false;         // repeated identical kernel (index + zeroed rho)
     int scheme = 1;              // 1 = point deposit, 4 = CIC bilinear
     std::uint64_t seed = 42;
 };
@@ -165,7 +166,16 @@ struct Sim {
 
     void reset_positions() { init(); }
 
+    // With --freeze, steps after the first replay the identical
+    // kernel on a zeroed output (repeated-kernel regime that makes
+    // plan/certificate reuse measurable; see PIC_FOLLOWUPS F2/F3).
+    template <typename T>
+    void reset_if_frozen(std::vector<T>& rho, int step) {
+        if (cfg.freeze && step > 0) std::fill(rho.begin(), rho.end(), T{});
+    }
+
     void move_and_bin() {
+        if (cfg.freeze && step_no_ > 0) return;
         Rng rng(cfg.seed + 0x100000001b3ULL + static_cast<std::uint64_t>(step_no_));
         const double G = cfg.grid;
         // Per-step displacement uses a per-step stream derived from
@@ -229,6 +239,7 @@ static Result run_seq_int(Sim& sim, std::vector<std::uint64_t>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho, s);
         deposit_int(sim.idx.data(), sim.w_int.data(), rho.data(), sim.SN);
     }
     r.deposit_ms = now_ms(t0);
@@ -241,6 +252,7 @@ static Result run_atomic_int(Sim& sim, std::vector<std::uint64_t>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho, s);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -266,6 +278,7 @@ static Result run_priv_int(Sim& sim, std::vector<std::uint64_t>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho, s);
 #ifdef _OPENMP
 #pragma omp parallel
         {
@@ -299,6 +312,7 @@ static Result run_seq_fp(Sim& sim, std::vector<float>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho, s);
         deposit_fp(sim.idx.data(), sim.w_fp.data(), rho.data(), sim.SN);
     }
     r.deposit_ms = now_ms(t0);
@@ -311,6 +325,7 @@ static Result run_atomic_fp(Sim& sim, std::vector<float>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho, s);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -336,6 +351,7 @@ static Result run_priv_fp(Sim& sim, std::vector<float>& rho) {
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho, s);
 #ifdef _OPENMP
 #pragma omp parallel
         {
@@ -405,6 +421,7 @@ static Result run_leased(Sim& sim, const char* contract_path, int region,
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho_bits, s);
         V5RunResult pipe = run_v5_pipeline(req, sim.idx, rho_bits, gens, model);
         if (pipe.rejected_region) {
             fail_why = "region rejected by contract evidence";
@@ -473,6 +490,7 @@ static Result run_leased_fp(Sim& sim, const char* contract_path,
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
         sim.move_and_bin();
+        sim.reset_if_frozen(rho, s);
         V5RunResult pipe = run_v5_pipeline(req, sim.idx, dummy_A, gens, model);
         if (pipe.rejected_region) {
             fail_why = "region rejected by contract evidence";
@@ -522,11 +540,12 @@ int main(int argc, char** argv) {
         else if (a == "--seed") cfg.seed = std::stoull(val("--seed"));
         else if (a == "--weights") { const std::string wv = val("--weights"); cfg.fp_weights = (wv == "double" || wv == "float"); }
         else if (a == "--scheme") { const std::string sv = val("--scheme"); cfg.scheme = (sv == "cic4") ? 4 : 1; }
+        else if (a == "--freeze") cfg.freeze = true;
         else if (a == "--mode") mode = val("--mode");
         else if (a == "--help") {
             std::printf("usage: pic_sim <contract.json> [--grid N] [--lambda f] "
                         "[--cluster f] [--steps N] [--weights int|double] "
-                        "[--scheme cic1|cic4] [--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
+                        "[--scheme cic1|cic4] [--freeze] [--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
             return 0;
         }
     }
@@ -535,10 +554,10 @@ int main(int argc, char** argv) {
     sim.cfg = cfg;
     sim.init();
     std::printf("config grid=%d lambda=%g cluster=%g steps=%d weights=%s "
-                "scheme=cic%d particles=%lld cells=%lld\n",
+                "scheme=cic%d freeze=%d particles=%lld cells=%lld\n",
                 cfg.grid, cfg.lambda, cfg.cluster, cfg.steps,
-                cfg.fp_weights ? "float" : "int", cfg.scheme, sim.P,
-                sim.cells);
+                cfg.fp_weights ? "float" : "int", cfg.scheme,
+                cfg.freeze ? 1 : 0, sim.P, sim.cells);
 
     auto want = [&](const char* m) {
         return mode == "all" || mode == m;
@@ -554,7 +573,8 @@ int main(int argc, char** argv) {
             std::uint64_t charge = 0;
             for (auto v : rho) charge += v;
             const bool conserved =
-                charge == wsum * static_cast<std::uint64_t>(cfg.steps);
+                charge == wsum * static_cast<std::uint64_t>(
+                                     cfg.freeze ? 1 : cfg.steps);
             std::printf("method=%s deposit_ms=%.2f match=%s charge=%s %s\n",
                         name, r.deposit_ms, match ? "exact" : "MISMATCH",
                         conserved ? "conserved" : "VIOLATED", r.note.c_str());
@@ -610,7 +630,8 @@ int main(int argc, char** argv) {
                 maxdiff = std::max(maxdiff, static_cast<double>(
                                                 std::fabs(rho[c] - oracle[c])));
         }
-        const double expected = wsum * cfg.steps;
+        const double expected =
+            wsum * (cfg.freeze ? 1.0 : static_cast<double>(cfg.steps));
         // f32 accumulation rounding: certified-plan bound is the
         // semantic guarantee; oracle comparison uses 1e-3 relative.
         const bool conserved =

@@ -31,7 +31,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <utility>
 
 namespace {
@@ -85,6 +90,101 @@ double fp_mode_bound(FpMode mode, long long n, double S, double exact_abs,
     return std::numeric_limits<double>::infinity();
 }
 
+
+// F2 plan cache: memoise build_fp_segment_plan results keyed by
+// every input the plan depends on (contract hash, window, index
+// witness digest, delta digest, initial-values digest over the
+// touched destinations, tolerances, work scale, backend mode
+// flags). Digests make stale reuse impossible: identical key ==>
+// identical inputs ==> identical plan. Validation still runs per
+// call in execute_region_fp (validate_fp_certification rebuilds
+// through this same cache and compares). Disable with
+// SL_FP_PLAN_CACHE=0. Bounded FIFO (64 entries).
+struct PlanCache {
+    std::mutex mu;
+    std::map<std::string, FpSegmentPlan> map;
+    std::deque<std::string> order;
+};
+
+PlanCache& plan_cache() {
+    static PlanCache c;
+    return c;
+}
+
+bool plan_cache_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("SL_FP_PLAN_CACHE");
+        return !(v && v[0] && std::strcmp(v, "0") != 0);
+    }();
+    return on;
+}
+
+std::uint64_t fnv_bytes(std::uint64_t h, const void* ptr, std::size_t len) {
+    const unsigned char* b = static_cast<const unsigned char*>(ptr);
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string hex64_of(std::uint64_t v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%016llx",
+                  static_cast<unsigned long long>(v));
+    return buf;
+}
+
+std::string fp_plan_cache_key(const SemanticRequirements& req,
+                              const std::vector<int>& index,
+                              const std::vector<float>* deltas,
+                              const std::vector<float>& initial,
+                              long long begin, long long end,
+                              bool fp64_supported, bool partial4_supported,
+                              bool tree_supported, bool& usable) {
+    usable = true;
+    std::uint64_t dh = 1469598103934665603ULL;
+    if (deltas) {
+        for (long long i = begin; i < end; ++i) {
+            std::uint32_t bits = 0;
+            const float d = (*deltas)[static_cast<std::size_t>(i)];
+            std::memcpy(&bits, &d, sizeof(bits));
+            dh = fnv_bytes(dh, &bits, sizeof(bits));
+        }
+    } else {
+        dh = fnv_bytes(dh, "work", 4);
+    }
+    std::uint64_t ih = 1469598103934665603ULL;
+    for (long long i = begin; i < end; ++i) {
+        const long long dest = index[static_cast<std::size_t>(i)];
+        if (dest < 0 ||
+            dest >= static_cast<long long>(initial.size())) {
+            usable = false;
+            return "";
+        }
+        std::uint32_t bits = 0;
+        const float v = initial[static_cast<std::size_t>(dest)];
+        std::memcpy(&bits, &v, sizeof(bits));
+        ih = fnv_bytes(ih, &bits, sizeof(bits));
+    }
+    auto tol_bits = [](double x) {
+        std::uint64_t u = 0;
+        std::memcpy(&u, &x, sizeof(u));
+        return u;
+    };
+    std::string key = req.requirements_hash;
+    key += "|" + std::to_string(begin) + ":" + std::to_string(end);
+    key += "|" + witness_digest(index, begin, end);
+    key += "|" + hex64_of(dh) + "|" + hex64_of(ih);
+    key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_rel));
+    key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_abs_ulps));
+    key += "|" + std::to_string(req.work_scale);
+    key += fp64_supported ? "|6" : "|0";
+    key += partial4_supported ? "|p" : "|-";
+    key += tree_supported ? "|t" : "|-";
+    return key;
+}
+
 bool build_fp_segment_plan(const SemanticRequirements& req,
                            const std::vector<int>& index,
                            const std::vector<float>* deltas,
@@ -112,6 +212,27 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
         return false;
     }
     const bool legacy = (rel_tol == 0.0 && abs_ulps == 0.0);
+
+    // F2 cache lookup (after cheap validation): identical key ==
+    // identical inputs, so the memoised plan is exact.
+    std::string cache_key;
+    bool use_cache = false;
+    if (plan_cache_enabled()) {
+        bool usable = false;
+        cache_key = fp_plan_cache_key(req, index, deltas, initial, begin,
+                                      end, fp64_supported, partial4_supported,
+                                      tree_supported, usable);
+        use_cache = usable;
+    }
+    if (use_cache) {
+        PlanCache& cache = plan_cache();
+        std::lock_guard<std::mutex> lock(cache.mu);
+        auto hit = cache.map.find(cache_key);
+        if (hit != cache.map.end()) {
+            plan = hit->second;
+            return true;
+        }
+    }
 
     // Materialise window deltas (legacy: work() * 2^-10).
     const long long count = end - begin;
@@ -251,6 +372,18 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
     plan.seg_starts.push_back(static_cast<std::uint32_t>(plan.order.size()));
     plan.segment_count = static_cast<long long>(plan.seg_dest.size());
     plan.certified = !legacy;
+    if (use_cache) {
+        PlanCache& cache = plan_cache();
+        std::lock_guard<std::mutex> lock(cache.mu);
+        if (cache.map.find(cache_key) == cache.map.end()) {
+            if (cache.map.size() >= 64) {
+                cache.map.erase(cache.order.front());
+                cache.order.pop_front();
+            }
+            cache.map.emplace(cache_key, plan);
+            cache.order.push_back(cache_key);
+        }
+    }
     return true;
 }
 
