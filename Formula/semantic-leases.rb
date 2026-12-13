@@ -6,16 +6,13 @@
 # Distribution decision (2026-12-12): source builds only. No
 # notarization/signing of binaries until binary distribution is
 # explicitly decided; this formula builds everything locally.
-# TODO(maintainer): add a LICENSE file to the repository and a
-# `license` stanza here before publishing to a tap.
 class SemanticLeases < Formula
   desc "Runtime-validated execution permissions for indirect-update loops"
   homepage "https://github.com/Karthi5672001/Compiler-Parallelism-Experimentation"
   url "https://github.com/Karthi5672001/Compiler-Parallelism-Experimentation/releases/download/v2026.12.12/semantic-leases-20261212.tar.gz"
   version "2026.12.12"
-  # TODO: update when the release asset is uploaded
-  # (scripts/package_release.sh prints the SHA-256).
-  sha256 "64ee2a9141348dcd8cd4937953c0f5106861701fc698c7e3346a09fe7084a5f0"
+  license "Apache-2.0"
+  sha256 "c138b1b892aabff82b2e2244f1f5848b9282347c8f8060519c01d94b13fde8f5"
 
   depends_on "cmake" => :build
   depends_on "ninja" => :build

@@ -33,3 +33,5 @@ session_id.txt
 mlir/build20/
 /pc_transfer/
 /pc_transfer_old/
+
+/dist/
