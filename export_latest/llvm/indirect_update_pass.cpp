@@ -2872,19 +2872,13 @@ void registerPlugin(llvm::PassBuilder &PB) {
   // recognizers now handle both alloca and promoted PHI/GEP-chain
   // IR forms, so pipeline-start emission is verified for both
   // families in default<O2>.)
-#if LLVM_VERSION_MAJOR >= 19
-  PB.registerPipelineStartEPCallback(
-      [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel,
-         llvm::ThinOrFullLTOPhase) {
-        MPM.addPass(IndirectUpdateModulePass());
-      });
-#else
-  // LLVM <=18: EP callback has no ThinOrFullLTOPhase parameter.
+  // PipelineStartEP takes no ThinOrFullLTOPhase parameter on any
+  // version (verified LLVM 18 + 23 headers; the LTOPhase-taking
+  // callbacks are the optimizer EPs).
   PB.registerPipelineStartEPCallback(
       [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel) {
         MPM.addPass(IndirectUpdateModulePass());
       });
-#endif
 }
 
 } // namespace
