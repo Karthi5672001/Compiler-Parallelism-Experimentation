@@ -698,6 +698,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- WP4 Coq delta-equivalence (2026-12-13):
+  `scripts/mechanisation/coq/DeltaEquivalence.v` proves
+  order-independence of deltaapplication (`fold_perm_eq`),
+  level-grouped ≡ sequential (`grouped_fold_eq`), distinct-batch
+  ≡ simultaneous update (`batch_fold_simultaneous`), and the
+  mod-2^64 corollary — all axiom-free (`Print Assumptions`
+  clean), gated in the per-push mechanisation CI job
+  (`run_coqc.sh`, Coq 8.18). Statement-level only (unbounded-int
+  algebra; bounds/ownership remain runtime preconditions).
 - PIC F3 certificate reuse + cache-hit bug fix (2026-12-13):
   sim `--reuse` (RegionCache + persistent leases) under
   `--freeze`: FP leased ~30% faster (570 vs ~850 ms/10 steps at

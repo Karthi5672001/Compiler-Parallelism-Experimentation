@@ -202,8 +202,10 @@ Tasks:
   (single-source spec in `scripts/mechanisation/` BFS-asserts
   counts vs the C++ models and generates the C FSM; CBMC 5.95.1
   verifies real lifecycle invariants and refutes the weakened
-  model; per-push `mechanisation` CI job) → WP4 (optional Lean
-  executor-equivalence statement) scoped.
+  model; per-push `mechanisation` CI job) → WP4 **DONE
+  2026-12-13** (Coq delta-equivalence: order-independence,
+  grouped≡sequential, distinct-batch≡simultaneous, mod-2^64
+  corollary; axiom-free, gated in the same CI job).
 - Mutation fuzz at 10^6 tier nightly: **DONE 2026-12-13**
   (`.github/workflows/nightly-mutation.yml`, daily 03:17 UTC +
   manual dispatch with trial override; deterministic seed;

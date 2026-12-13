@@ -31,6 +31,13 @@ demo/macos/.build/
 /COmpiler export latest/
 session_id.txt
 mlir/build20/
+
+# Coq build artefacts (scripts/mechanisation/coq/run_coqc.sh).
+*.vo
+*.vos
+*.vok
+*.glob
+.*.aux
 /pc_transfer/
 /pc_transfer_old/
 

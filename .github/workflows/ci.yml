@@ -100,7 +100,10 @@ jobs:
       - name: Install CBMC
         run: |
           sudo apt-get update
-          sudo apt-get install -y cbmc python3
+          sudo apt-get install -y cbmc coq python3
 
       - name: CBMC lifecycle verification (real verifies, weakened refuted)
         run: bash scripts/mechanisation/run_cbmc.sh
+
+      - name: Coq delta-equivalence check (WP4, axiom-free)
+        run: bash scripts/mechanisation/coq/run_coqc.sh

@@ -196,17 +196,27 @@ if Python spec and C++ model counts diverge), and a per-push
 `mechanisation` CI job running CBMC (`ci.yml`, ~10 s locally).
 Generated C is checked in and regenerated on every run.
 
-**WP4 — optional research: executor equivalence statement
-(est. 2–4 weeks, Lean or Coq).** Formalise only the
-delta-application claim: under bounds authority and intra-level
-distinctness, level-ordered (and CF-parallel) application of
-(modular) deltas equals sequential application. Statement-level
-proof over abstract sequences; no production coupling. Start only
-if a thesis examinable proof artifact is required beyond WP2.
+**WP4 — executor equivalence statement: DONE 2026-12-13 (Coq).**
+`scripts/mechanisation/coq/DeltaEquivalence.v` (Coq 8.18 stdlib
+only, no Mathlib) formalises the delta-application claim over
+integer updates `(iteration, destination, delta)`:
+`fold_apply` (pointwise sum characterisation),
+`fold_perm_eq` (final state independent of update order),
+`grouped_fold_eq` (level-grouped execution ≡ sequential),
+`batch_fold_simultaneous` (distinct-destination batch ≡
+simultaneous update), and `fold_perm_mod64` (mod-2^64 corollary).
+All three headline theorems are axiom-free
+(`CheckAssumptions.v`: "Closed under the global context");
+`run_coqc.sh` gates this in the per-push `mechanisation` CI job.
+Scope honesty: the model is over unbounded integers (modular
+corollary by congruence), bounds/ownership are preconditions
+outside the algebra, and there is no production coupling — this
+is the statement-level artifact WP4 scoped, not a verified
+executor.
 
 ## 6. Exit gate (P6)
 
 Met when: spec + audit + CBMC harness are in the repo, `make gate`
 runs the audit (WP0/WP1), and CI runs the checker (WP2/WP3).
-Current status: WP0–WP3 done (2026-12-13); WP4 optional.
+Current status: WP0–WP4 done (2026-12-13).
 Threat model: `docs/THREAT_MODEL.md` (done 2026-12-13).
