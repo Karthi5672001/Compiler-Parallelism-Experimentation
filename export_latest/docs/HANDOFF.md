@@ -698,6 +698,24 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   plan builds). Full tables/findings in `demo/pic_sim/README.md`
   and PERFORMANCE_ANALYSIS §5. Built/tested in WSL2 (no Docker);
   NVPTX via WSL libcuda works with exact results.
+- Windows installer variant + PE embedded metadata (2026-12-13):
+  `scripts/install.ps1` wraps `scripts/install.sh` under MSYS2
+  (UCRT64 clang/LLVM 23.1.7; discovery incl. `%USERPROFILE%\msys64`).
+  MSYS2 specifics fixed and verified: plugin builds as `.dll` with
+  g++ (clang++ breaks on libstdc++ `#include_next`; `-isystem`
+  breaks GCC's chain — keep `-I`; link LLVM import libs); the
+  driver builds its cached runtime archive with g++ + `-lgomp`
+  (MSYS2 clang has no libomp) and stages GCC's `omp.h` alone for
+  clang source parsing; `shasum` replaced by portable
+  `sha256_fp`. Embedded SEML records now readable on PE/COFF:
+  the pass names the section `sem_leas` on Windows triples and
+  `metadata.cpp` walks the main image's section table — A1
+  automation takes the leased path on Windows (auto_demo
+  CF=500, `[SL_DISPATCH] int committed`, results identical;
+  benefit demo via shim correct). POSIX regression green (WSL2
+  plugin + compiler suite + executor/stage5). `install.ps1`
+  verified end-to-end from PowerShell. Native cmd.exe/MSVC
+  builds remain unsupported (MSYS2-shell builds only).
 - WP4 Coq delta-equivalence (2026-12-13):
   `scripts/mechanisation/coq/DeltaEquivalence.v` proves
   order-independence of deltaapplication (`fold_perm_eq`),

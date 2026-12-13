@@ -12,8 +12,10 @@ source "$ROOT/scripts/llvm_env.sh"
 if [[ -z "${PLUGIN:-}" || ! -f "$PLUGIN" ]]; then
   for cand in "$ROOT/compiler/IndirectUpdatePass.so" \
               "$ROOT/compiler/IndirectUpdatePass.dylib" \
+              "$ROOT/compiler/IndirectUpdatePass.dll" \
               "$ROOT/llvm/IndirectUpdatePass.so" \
-              "$ROOT/llvm/IndirectUpdatePass.dylib"; do
+              "$ROOT/llvm/IndirectUpdatePass.dylib" \
+              "$ROOT/llvm/IndirectUpdatePass.dll"; do
     if [[ -f "$cand" ]]; then PLUGIN="$cand"; break; fi
   done
 fi

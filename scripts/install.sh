@@ -99,7 +99,8 @@ discover_llvm_bin() {
     p="$(brew --prefix llvm 2>/dev/null || true)"
     if [[ -n "$p" && -x "$p/bin/clang++" ]]; then echo "$p/bin"; return; fi
   fi
-  for d in /usr/lib/llvm-18/bin /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
+  for d in /usr/lib/llvm-18/bin /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin \
+           /ucrt64/bin /clang64/bin /mingw64/bin; do
     if [[ -x "$d/clang++" ]]; then echo "$d"; return; fi
   done
   if command -v clang++ >/dev/null 2>&1; then
@@ -117,6 +118,9 @@ if [[ -z "$LLVM_BIN_DISC" || ! -x "$LLVM_BIN_DISC/clang++" ]]; then
   echo "      or pass --llvm-bin DIR / set LLVM_BIN." >&2
   exit 1
 fi
+# Make the discovered toolchain's tools (cmake/ninja/opt) findable
+# for the build steps below (MSYS2 login shells may not PATH them).
+export PATH="$LLVM_BIN_DISC:$PATH"
 CLANGVER=$("$LLVM_BIN_DISC/clang++" --version | head -1)
 MAJOR=$(echo "$CLANGVER" | sed -E 's/.*clang version ([0-9]+).*/\1/')
 case "$MAJOR" in
@@ -127,14 +131,31 @@ echo "toolchain: $CLANGVER"
 echo "prefix:    $PREFIX"
 
 # --- Build plugin ---------------------------------------------------------
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*)
+    # MSYS2 clang++ mis-resolves libstdc++ headers (GCC headers plus
+    # a missing UCRT include_next target); g++ builds the plugin
+    # cleanly against the same LLVM headers and libstdc++ ABI that
+    # MSYS2 clang targets by default.
+    if command -v g++ >/dev/null 2>&1; then export CXX="${CXX:-g++}"; fi
+    ;;
+esac
 echo "== building LLVM plugin =="
 LLVM_BIN="$LLVM_BIN_DISC" bash "$ROOT/scripts/build_llvm_plugin.sh"
 PLUGIN_SRC=""
-for cand in "$ROOT/compiler/IndirectUpdatePass.dylib" \
-            "$ROOT/compiler/IndirectUpdatePass.so" \
-            "$ROOT/llvm/IndirectUpdatePass.dylib" \
-            "$ROOT/llvm/IndirectUpdatePass.so"; do
-  if [[ -f "$cand" ]]; then PLUGIN_SRC="$cand"; break; fi
+# Prefer the platform's extension: a stale plugin from another OS
+# (e.g. a .dylib left by a Mac bundle) may sit in-tree and must not
+# shadow the one just built.
+case "$OS" in
+  MINGW*|MSYS*|CYGWIN*) PLUGIN_EXTS="dll so dylib" ;;
+  Darwin*)              PLUGIN_EXTS="dylib so dll" ;;
+  *)                    PLUGIN_EXTS="so dylib dll" ;;
+esac
+for ext in $PLUGIN_EXTS; do
+  for cand in "$ROOT/compiler/IndirectUpdatePass.$ext" \
+              "$ROOT/llvm/IndirectUpdatePass.$ext"; do
+    if [[ -f "$cand" ]]; then PLUGIN_SRC="$cand"; break 2; fi
+  done
 done
 if [[ -z "$PLUGIN_SRC" ]]; then
   echo "error: plugin build produced no library under compiler/ or llvm/" >&2

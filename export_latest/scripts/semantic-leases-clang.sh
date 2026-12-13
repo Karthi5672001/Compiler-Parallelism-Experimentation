@@ -48,6 +48,18 @@ usage() {
   echo "  other flags                            forwarded to the final link"
 }
 
+# SHA-256 hex digest (first 16 chars) of stdin, portable:
+# macOS ships shasum, Linux/MSYS2 ship sha256sum, openssl fallback.
+sha256_fp() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | cut -c1-16
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -c1-16
+  else
+    openssl dgst -sha256 | awk '{print $NF}' | cut -c1-16
+  fi
+}
+
 # Expand response files (@file: whitespace-separated words).
 EXPANDED=()
 for arg in "$@"; do
@@ -124,6 +136,25 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     fi
   done
 fi
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # MSYS2 clang has no omp.h, but the runtime header includes it
+    # unconditionally. Stage GCC libgomp's omp.h alone (its full
+    # internal include dir would shadow clang's stddef.h wrappers)
+    # for source parsing; declarations only -- the archive is
+    # built with g++ and -lgomp linked (see step 3).
+    if command -v g++ >/dev/null 2>&1; then
+      gcc_inc=$(g++ -print-file-name=include 2>/dev/null || true)
+      if [[ -n "$gcc_inc" && -f "$gcc_inc/omp.h" ]]; then
+        omp_stage="${TMPDIR:-/tmp}/semantic-leases-ompinc"
+        mkdir -p "$omp_stage"
+        if cp "$gcc_inc/omp.h" "$omp_stage/omp.h" 2>/dev/null; then
+          IRFLAGS+=("-I$omp_stage")
+        fi
+      fi
+    fi
+    ;;
+esac
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -175,6 +206,20 @@ if [[ "$NO_LINK" == "1" ]]; then
 fi
 
 # 3. Optional runtime archive (hash-cached).
+# MSYS2/MinGW: clang ships no libomp headers/libs there (verified),
+# while GCC libgomp is present. Build the cached archive with g++
+# and link -lgomp; g++ objects mix cleanly with clang++ objects
+# (shared libstdc++ / Itanium ABI on MinGW).
+RT_CXX="$CLANGXX_BIN"
+RT_OMP_LINK="-fopenmp"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    if command -v g++ >/dev/null 2>&1; then
+      RT_CXX="$(command -v g++)"
+      RT_OMP_LINK="-lgomp"
+    fi
+    ;;
+esac
 RUNTIME_LIB=""
 if [[ "$LINK_RUNTIME" == "1" && "$COMPILE_ONLY" != "1" && "$SHARED" != "1" ]]; then
   RT_DIR="$ROOT/semantic-leases-v5_16"
@@ -185,26 +230,28 @@ if [[ "$LINK_RUNTIME" == "1" && "$COMPILE_ONLY" != "1" && "$SHARED" != "1" ]]; t
         "$RT_DIR"/src/leases.cpp "$RT_DIR"/src/metadata.cpp \
         "$RT_DIR"/src/pipeline.cpp "$RT_DIR"/src/fp_segment.cpp \
         "$RT_DIR"/src/nvptx_backend.cpp "$RT_DIR"/src/dispatcher.cpp \
-        "$RT_DIR"/src/c_api.cpp 2>/dev/null | shasum -a 256 | cut -c1-16)
-  RUNTIME_LIB="$CACHE_BASE/libsl-$HASH.a"
+        "$RT_DIR"/src/c_api.cpp 2>/dev/null | sha256_fp)
+  RUNTIME_LIB="$CACHE_BASE/libsl-$HASH-$(basename "$RT_CXX").a"
   if [[ ! -f "$RUNTIME_LIB" ]]; then
     RT_TMP=$(mktemp -d)
     for tu in backends evidence execution leases metadata pipeline fp_segment nvptx_backend dispatcher c_api; do
-      "$CLANGXX_BIN" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
+      "$RT_CXX" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
         ${RT_EXTRA[@]+"${RT_EXTRA[@]}"} \
         -I"${LLVM_BIN:-/opt/homebrew/opt/llvm}/include" \
         -c "$RT_DIR/src/$tu.cpp" -o "$RT_TMP/$tu.o"
     done
     if [[ "$(uname -s)" == "Darwin" ]]; then
-      "$CLANGXX_BIN" -std=c++17 -O2 -fobjc-arc -fopenmp -I"$RT_DIR/include" \
+      "$RT_CXX" -std=c++17 -O2 -fobjc-arc -fopenmp -I"$RT_DIR/include" \
         ${RT_EXTRA[@]+"${RT_EXTRA[@]}"} \
         -c "$RT_DIR/src/metal_backend.mm" -o "$RT_TMP/metal_backend.o"
     else
-      "$CLANGXX_BIN" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
+      "$RT_CXX" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
         ${RT_EXTRA[@]+"${RT_EXTRA[@]}"} \
         -c "$RT_DIR/src/metal_backend_stub.cpp" -o "$RT_TMP/metal_backend_stub.o"
     fi
-    ar rcs "$RT_TMP/libsl.a" "$RT_TMP"/*.o
+    AR_BIN=$(command -v ar || true)
+    if [[ -z "$AR_BIN" ]]; then AR_BIN="$(dirname "$RT_CXX")/ar"; fi
+    "$AR_BIN" rcs "$RT_TMP/libsl.a" "$RT_TMP"/*.o
     mv "$RT_TMP/libsl.a" "$RUNTIME_LIB"
     rm -rf "$RT_TMP"
   fi
@@ -213,7 +260,7 @@ fi
 # 4. Compile annotated IR and link.
 LINK_FLAGS=()
 if [[ -n "$RUNTIME_LIB" ]]; then
-  LINK_FLAGS+=("$RUNTIME_LIB" -fopenmp)
+  LINK_FLAGS+=("$RUNTIME_LIB" "$RT_OMP_LINK")
   if [[ "$(uname -s)" == "Linux" ]]; then
     LINK_FLAGS+=(-ldl)
   fi

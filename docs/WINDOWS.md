@@ -5,8 +5,9 @@ the same Linux toolchain path that `scripts/verify_linux_vm.sh`
 executes successfully on macOS (Ubuntu 24.04 ARM64 VM, LLVM 18).
 **Docker + Ubuntu 24.04 (Path B) is likewise verified**, on x86_64
 (Windows PC, 2026-12-11), and needs no WSL distro install.
-Native Windows is **experimental and unverified**; its limits are
-listed honestly at the end.
+Native Windows (MSYS2/UCRT64) is **verified as of 2026-12-13**
+(Path C below, incl. the one-command `scripts/install.ps1`);
+pure MSVC/cmd.exe builds remain unsupported.
 
 ## Path A (recommended): WSL2 + Ubuntu
 
@@ -166,9 +167,30 @@ bitwise-reproducible FP kernels). Launch sequences are CUDA-graph
 captured automatically when the driver supports it
 (`SL_NVPTX_GRAPHS=0` disables).
 
-## Path C (experimental, unverified): native Windows
+## Path C: native Windows via MSYS2 (verified 2026-12-13)
 
-No native Windows build has been executed. What is known:
+One-command install (PowerShell wrapper around `scripts/install.sh`):
+
+```powershell
+# once, in an MSYS2 UCRT64 shell:
+pacman -S mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-llvm `
+          mingw-w64-ucrt-x86_64-nlohmann-json ninja cmake
+# then, from PowerShell at the repo root:
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+Verified end-to-end on this PC (MSYS2 at `%USERPROFILE%\msys64`,
+clang/LLVM 23.1.7): plugin `.dll` builds, the runtime CMake
+build + `contract_test` suites pass (6/6 CTest, executor 141
+PASS), the shim `clang++` builds `demo/automated` with leased
+execution (CF=500) and the benefit demo correctly. Known MSYS2
+quirks, all handled in-tree: MSYS2 clang ships no libomp
+headers/libs, so the plugin and the driver's cached runtime
+archive build with g++ (`-lgomp` linked) and the driver stages
+GCC's `omp.h` alone for clang source parsing; the plugin links
+the LLVM import libs directly (no host-symbol resolution).
+
+What is known:
 
 - **CMake is the only plausible route** (the Makefile and bash scripts
   require a POSIX shell; use WSL2 or MSYS2 for those). Requirements:
@@ -184,17 +206,18 @@ No native Windows build has been executed. What is known:
   build\Release\contract_test.exe --executor-tests
   ```
 
-- **Embedded metadata is unavailable on PE/COFF** by design
-  (`src/metadata.cpp` returns no records); use the JSON contract path
-  (`contract_from_llvm.json` instead of `embedded`). This is a
-  graceful degradation, not a failure.
+- **Embedded metadata on PE/COFF works** (since 2026-12-13): the
+  pass names the record section `sem_leas` on Windows triples
+  (COFF names are 8 bytes) and `src/metadata.cpp` walks the main
+  image's PE section table, so A1 automation dispatches by hash
+  natively on Windows; the JSON contract path remains available.
 - **Metal is unavailable** (stub): `--metal-tests` prints SKIP,
   `--metal` reports unavailable; CPU/near-memory paths unaffected.
-- **The LLVM pass plugin** must be built as a `.dll` with a
-  clang-cl/LLVM build matching your `opt`, and that `opt` must export
-  symbols for plugins (`LLVM_EXPORT_SYMBOLS_FOR_PLUGINS=ON` in its
-  build, or a distribution build that does). This is the most likely
-  native-Windows blocker; the WSL2 path avoids it entirely.
+- **The LLVM pass plugin** builds as a `.dll` via
+  `scripts/build_llvm_plugin.sh` under MSYS2 (g++ + LLVM import
+  libs linked directly, so no host-exported-symbols requirement).
+  A pure MSVC/clang-cl build matching a distribution `opt` remains
+  untested.
 - The atomic thread pool has an MSVC fallback (`_InterlockedAdd64`
   in `src/backends.cpp`), but other MSVC-specific issues may surface
   first. Treat native Windows as a porting task, not a verified

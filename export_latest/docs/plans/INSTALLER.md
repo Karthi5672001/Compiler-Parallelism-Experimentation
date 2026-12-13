@@ -6,8 +6,14 @@ Acceptance verified in WSL2 from a fresh prefix: shim `clang++`
 with no Semantic-Leases flags builds `demo/automated` with leased
 execution taken (CF=500 under `SL_PROFILE`, identical results),
 `-c` compile-only works, and the benefit demo links the runtime
-automatically. Windows/MSYS2 variant and prebuilt binaries remain
-future work (see Out of scope).
+automatically. **Windows/MSYS2 variant DONE 2026-12-13**:
+`scripts/install.ps1` drives the same `install.sh` under MSYS2
+(UCRT64 clang/LLVM 23.1.7); acceptance from a fresh prefix —
+plugin `.dll`, runtime archive (g++ + `-lgomp`: MSYS2 clang has
+no libomp), PE embedded-metadata readback, shim `clang++` builds
+`demo/automated` (CF=500 leased, identical) and the benefit demo
+correctly; `install.ps1` verified end-to-end. Prebuilt binaries
+remain future work (see Out of scope).
 
 Goal: **one installation command, then zero programmer work** —
 existing `make`/`cmake`/`clang++` invocations transparently build
@@ -68,9 +74,14 @@ Driver changes (prerequisite, separate commit):
   are needed — v1: treat like executables (archive is static,
   safe to link into shared libs).
 
-Windows (phase 2): same script under MSYS2 bash (shims are shell
-scripts — works for MSYS2-shell builds; native cmd.exe builds
-documented as unsupported, consistent with `docs/WINDOWS.md`).
+Windows (phase 2, DONE): same script under MSYS2 bash via
+`scripts/install.ps1` (shims are shell scripts — works for
+MSYS2-shell builds; native cmd.exe builds documented as
+unsupported, consistent with `docs/WINDOWS.md`). MSYS2 quirks
+handled in-tree: plugin `.dll` built with g++ against LLVM
+import libs, cached runtime archive built with g++ + `-lgomp`,
+GCC `omp.h` staged for clang parsing, embedded records read
+from the PE `sem_leas` section.
 
 ## Acceptance gate
 

@@ -31,10 +31,14 @@ fi
 
 case "$(uname -s)" in
   Darwin) PLUGIN_SUFFIX=dylib ;;
+  MINGW*|MSYS*|CYGWIN*) PLUGIN_SUFFIX=dll ;;
   *)      PLUGIN_SUFFIX=so ;;
 esac
 PLUGIN_OUT="${SEMANTIC_LEASES_PLUGIN:-$LLVM_DIR/IndirectUpdatePass.$PLUGIN_SUFFIX}"
 
+if [[ -n "${CXX:-}" && ! -x "$CXX" ]]; then
+  CXX=$(command -v "$CXX" || true)
+fi
 CXX_BIN="${CXX:-${CLANGXX:-}}"
 if [[ -z "${CXX_BIN:-}" || ! -x "$CXX_BIN" ]]; then
   CXX_BIN=$(command -v clang++ || true)
@@ -67,12 +71,23 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   CXXFLAGS+=(-Wl,-undefined,dynamic_lookup)
 fi
 read -r -a LLVM_CXXFLAGS <<< "$("$LLVM_CONFIG" --cxxflags)"
+# MSYS2/MinGW GCC: -isystem <ucrt include> placed before the C++
+# stdlib directory breaks libstdc++'s #include_next <stdlib.h>
+# chain (verified: fatal error). Keep -I as-is there.
+WIN_LIBC=0
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) WIN_LIBC=1 ;;
+esac
 for flag in "${LLVM_CXXFLAGS[@]}"; do
   case "$flag" in
     -I*)
       # Treat LLVM headers as system headers so -Wall -Wextra reports
       # only issues in this pass, not in LLVM's own templates.
-      CXXFLAGS+=(-isystem "${flag#-I}")
+      if [[ "$WIN_LIBC" == "1" ]]; then
+        CXXFLAGS+=("$flag")
+      else
+        CXXFLAGS+=(-isystem "${flag#-I}")
+      fi
       ;;
     *)
       CXXFLAGS+=("$flag")
@@ -80,8 +95,18 @@ for flag in "${LLVM_CXXFLAGS[@]}"; do
   esac
 done
 
+LLVM_LINK_FLAGS=()
+if [[ "$WIN_LIBC" == "1" ]]; then
+  # Windows/MSYS2: plugin DLLs cannot resolve LLVM symbols from the
+  # host opt.exe at load time; link the LLVM import libs directly.
+  read -r -a _ldflags <<< "$("$LLVM_CONFIG" --ldflags)"
+  read -r -a _libs <<< "$("$LLVM_CONFIG" --libs)"
+  LLVM_LINK_FLAGS+=("${_ldflags[@]}" "${_libs[@]}")
+fi
+
 mkdir -p "$(dirname "$PLUGIN_OUT")"
 "$CXX_BIN" "${CXXFLAGS[@]}" \
-  "$LLVM_DIR/indirect_update_pass.cpp" -o "$PLUGIN_OUT"
+  "$LLVM_DIR/indirect_update_pass.cpp" \
+  ${LLVM_LINK_FLAGS[@]+"${LLVM_LINK_FLAGS[@]}"} -o "$PLUGIN_OUT"
 
 echo "Built $PLUGIN_OUT"

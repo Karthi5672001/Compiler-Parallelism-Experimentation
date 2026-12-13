@@ -1221,6 +1221,11 @@ void embedRecord(llvm::Function &F, int regionId,
   const llvm::Triple targetTriple(F.getParent()->getTargetTriple());
   if (targetTriple.isOSDarwin()) {
     recordGlobal->setSection("__DATA,__sem_leases");
+  } else if (targetTriple.isOSWindows()) {
+    // COFF section names are 8 bytes: name it exactly "sem_leas"
+    // (the runtime's PE section walk matches that). Previously
+    // "sem_leases" relied on linker truncation to the same name.
+    recordGlobal->setSection("sem_leas");
   } else {
     recordGlobal->setSection("sem_leases");
   }

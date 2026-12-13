@@ -7,6 +7,8 @@
 // into a versioned metadata section:
 //   Mach-O: __DATA,__sem_leases
 //   ELF:    sem_leases
+//   PE/COFF: sem_leas (COFF section names are 8 bytes; the pass
+//            names the section exactly that on Windows triples)
 //
 // Unsupported systems ignore the section and execute the
 // conventional path; a missing section, unknown magic or unknown
@@ -19,6 +21,9 @@
 #if defined(__APPLE__)
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #endif
 
 namespace {
@@ -52,10 +57,36 @@ std::vector<std::string> read_embedded_requirements_records() {
         size = static_cast<unsigned long>(
             __stop_sem_leases - __start_sem_leases);
     }
+#elif defined(_WIN32)
+    // PE/COFF has no __start_/__stop_ section symbols; walk the
+    // main image's section table (the runtime is statically linked
+    // into the executable carrying the records) for "sem_leas".
+    const auto* base = reinterpret_cast<const unsigned char*>(
+        GetModuleHandleW(nullptr));
+    if (base != nullptr) {
+        const auto* dos =
+            reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+                base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+                for (WORD i = 0; i < nt->FileHeader.NumberOfSections;
+                     ++i, ++sec) {
+                    if (std::memcmp(sec->Name, "sem_leas", 8) == 0) {
+                        data = base + sec->VirtualAddress;
+                        size = sec->Misc.VirtualSize != 0
+                                   ? sec->Misc.VirtualSize
+                                   : sec->SizeOfRawData;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 #else
-    // PE/COFF and other object formats have no start/stop section
-    // symbols. Embedded metadata is unavailable there and the
-    // conventional (non-lease) path runs.
+    // Other object formats: no section walk available; embedded
+    // metadata is unavailable and the conventional path runs.
 #endif
 
     if (data == nullptr || size == 0) {

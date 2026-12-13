@@ -62,7 +62,8 @@ built `contract_test`:
   NVPTX mode in the C ABI yet; use the hardware suite instead:
   `./semantic-leases-v5_16/contract_test 1000000 mixed contract_from_llvm.json --nvptx-force`
   after `make -C semantic-leases-v5_16`.
-- Native Windows: the MSYS2/MinGW build in
-  `C:\Users\Karthi\sl-build-win` runs the same test suites; the
-  driver script itself needs a POSIX shell + Clang (MSYS2 bash
-  with UCRT64 clang works).
+- Native Windows: MSYS2/UCRT64 works end-to-end — run
+  `scripts\install.ps1` from PowerShell, then build this demo
+  with the plain shim `clang++` (same flags as above, contract
+  emitted automatically). Verified 2026-12-13 (correct results;
+  see `docs/WINDOWS.md` Path C).

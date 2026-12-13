@@ -16,6 +16,7 @@
 #include "test_contract.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +30,26 @@ int failures = 0;
 void check(bool condition, const std::string& label) {
     std::cout << (condition ? "PASS: " : "FAIL: ") << label << "\n";
     if (!condition) ++failures;
+}
+
+// Portable environment mutation for tests: POSIX setenv/unsetenv
+// are undeclared under MinGW; _putenv_s is the CRT equivalent and
+// getenv observes it in-process. Empty value disables the
+// dispatch kill switch (dispatcher.cpp checks v[0] != '\0').
+void test_setenv(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    ::setenv(name, value, 1);
+#endif
+}
+
+void test_unsetenv(const char* name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    ::unsetenv(name);
+#endif
 }
 
 struct Fixture {
@@ -1547,7 +1568,7 @@ void test_dispatcher() {
               "dispatcher int OOB falls back with output untouched");
     }
     {   // Kill switch: fallback loop produces the oracle result.
-        ::setenv("SEMANTIC_LEASES_DISABLE", "1", 1);
+        test_setenv("SEMANTIC_LEASES_DISABLE", "1");
         std::uint64_t out[6];
         std::memcpy(out, initial, sizeof(out));
         DispatchTestCtx ctx;
@@ -1555,7 +1576,7 @@ void test_dispatcher() {
         const DispatchFallback fb{&dispatch_fallback_int, &ctx};
         const bool ok = sl_dispatch_region_int(path.c_str(), 0, index, n,
                                                out, cap, w, &fb);
-        ::unsetenv("SEMANTIC_LEASES_DISABLE");
+        test_unsetenv("SEMANTIC_LEASES_DISABLE");
         check(!ok && ctx.called &&
                   std::memcmp(out, oracle, sizeof(out)) == 0,
               "dispatcher int disabled-env runs fallback loop");
