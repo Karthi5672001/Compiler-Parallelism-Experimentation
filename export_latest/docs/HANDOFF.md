@@ -642,6 +642,14 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   Gate verdict: met at gate workload on x86_64 (total below
   plain sequential), missed at benefit-demo scale — documented
   in PERFORMANCE_ANALYSIS §4 / FULL_COMPILER_PLAN P4.
+- Automation A0 dispatcher (2026-12-13): `src/dispatcher.cpp`
+  (`sl_dispatch_region_int/fp`): internal-copy execution with
+  commit-only-on-success, fallback-on-any-failure (incl.
+  `SEMANTIC_LEASES_DISABLE=1`), embedded-SEML loading when the
+  contract path is null. Stage-6 `test_dispatcher` covers int/FP
+  commit, OOB fallback untouched, disable-env fallback loop —
+  gate green (205 PASS) in WSL2. A1 outlining transform designed
+  in `docs/plans/AUTOMATION.md`, not yet implemented.
 - PIC deposition simulation (`demo/pic_sim/`, 2026-12-13):
   particle-in-cell charge deposition (`rho[idx[p]] += w[p]`,
   int64 fixed-point + float variants) with tunable conflict

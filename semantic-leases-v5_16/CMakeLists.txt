@@ -106,6 +106,7 @@ set(SL_RUNTIME_SOURCES
   src/fuzz.cpp
   src/numerical.cpp
   src/formal_model.cpp
+  src/dispatcher.cpp
   src/c_api.cpp
 )
 

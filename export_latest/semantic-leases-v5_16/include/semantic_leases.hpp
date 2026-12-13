@@ -1058,6 +1058,28 @@ bool execute_region_fp(const SemanticRequirements& req,
                        const std::vector<float>* deltas = nullptr);
 std::string fp_mode_summary_of(const FpSegmentPlan& plan);
 
+// Automation A0 dispatcher (src/dispatcher.cpp): leased execution
+// with conventional fallback. The caller's output buffer holds
+// initial values; execution happens on an internal copy and is
+// committed back only on success -- any failure (missing/malformed
+// contract, out-of-bounds indices, rejected region, preflight
+// failure, SEMANTIC_LEASES_DISABLE=1) runs the fallback on the
+// caller's buffers instead and returns false. contract_path may be
+// nullptr to load regions from embedded SEML records.
+struct DispatchFallback {
+    void (*fn)(void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+bool sl_dispatch_region_int(const char* contract_path, int region,
+                            const int* index, std::size_t n,
+                            std::uint64_t* output, std::size_t capacity,
+                            const std::uint64_t* delta_array,
+                            const DispatchFallback* fallback);
+bool sl_dispatch_region_fp(const char* contract_path, int region,
+                           const int* index, std::size_t n, float* output,
+                           std::size_t capacity, const float* delta_array,
+                           const DispatchFallback* fallback);
+
 // Plan D Phase 3: deep re-derivation of a certified plan against
 // a certificate's FP fields (independent recomputation).
 bool validate_fp_certification(const Certificate& cert,

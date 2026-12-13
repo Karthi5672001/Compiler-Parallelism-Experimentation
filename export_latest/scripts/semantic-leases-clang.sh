@@ -171,12 +171,12 @@ if [[ "$LINK_RUNTIME" == "1" ]]; then
         "$RT_DIR"/src/evidence.cpp "$RT_DIR"/src/execution.cpp \
         "$RT_DIR"/src/leases.cpp "$RT_DIR"/src/metadata.cpp \
         "$RT_DIR"/src/pipeline.cpp "$RT_DIR"/src/fp_segment.cpp \
-        "$RT_DIR"/src/nvptx_backend.cpp \
+        "$RT_DIR"/src/nvptx_backend.cpp "$RT_DIR"/src/dispatcher.cpp \
         "$RT_DIR"/src/c_api.cpp 2>/dev/null | shasum -a 256 | cut -c1-16)
   RUNTIME_LIB="$CACHE_BASE/libsl-$HASH.a"
   if [[ ! -f "$RUNTIME_LIB" ]]; then
     RT_TMP=$(mktemp -d)
-    for tu in backends evidence execution leases metadata pipeline fp_segment nvptx_backend c_api; do
+    for tu in backends evidence execution leases metadata pipeline fp_segment nvptx_backend dispatcher c_api; do
       "$CLANGXX_BIN" -std=c++17 -O2 -fopenmp -I"$RT_DIR/include" \
         ${RT_EXTRA[@]+"${RT_EXTRA[@]}"} \
         -I"${LLVM_BIN:-/opt/homebrew/opt/llvm}/include" \

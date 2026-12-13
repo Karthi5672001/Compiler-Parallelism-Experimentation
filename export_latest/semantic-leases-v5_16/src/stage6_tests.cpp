@@ -16,6 +16,9 @@
 #include "test_contract.hpp"
 
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 
 namespace {
 
@@ -1436,6 +1439,131 @@ void test_fp_contract_e2e() {
 // Plan B completion: window-boundary correctness. Width 64 with
 // window 100 (not a multiple): levels are global, windows are
 // sequential barriers; evidence must still prove + validate.
+
+// Automation A0 dispatcher: leased success commits without the
+// fallback; every failure path runs the fallback on untouched
+// caller buffers (internal-copy commit discipline).
+struct DispatchTestCtx {
+    const int* index = nullptr;
+    std::size_t n = 0;
+    std::uint64_t* out = nullptr;
+    const std::uint64_t* w = nullptr;
+    float* out_f = nullptr;
+    const float* w_f = nullptr;
+    bool called = false;
+    bool run_loop = true;
+};
+
+void dispatch_fallback_int(void* p) {
+    auto* c = static_cast<DispatchTestCtx*>(p);
+    c->called = true;
+    if (!c->run_loop) return;
+    for (std::size_t i = 0; i < c->n; ++i) c->out[c->index[i]] += c->w[i];
+}
+
+void dispatch_fallback_fp(void* p) {
+    auto* c = static_cast<DispatchTestCtx*>(p);
+    c->called = true;
+    if (!c->run_loop) return;
+    for (std::size_t i = 0; i < c->n; ++i) c->out_f[c->index[i]] += c->w_f[i];
+}
+
+std::string write_dispatch_contract(const json& doc) {
+    const auto path =
+        std::filesystem::temp_directory_path() / "sl_dispatch_test.json";
+    std::ofstream(path) << doc.dump();
+    return path.string();
+}
+
+void test_dispatcher() {
+    const int index[] = {2, 0, 2, 5, 1, 2};
+    const std::uint64_t w[] = {10, 20, 30, 40, 50, 60};
+    const std::size_t n = 6, cap = 6;
+    const std::uint64_t initial[] = {100, 200, 300, 400, 500, 600};
+    std::uint64_t oracle[6];
+    std::memcpy(oracle, initial, sizeof(oracle));
+    for (std::size_t i = 0; i < n; ++i) oracle[index[i]] += w[i];
+
+    json doc = make_entry(1, "8899aabbccddeeff");
+    doc["requirements"]["dependence"]["delta"] = {{"kind", "array"}};
+    doc["evidence"]["window_size"] = 64;
+    const std::string path = write_dispatch_contract(doc);
+
+    {   // Leased success: commits, fallback never runs.
+        std::uint64_t out[6];
+        std::memcpy(out, initial, sizeof(out));
+        DispatchTestCtx ctx;
+        ctx.index = index; ctx.n = n; ctx.out = out; ctx.w = w;
+        const DispatchFallback fb{&dispatch_fallback_int, &ctx};
+        const bool ok = sl_dispatch_region_int(path.c_str(), 0, index, n,
+                                               out, cap, w, &fb);
+        check(ok && !ctx.called &&
+                  std::memcmp(out, oracle, sizeof(out)) == 0,
+              "dispatcher int commits leased result without fallback");
+    }
+    {   // Out-of-bounds index: no commit, fallback runs (flag only;
+        // the real fallback loop would itself be UB on OOB data).
+        const int bad_index[] = {2, 9, 2, 5, 1, 2};
+        std::uint64_t out[6];
+        std::memcpy(out, initial, sizeof(out));
+        DispatchTestCtx ctx;
+        ctx.index = bad_index; ctx.n = n; ctx.out = out; ctx.w = w;
+        ctx.run_loop = false;
+        const DispatchFallback fb{&dispatch_fallback_int, &ctx};
+        const bool ok = sl_dispatch_region_int(path.c_str(), 0, bad_index, n,
+                                               out, cap, w, &fb);
+        check(!ok && ctx.called &&
+                  std::memcmp(out, initial, sizeof(out)) == 0,
+              "dispatcher int OOB falls back with output untouched");
+    }
+    {   // Kill switch: fallback loop produces the oracle result.
+        ::setenv("SEMANTIC_LEASES_DISABLE", "1", 1);
+        std::uint64_t out[6];
+        std::memcpy(out, initial, sizeof(out));
+        DispatchTestCtx ctx;
+        ctx.index = index; ctx.n = n; ctx.out = out; ctx.w = w;
+        const DispatchFallback fb{&dispatch_fallback_int, &ctx};
+        const bool ok = sl_dispatch_region_int(path.c_str(), 0, index, n,
+                                               out, cap, w, &fb);
+        ::unsetenv("SEMANTIC_LEASES_DISABLE");
+        check(!ok && ctx.called &&
+                  std::memcmp(out, oracle, sizeof(out)) == 0,
+              "dispatcher int disabled-env runs fallback loop");
+    }
+
+    // FP relaxed contract via the certified-plan executor.
+    json fdoc = make_entry(1, "8899aabbccddeeff");
+    fdoc["requirements"]["dependence"]["semantics"] =
+        "floating_point_relaxed";
+    fdoc["requirements"]["dependence"]["value_width_bits"] = 32;
+    fdoc["requirements"]["dependence"]["delta"] = {{"kind", "array"}};
+    fdoc["requirements"]["numerical"]["mode"] = "relaxed";
+    fdoc["evidence"]["window_size"] = 64;
+    const std::string fpath = write_dispatch_contract(fdoc);
+    const float wf[] = {1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f};
+    const float finitial[] = {10.f, 20.f, 30.f, 40.f, 50.f, 60.f};
+    float foracle[6];
+    std::memcpy(foracle, finitial, sizeof(foracle));
+    for (std::size_t i = 0; i < n; ++i) foracle[index[i]] += wf[i];
+    {
+        float out[6];
+        std::memcpy(out, finitial, sizeof(out));
+        DispatchTestCtx ctx;
+        ctx.index = index; ctx.n = n; ctx.out_f = out; ctx.w_f = wf;
+        const DispatchFallback fb{&dispatch_fallback_fp, &ctx};
+        const bool ok = sl_dispatch_region_fp(fpath.c_str(), 0, index, n,
+                                              out, cap, wf, &fb);
+        bool close = true;
+        for (int i = 0; i < 6; ++i) {
+            const double tol =
+                1e-3 * std::max(1.0, static_cast<double>(std::fabs(foracle[i])));
+            close = close && std::fabs(out[i] - foracle[i]) <= tol;
+        }
+        check(ok && !ctx.called && close,
+              "dispatcher fp commits certified result without fallback");
+    }
+}
+
 void test_wavefront_boundary() {
     SemanticRequirements req = parse_requirements(
         make_entry(1, "8899aabbccddeeff"));
@@ -1594,6 +1722,7 @@ int run_stage6_tests() {
     test_wavefront_boundary();
     test_density_main_executor();
     test_cert_mutation_fuzz();
+    test_dispatcher();
 
     if (failures == 0) {
         std::cout << "ALL STAGE 6 EXECUTOR TESTS PASSED\n";
