@@ -46,7 +46,10 @@ class SemanticLeases < Formula
     libexec.install "scripts"
     libexec.install "semantic-leases-v5_16"
     libexec.install "llvm"
-    include.install "semantic-leases-v5_16/include" => "semantic-leases"
+    # Source the headers from the libexec copy: libexec.install
+    # above consumes the build-tree directory on current Homebrew
+    # (ENOENT at dir_chdir0 when installing from it afterwards).
+    include.install libexec/"semantic-leases-v5_16/include" => "semantic-leases"
     bin.install_symlink libexec/"scripts/semantic-leases-clang.sh" => "semantic-leases-clang"
   end
 
