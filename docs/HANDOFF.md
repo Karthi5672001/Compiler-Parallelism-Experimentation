@@ -848,7 +848,7 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   `omp_parallel_for` green, indirect parity unchanged 100%).
 - FP error-budget carry-over (stream budget, 2026-12-13):
   opt-in `fp_error_stream_budget` contract flag (parsed from
-  dependence JSON). SEG-CERT planner carries unused tolerance
+  `requirements.numerical`, like the tolerances). SEG-CERT planner carries unused tolerance
   as PER-DESTINATION credit (`std::vector<double>` invariant:
   bound(dest) <= allowed(dest) + credit_in(dest), credit never
   crosses destinations, so cumulative per-element bounds stay
@@ -865,6 +865,14 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   0 violations vs double-double oracle (WSL2). Not yet wired
   into the C-API `SlContext` (planner/executor/dispatcher APIs
   only); PIC `--freeze` streams are the natural next consumer.
+  End-to-end wiring done same day: PIC `--stream-budget`
+  (credit threaded across steps, `stream_credit_sum` reported;
+  positive-weight deposition banks credit but Partial4 already
+  certifies, and pool activation bypasses the F2 plan cache so
+  freeze+reuse runs slower — measured, documented) and additive
+  C-API `sl_run_fp_workload_ex/_inplace` (dispatcher-pattern
+  relaxed post-load, contract tolerances with 1e-4/4ulp
+  defaults, persistent per-context credit; stage-6 test green).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

@@ -13,6 +13,7 @@
 // it deliberately reports Pending from submit().
 
 #include "semantic_leases.hpp"
+#include "semantic_leases_c.h"
 #include "test_contract.hpp"
 
 #include <cstdio>
@@ -1934,6 +1935,78 @@ void test_fp_stream_budget() {
           "flag off: credits ignored, legacy plan preserved");
 }
 
+// FP C ABI: sl_run_fp_workload_ex/inplace execute the certified
+// FP path on CPU, honour caller initial values (inplace), bank
+// stream-budget credit in the context across calls, and fail
+// closed on null deltas / bad accelerator.
+void test_fp_c_api() {
+    namespace fs = std::filesystem;
+    const fs::path path =
+        fs::temp_directory_path() / "sl_fp_capi_contract.json";
+    {
+        json entry = make_entry(1, "8899aabbccddeeff");
+        json& num = entry["requirements"]["numerical"];
+        num["error_tolerance_rel"] = 1e-4;
+        num["error_tolerance_abs_ulps"] = 4.0;
+        num["fp_error_stream_budget"] = true;
+        entry["requirements"]["dependence"]["delta"] = {{"kind", "array"}};
+        std::ofstream out(path);
+        out << entry.dump();
+    }
+    SlContext* ctx = sl_create_context(path.string().c_str());
+    check(ctx != nullptr,
+          std::string("FP C API context loads stream-budget contract (") +
+              (ctx ? "" : sl_last_error()) + ")");
+    if (!ctx) return;
+
+    const std::size_t n = 512;
+    std::vector<int> index(n);
+    std::vector<float> deltas(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        index[i] = static_cast<int>((i * 7) % 64);
+        deltas[i] = 0.25f * static_cast<float>(1 + (i % 5));
+    }
+    std::vector<double> oracle(64, 0.0);
+    for (std::size_t i = 0; i < n; ++i)
+        oracle[static_cast<std::size_t>(index[i])] += deltas[i];
+
+    std::vector<float> output(64, 123.0f);  // _ex must zero first
+    int rc = sl_run_fp_workload_ex(ctx, index.data(), n, deltas.data(),
+                                   output.data(), output.size(), 0);
+    bool ok = (rc == 0);
+    double max_err = 0.0;
+    for (std::size_t d = 0; d < 64; ++d)
+        max_err = std::max(
+            max_err, std::fabs(static_cast<double>(output[d]) - oracle[d]));
+    check(ok && max_err < 1e-3,
+          "FP C API _ex matches double oracle (zero-init) rc=" +
+              std::to_string(rc) + " max_err=" + std::to_string(max_err) +
+              " err=" + (rc == 0 ? std::string{} : sl_last_error()));
+
+    // Inplace second call accumulates onto caller values (and
+    // spends/banks context credit across calls).
+    rc = sl_run_fp_workload_inplace(ctx, index.data(), n, deltas.data(),
+                                    output.data(), output.size(), 0);
+    max_err = 0.0;
+    for (std::size_t d = 0; d < 64; ++d)
+        max_err = std::max(
+            max_err,
+            std::fabs(static_cast<double>(output[d]) - 2.0 * oracle[d]));
+    check(rc == 0 && max_err < 1e-3,
+          "FP C API _inplace accumulates across calls");
+
+    check(sl_run_fp_workload_ex(ctx, index.data(), n, nullptr,
+                                output.data(), output.size(), 0) == -1,
+          "FP C API rejects null deltas");
+    check(sl_run_fp_workload_ex(ctx, index.data(), n, deltas.data(),
+                                output.data(), output.size(), 99) == -1,
+          "FP C API rejects bad accelerator mode");
+
+    sl_destroy_context(ctx);
+    std::error_code ec;
+    fs::remove(path, ec);
+}
+
 int run_stage6_tests() {
     std::cout << "Stage 6 executor tests (V6.0)\n";
     test_cpu_backend_preserves_behaviour();
@@ -1964,6 +2037,7 @@ int run_stage6_tests() {
     test_dispatcher();
     test_ranked_row_stride();
     test_fp_stream_budget();
+    test_fp_c_api();
 
     if (failures == 0) {
         std::cout << "ALL STAGE 6 EXECUTOR TESTS PASSED\n";

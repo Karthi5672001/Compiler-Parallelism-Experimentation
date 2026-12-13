@@ -20,6 +20,10 @@ struct SlContext {
     SemanticRequirements req;
     CostModel model;
     NearMemoryStats last_stats;
+    // FP stream-budget credit (per destination), persistent
+    // across sl_run_fp_workload_* calls; resized (zero-filled)
+    // by execute_region_fp when the destination count changes.
+    std::vector<double> fp_credits;
 };
 
 namespace {
@@ -153,7 +157,113 @@ int run_workload_impl(SlContext* ctx, const int* index, size_t n,
     }
 }
 
+int run_fp_workload_impl(SlContext* ctx, const int* index, size_t n,
+                         const float* deltas, float* output,
+                         size_t output_capacity, int accelerator,
+                         bool zero_init) {
+    if (!ctx || !index || !deltas || !output) {
+        return set_error("sl_run_fp_workload: null argument");
+    }
+    if (n == 0) {
+        sl_error_storage.clear();
+        return 0;
+    }
+    try {
+        long long max_dest = -1;
+        for (size_t i = 0; i < n; ++i) {
+            const int dest = index[i];
+            if (dest < 0) {
+                return set_error("sl_run_fp_workload: negative index");
+            }
+            max_dest = std::max(max_dest, static_cast<long long>(dest));
+        }
+        const std::size_t needed =
+            static_cast<std::size_t>(max_dest + 1);
+        if (needed > output_capacity) {
+            return set_error("sl_run_fp_workload: output buffer too small");
+        }
+        if (zero_init) {
+            std::memset(output, 0, needed * sizeof(float));
+        }
+        // Executor core takes vectors (dispatcher precedent): copy
+        // the needed prefix + index/deltas, commit back only on
+        // success, so failures leave the caller buffer untouched
+        // (beyond the _ex zeroing above).
+        std::vector<int> idx(index, index + n);
+        std::vector<float> delta_vec(deltas, deltas + n);
+        std::vector<float> work(output, output + needed);
+        Data dummy(needed, 0);
+        const ObjectGenerations generations{1, 1};
+        // Dispatcher pattern: FP execution needs relaxed
+        // semantics post-load (JSON parser forbids relaxed+strict
+        // in one document); absent tolerances default to the
+        // dispatcher's 1e-4 / 4 ulps so the certified path runs.
+        SemanticRequirements req = ctx->req;
+        req.reduction_semantics =
+            SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+        req.numerical_mode = "relaxed";
+        if (req.fp_error_tolerance_rel == 0.0 &&
+            req.fp_error_tolerance_abs_ulps == 0.0) {
+            req.fp_error_tolerance_rel = 1e-4;
+            req.fp_error_tolerance_abs_ulps = 4.0;
+        }
+        V5RunResult pipeline = run_v5_pipeline(
+            req, idx.data(), idx.size(), dummy.data(), dummy.size(),
+            generations, ctx->model);
+        if (pipeline.rejected_region) {
+            sl_error_storage = "region rejected by contract evidence";
+            return -2;
+        }
+        std::unique_ptr<FloatExecutionBackend> backend;
+        std::string why;
+        if (accelerator == 0) {
+            backend = make_cpu_fp_backend();
+        } else if (accelerator == 1 || accelerator == 2) {
+            backend = make_metal_fp_backend(why);
+        } else if (accelerator == 3 || accelerator == 4) {
+            backend = make_nvptx_fp_backend(why);
+        } else {
+            return set_error("sl_run_fp_workload: bad accelerator mode");
+        }
+        if (!backend) {
+            return set_error(std::string("FP backend unavailable: ") +
+                             (why.empty() ? "unknown" : why));
+        }
+        LeaseManager leases;
+        bool started = false;
+        const bool ok = execute_region_fp(
+            req, idx, work, pipeline.certs, pipeline.schedules, leases,
+            generations, started, backend.get(), true, &delta_vec,
+            &ctx->fp_credits);
+        if (!ok || !started) {
+            return set_error(
+                "FP certified execution failed preflight/backend check");
+        }
+        std::memcpy(output, work.data(), needed * sizeof(float));
+        sl_error_storage.clear();
+        return 0;
+    } catch (const std::exception& e) {
+        return set_error(e.what());
+    }
+}
+
 }  // namespace
+
+int sl_run_fp_workload_ex(SlContext* ctx, const int* index, size_t n,
+                          const float* deltas, float* output,
+                          size_t output_capacity, int accelerator) {
+    return run_fp_workload_impl(ctx, index, n, deltas, output,
+                                output_capacity, accelerator,
+                                /*zero_init=*/true);
+}
+
+int sl_run_fp_workload_inplace(SlContext* ctx, const int* index, size_t n,
+                               const float* deltas, float* output,
+                               size_t output_capacity, int accelerator) {
+    return run_fp_workload_impl(ctx, index, n, deltas, output,
+                                output_capacity, accelerator,
+                                /*zero_init=*/false);
+}
 
 int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
                        uint64_t* output, size_t output_capacity,

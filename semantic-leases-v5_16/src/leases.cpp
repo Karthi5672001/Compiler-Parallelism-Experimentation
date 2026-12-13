@@ -535,10 +535,14 @@ SemanticRequirements parse_requirements(const json& data) {
                     " must be finite and >= 0");
         };
         read_tol("error_tolerance_rel", req.fp_error_tolerance_rel);
-        if (dependence.contains("fp_error_stream_budget")) {
+        // Stream-budget flag lives with the tolerances in
+        // `numerical` (dependence accepted as fallback).
+        if (numerical.contains("fp_error_stream_budget"))
+            req.fp_error_stream_budget =
+                numerical.at("fp_error_stream_budget").get<bool>();
+        else if (dependence.contains("fp_error_stream_budget"))
             req.fp_error_stream_budget =
                 dependence.at("fp_error_stream_budget").get<bool>();
-        }
         read_tol("error_tolerance_abs_ulps",
                  req.fp_error_tolerance_abs_ulps);
         if (numerical.contains("deterministic_cross_device"))

@@ -118,6 +118,7 @@ struct Config {
     bool fp_weights = false;
     bool freeze = false;         // repeated identical kernel (index + zeroed rho)
     bool reuse = false;          // F3: pipeline RegionCache + persistent leases (implies freeze)
+    bool stream_budget = false;  // FP leased: carry unused error tolerance as per-destination credit across steps
     int scheme = 1;              // 1 = point deposit, 4 = CIC bilinear
     std::uint64_t seed = 42;
 };
@@ -489,6 +490,7 @@ static Result run_leased_fp(Sim& sim, const char* contract_path,
     }
     req.fp_error_tolerance_rel = 1e-4;
     req.fp_error_tolerance_abs_ulps = 4.0;
+    req.fp_error_stream_budget = sim.cfg.stream_budget;
     const ObjectGenerations gens{1, 1};
     const CostModel model;
     auto backend = make_cpu_fp_backend();
@@ -501,6 +503,12 @@ static Result run_leased_fp(Sim& sim, const char* contract_path,
     RegionCache cache;
     LeaseManager persistent;
     bool have_persistent = false;
+    // Stream-budget credit (per destination), threaded across
+    // steps through execute_region_fp. With --freeze the same
+    // segments replay every step; the arithmetic invariant
+    // sum(bounds) <= sum(allowed) + credit_0 holds per
+    // destination across steps regardless.
+    std::vector<double> fp_credits(static_cast<std::size_t>(sim.cells), 0.0);
     auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < sim.cfg.steps; ++s) {
         sim.step_no_ = s;
@@ -538,7 +546,8 @@ static Result run_leased_fp(Sim& sim, const char* contract_path,
         const bool ok = execute_region_fp(
             req, sim.idx, rho, pipe.certs, pipe.schedules,
             sim.cfg.reuse ? persistent : pipe.leases, gens, started,
-            backend.get(), !sim.cfg.reuse, &sim.w_fp);
+            backend.get(), !sim.cfg.reuse, &sim.w_fp,
+            sim.cfg.stream_budget ? &fp_credits : nullptr);
         if (!ok || !started) {
             fail_why = "certified FP execution failed preflight";
             return r;
@@ -550,6 +559,13 @@ static Result run_leased_fp(Sim& sim, const char* contract_path,
                   "windows CF=%lld Atomic=%lld NearMem=%lld Seq=%lld", cf, at,
                   nm, sq);
     r.note = buf;
+    if (sim.cfg.stream_budget) {
+        double sum = 0.0;
+        for (double c : fp_credits) sum += c;
+        char b2[96];
+        std::snprintf(b2, sizeof(b2), " stream_credit_sum=%.6g", sum);
+        r.note += b2;
+    }
     return r;
 }
 
@@ -571,11 +587,12 @@ int main(int argc, char** argv) {
         else if (a == "--scheme") { const std::string sv = val("--scheme"); cfg.scheme = (sv == "cic4") ? 4 : 1; }
         else if (a == "--freeze") cfg.freeze = true;
         else if (a == "--reuse") cfg.reuse = true;
+        else if (a == "--stream-budget") cfg.stream_budget = true;
         else if (a == "--mode") mode = val("--mode");
         else if (a == "--help") {
             std::printf("usage: pic_sim <contract.json> [--grid N] [--lambda f] "
                         "[--cluster f] [--steps N] [--weights int|double] "
-                        "[--scheme cic1|cic4] [--freeze] [--reuse] [--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
+                        "[--scheme cic1|cic4] [--freeze] [--reuse] [--stream-budget] [--mode seq|atomic|priv|leased|leased-nvptx|all]\n");
             return 0;
         }
     }
