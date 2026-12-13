@@ -2386,7 +2386,8 @@ RankedVerdict detectRankedChain(llvm::Value *storePtr, llvm::Loop *inner,
                                 llvm::Loop *outer,
                                 llvm::ScalarEvolution &SE,
                                 llvm::LoadInst *&loadOut,
-                                long long &strideOut) {
+                                long long &strideOut,
+                                llvm::Type *storeElemTy) {
   std::vector<llvm::GetElementPtrInst *> levels;
   llvm::Value *cur = stripCasts(storePtr);
   while (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(cur)) {
@@ -2429,6 +2430,18 @@ RankedVerdict detectRankedChain(llvm::Value *storePtr, llvm::Loop *inner,
     }
   }
   if (!rowOk) return RankedNotApplicable;
+  {
+    // Convert the raw multiplier (row-GEP element units; LLVM 23
+    // strength-reduces to byte GEPs) into output-element units.
+    const llvm::DataLayout &DL = inner->getHeader()->getModule()->getDataLayout();
+    const std::uint64_t rowBytes = static_cast<std::uint64_t>(stride) *
+        DL.getTypeStoreSize(rowGep->getSourceElementType());
+    const std::uint64_t outBytes = DL.getTypeStoreSize(storeElemTy);
+    if (outBytes == 0 || rowBytes % outBytes != 0)
+      return RankedNotApplicable;
+    stride = static_cast<long long>(rowBytes / outBytes);
+    if (stride <= 0) return RankedNotApplicable;
+  }
   auto *loadGep = llvm::dyn_cast<llvm::GetElementPtrInst>(
       stripCasts(load->getPointerOperand()));
   if (!loadGep || loadGep->getNumOperands() < 2) return RankedRefused;
@@ -2645,7 +2658,8 @@ void collectFunctionRegions(llvm::Function &F,
                               rowStrideElems);
         if (ranked == RankedNotApplicable) {
           ranked = detectRankedChain(storePtr, loop, outerLoop, SE,
-                                     indexLoad, rowStrideElems);
+                                     indexLoad, rowStrideElems,
+                                     storeVal->getType());
           rankedChain = ranked == RankedOK;
         }
       }

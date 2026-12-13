@@ -1081,6 +1081,10 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   loops via logical trip = SE trip x step) - parity script
   ranked_* exclusion removed, indirect parity 96% with
   ranked counted (WSL2/LLVM18; LLVM23 compile-verified).
+  macOS CI initially failed the scalar-O2 gate: LLVM 23 uses
+  byte-sized GEPs, so chain stride is now converted through
+  GEP element sizes to output-element units (MSYS2-verified
+  row_stride=64 trip=64).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
