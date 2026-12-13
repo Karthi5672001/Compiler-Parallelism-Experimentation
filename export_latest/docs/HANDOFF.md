@@ -898,6 +898,29 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   `wavefront`, numerical tolerance keys) with shape checks;
   contract-shape gate green incl. ranked emission (the gate
   was failing on `memory_classes` before this fix).
+- Cubin via ptxas (2026-12-13): `nvptx_load_module` centralises
+  module loading for all NVPTX kernels — PTX JIT by default;
+  when `SL_PTXAS` names a ptxas binary it first assembles a
+  device-arch cubin (retargeting `.target` and bumping
+  `.version` to 8.8 for sm_100+) and loads via
+  `cuModuleLoadData`, falling back to PTX JIT on any failure
+  (`SL_NVPTX_DEBUG=1` logs the path taken). Verified on RTX
+  5090: all 25 suite module loads via cubin (sm_120), bad-path
+  fallback green; WSL interop invocation of the Windows
+  ptxas.exe works with plain /tmp paths.
+- TMA data path proven (2026-12-13): `sl_tma_tile_copy` probe
+  kernel copies a 4x1024 UINT64 tensor global->shared->global
+  via cp.async.bulk.tensor + mbarrier, oracle-verified in the
+  NVPTX suite (`nvptx_tma_tile_copy_probe`, skip-prefixed when
+  unavailable). Findings: box inner dim 1024 rejected by
+  encode (256 works); ISA >= 8.6 required; sm_90a PTX cannot
+  JIT to sm_120 (retarget sm_120a); tensormaps passed as kernel
+  parameters fault with an illegal instruction on driver
+  621.40 — tensormaps staged in global memory work. Production
+  staged-backend wiring still needs a shape-bearing request
+  (staged requests are flat spans; TMA needs tensor geometry
+  + item partitioning by tile), so the data path is proven
+  capability surface, not yet a backend mode.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

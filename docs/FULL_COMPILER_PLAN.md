@@ -237,17 +237,25 @@ Tasks:
   (grid from the known trip count, cloned body under a bounds
   if); `gpu_lowering_check.sh` proof 3 verifies the emitted
   launch outlines and lowers to a PTX `.entry`. Cubin
-  production (`gpu-module-to-binary` via ptxas) remains future
-  work; the executor's embedded-PTX backend remains the
-  execution path.
+  production for the executor backend **DONE 2026-12-13**:
+  `nvptx_load_module` assembles device-arch cubins via ptxas
+  when `SL_PTXAS` is set (PTX JIT fallback otherwise; verified
+  on RTX 5090 in both modes). MLIR `gpu-module-to-binary`
+  cubin emission remains future work.
 - TMA bulk-tensor copies: only if a 2-D workload shows the managed
   path is the bottleneck (encode verified, copy deferred).
   **Probed 2026-12-13:** `cuTensorMapEncodeTiled` resolves on
   this driver (621.40) and a 2-D UINT64 tensormap encodes
-  successfully (NVPTX suite check `tma=yes`); the data path
-  still stages through global scratch with async copies, so
-  TMA remains capability surface pending a shared-memory
-  staged kernel family (recorded, not faked).
+  successfully (NVPTX suite check `tma=yes`).
+  **Data path DONE 2026-12-13 (probe-proven):**
+  `sl_tma_tile_copy` copies global->shared->global via
+  cp.async.bulk.tensor + mbarrier, oracle-verified
+  (`nvptx_tma_tile_copy_probe`). Findings: tensormaps must be
+  staged in global memory on this driver (parameter-carried
+  tensormaps fault illegal-instruction); box inner dim <= 256;
+  ISA >= 8.6; sm_90a PTX retargeted to sm_120a on CC >= 10.
+  Wiring into the staged backend awaits a shape-bearing
+  request (staged requests are flat spans).
 - Gate: `nvptx_tests` green in Docker + WSL2 + native Windows;
   no determinism claim without memcmp numbers in HANDOFF.
 

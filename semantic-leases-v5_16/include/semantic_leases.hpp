@@ -1276,6 +1276,13 @@ std::string nvptx_backend_description();
 // run_metal_fp_reproducible): fixed association via segmented tree
 // rounds, bitwise reproducible and oracle-equal. Availability
 // failures prefix `why` with "NVPTX backend unavailable".
+// TMA data-path probe: copies a 4x1024 UINT64 tile
+// global -> shared (cp.async.bulk.tensor + mbarrier) -> global
+// on the device and verifies the result. Returns false with
+// `why` prefixed "NVPTX TMA unavailable" when this driver/
+// device cannot do TMA (CC < 9, no encode API), so callers can
+// distinguish skip from failure.
+bool nvptx_tma_tile_copy_probe(std::string& why);
 bool run_nvptx_fp_reproducible(const int* index_data,
                                std::size_t index_count,
                                float* output_data, std::size_t output_size,

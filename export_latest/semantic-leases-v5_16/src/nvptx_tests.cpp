@@ -957,6 +957,19 @@ void test_fp_plan_nvptx() {
     }
 }
 
+void test_tma_tile_copy() {
+    // TMA data path: cp.async.bulk.tensor global->shared->global
+    // tile copy verified against the host oracle. Devices or
+    // drivers without TMA report the documented skip prefix.
+    std::string why;
+    const bool ok = nvptx_tma_tile_copy_probe(why);
+    const bool unavailable = why.rfind("NVPTX TMA unavailable", 0) == 0;
+    check(ok || unavailable,
+          "NVPTX TMA tile copy via shared memory" +
+              (ok ? std::string{}
+                  : std::string(" (skipped: ") + why + ")"));
+}
+
 void test_c_api_nvptx() {
     // Additive C ABI: sl_run_workload_ex with NVPTX modes (4 =
     // cost-aware, 3 = forced) executes the contract workload on
@@ -1076,6 +1089,7 @@ int run_nvptx_tests() {
     test_fp_reproducible();
     test_fp_executor_slot();
     test_fp_plan_nvptx();
+    test_tma_tile_copy();
     test_c_api_nvptx();
     test_backend_stats();
     test_unsupported_modes_fail_closed(*nvptx);

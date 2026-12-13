@@ -78,8 +78,14 @@
 #include <dlfcn.h>
 #endif
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 
 namespace {
 
@@ -117,6 +123,7 @@ using PFN_cuCtxSetCurrent = CUresult (*)(CUcontext);
 using PFN_cuGetErrorString = CUresult (*)(CUresult, const char**);
 using PFN_cuModuleLoadDataEx = CUresult (*)(CUmodule*, const char*,
                                             unsigned int, int*, void**);
+using PFN_cuModuleLoadData = CUresult (*)(CUmodule*, const char*);
 using PFN_cuModuleGetFunction = CUresult (*)(CUfunction*, CUmodule,
                                              const char*);
 using PFN_cuModuleUnload = CUresult (*)(CUmodule);
@@ -183,6 +190,7 @@ struct DriverApi {
     PFN_cuCtxSetCurrent cuCtxSetCurrent = nullptr;
     PFN_cuGetErrorString cuGetErrorString = nullptr;
     PFN_cuModuleLoadDataEx cuModuleLoadDataEx = nullptr;
+    PFN_cuModuleLoadData cuModuleLoadData = nullptr;
     PFN_cuModuleGetFunction cuModuleGetFunction = nullptr;
     PFN_cuModuleUnload cuModuleUnload = nullptr;
     PFN_cuMemAlloc cuMemAlloc = nullptr;
@@ -285,6 +293,7 @@ struct DriverApi {
         ok = load("cuCtxSetCurrent", cuCtxSetCurrent) && ok;
         ok = load("cuGetErrorString", cuGetErrorString) && ok;
         ok = load("cuModuleLoadDataEx", cuModuleLoadDataEx) && ok;
+        ok = load("cuModuleLoadData", cuModuleLoadData) && ok;
         ok = load("cuModuleGetFunction", cuModuleGetFunction) && ok;
         ok = load("cuModuleUnload", cuModuleUnload) && ok;
         ok = load("cuMemAlloc", cuMemAlloc) && ok;
@@ -3486,6 +3495,15 @@ using BackendKind = NvptxBackend::ComponentKind;
 // select the sm_80 PTX variant for CC 8.x devices.
 std::string select_ptx_source(const char* text, int device_major);
 
+// Module loading: PTX JIT by default; when env SL_PTXAS names a
+// ptxas binary, the PTX is first assembled to a device-arch
+// cubin and loaded with cuModuleLoadData (any cubin failure
+// falls back to PTX JIT). Returns false with `why` set only when
+// both paths fail.
+bool nvptx_load_module(DriverApi& api, const std::string& ptx_source,
+                       int major, int minor, CUmodule* out,
+                       std::string& why);
+
 std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
     BackendKind kind, unsigned int stream_count, std::string& why) {
     DriverApi api;
@@ -3557,25 +3575,18 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
         return fail("cuCtxSetCurrent failed: " + api.error_string(r));
     }
 
-    // Load the embedded PTX through cuModuleLoadDataEx so a JIT
-    // failure carries the driver's ptxas diagnostic in `why`.
-    char log_buffer[8192] = {};
-    unsigned int log_bytes = sizeof(log_buffer);
-    int options[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
-    void* values[] = {log_buffer, &log_bytes};
+    // Load the embedded PTX (JIT, or cubin via SL_PTXAS) through
+    // the shared helper so a JIT failure carries the driver's
+    // ptxas diagnostic in `why`.
     CUmodule module = nullptr;
     const std::string ptx_source =
         select_ptx_source(kNvptxKernelSource, major);
-    r = api.cuModuleLoadDataEx(&module, ptx_source.c_str(), 2, options,
-                               values);
-    if (r != kCudaSuccess) {
-        std::string text = "NVPTX module load (JIT) failed: " +
-                           api.error_string(r);
-        if (log_buffer[0] != '\0') {
-            text += ": ";
-            text += log_buffer;
+    {
+        std::string load_why;
+        if (!nvptx_load_module(api, ptx_source, major, minor, &module,
+                               load_why)) {
+            return fail(load_why);
         }
-        return fail(text);
     }
     Kernels kernels;
     const struct {
@@ -3603,22 +3614,18 @@ std::unique_ptr<ExecutionBackend> make_nvptx_backend_of_kind(
     // path remains available wherever contiguity is verified).
     CUmodule vec4_module = nullptr;
     if (major >= 10) {
-        char vlog[8192] = {};
-        unsigned int vlog_bytes = sizeof(vlog);
-        int vopts[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
-        void* vvals[] = {vlog, &vlog_bytes};
-        CUresult vr = api.cuModuleLoadDataEx(&vec4_module,
-                                             kNvptxVec4KernelSource, 2,
-                                             vopts, vvals);
-        if (vr == kCudaSuccess) {
-            vr = api.cuModuleGetFunction(&kernels.cf_vec4, vec4_module,
-                                         "sl_indirect_add_cf_vec4");
-            if (vr != kCudaSuccess) kernels.cf_vec4 = nullptr;
-        }
-        if (vr != kCudaSuccess && vec4_module) {
-            api.cuModuleUnload(vec4_module);
-            vec4_module = nullptr;
-            kernels.cf_vec4 = nullptr;
+        std::string vwhy;
+        if (nvptx_load_module(api, kNvptxVec4KernelSource, major, minor,
+                              &vec4_module, vwhy)) {
+            if (api.cuModuleGetFunction(&kernels.cf_vec4, vec4_module,
+                                        "sl_indirect_add_cf_vec4") !=
+                kCudaSuccess) {
+                kernels.cf_vec4 = nullptr;
+            }
+            if (!kernels.cf_vec4 && vec4_module) {
+                api.cuModuleUnload(vec4_module);
+                vec4_module = nullptr;
+            }
         }
     }
 
@@ -3732,6 +3739,140 @@ std::string select_ptx_source(const char* text, int device_major) {
         }
     }
     return source;
+}
+
+std::string nvptx_temp_path(const char* tag) {
+    static unsigned counter = 0;
+    const std::string base =
+        (std::filesystem::temp_directory_path() /
+         ("sl_nvptx_" + std::string(tag) + "_" +
+          std::to_string(counter++) + "_" +
+          std::to_string(
+              static_cast<unsigned long long>(std::time(nullptr)))))
+            .string();
+    return base;
+}
+
+bool nvptx_load_module(DriverApi& api, const std::string& ptx_source,
+                       int major, int minor, CUmodule* out,
+                       std::string& why) {
+    std::string cubin_note;
+    const char* ptxas_env = std::getenv("SL_PTXAS");
+    if (ptxas_env && ptxas_env[0] != '\0' && api.cuModuleLoadData) {
+        const std::string arch =
+            "sm_" + std::to_string(major) + std::to_string(minor);
+        std::string src = ptx_source;
+        const std::size_t at = src.find(".target sm_");
+        if (at == std::string::npos) {
+            cubin_note = "no .target directive to retarget";
+        } else {
+            const std::size_t end =
+                src.find_first_of(" \t\r\n", at + 10);
+            src.replace(at + 8, end == std::string::npos
+                                      ? std::string::npos
+                                      : end - (at + 8),
+                        arch);
+            if (major >= 10) {
+                // PTX ISA 8.0 does not support sm_100+ targets;
+                // bump the .version directive (never downgrade).
+                const std::string vtag = ".version ";
+                const std::size_t vat = src.find(vtag);
+                if (vat != std::string::npos) {
+                    const std::size_t vstart = vat + vtag.size();
+                    const std::size_t vend =
+                        src.find_first_of(" \t\r\n", vstart);
+                    const std::string cur =
+                        src.substr(vstart, vend == std::string::npos
+                                               ? std::string::npos
+                                               : vend - vstart);
+                    if (std::atof(cur.c_str()) < 8.8) {
+                        src.replace(vstart, cur.size(), "8.8");
+                    }
+                }
+            }
+            const std::string ptx_path = nvptx_temp_path("in") + ".ptx";
+            const std::string cub_path = nvptx_temp_path("out") + ".cubin";
+            const std::string log_path = nvptx_temp_path("log") + ".txt";
+            bool wrote = false;
+            {
+                std::ofstream out_file(ptx_path);
+                out_file << src;
+                wrote = out_file.good();
+            }
+            int rc = -1;
+            if (wrote) {
+                const std::string cmd = "'" + std::string(ptxas_env) +
+                                        "' -arch=" + arch + " '" +
+                                        ptx_path + "' -o '" + cub_path +
+                                        "' 2>'" + log_path + "'";
+                rc = std::system(cmd.c_str());
+            }
+            std::string log;
+            {
+                std::ifstream in_file(log_path);
+                std::ostringstream ss;
+                ss << in_file.rdbuf();
+                log = ss.str();
+            }
+            std::string cubin_bytes;
+            bool have_cubin = false;
+            if (rc == 0 && wrote) {
+                std::ifstream in_file(cub_path, std::ios::binary);
+                std::ostringstream ss;
+                ss << in_file.rdbuf();
+                cubin_bytes = ss.str();
+                have_cubin = !cubin_bytes.empty();
+            }
+            std::error_code ec;
+            std::filesystem::remove(ptx_path, ec);
+            std::filesystem::remove(cub_path, ec);
+            std::filesystem::remove(log_path, ec);
+            if (have_cubin) {
+                const CUresult r =
+                    api.cuModuleLoadData(out, cubin_bytes.c_str());
+                if (r == kCudaSuccess) {
+                    if (std::getenv("SL_NVPTX_DEBUG")) {
+                        std::fprintf(stderr,
+                                     "[nvptx] module loaded from cubin "
+                                     "(ptxas -> %s, %zu bytes)\n",
+                                     arch.c_str(), cubin_bytes.size());
+                    }
+                    why.clear();
+                    return true;
+                }
+                cubin_note = "cuModuleLoadData failed: " +
+                             api.error_string(r);
+            } else {
+                cubin_note = "ptxas failed rc=" + std::to_string(rc) +
+                             (log.empty() ? "" : ": " + log);
+            }
+            if (std::getenv("SL_NVPTX_DEBUG")) {
+                std::fprintf(stderr,
+                             "[nvptx] cubin attempt failed (%s); "
+                             "falling back to PTX JIT\n",
+                             cubin_note.c_str());
+            }
+        }
+    }
+    char log_buffer[8192] = {};
+    unsigned int log_bytes = sizeof(log_buffer);
+    int options[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
+    void* values[] = {log_buffer, &log_bytes};
+    const CUresult r =
+        api.cuModuleLoadDataEx(out, ptx_source.c_str(), 2, options, values);
+    if (r != kCudaSuccess) {
+        why = "NVPTX module load (JIT) failed: " + api.error_string(r);
+        if (log_buffer[0] != '\0') {
+            why += ": ";
+            why += log_buffer;
+        }
+        if (!cubin_note.empty()) {
+            why += " [cubin attempt: " + cubin_note + "]";
+        }
+        return false;
+    }
+    why.clear();
+    return true;
 }
 
 }  // namespace
@@ -3905,20 +4046,12 @@ bool run_nvptx_fp_reproducible(const int* index_data,
 
     const std::string ptx_source =
         select_ptx_source(kNvptxFpKernelSource, major);
-    char log_buffer[8192] = {};
-    unsigned int log_bytes = sizeof(log_buffer);
-    int options[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
-    void* values[] = {log_buffer, &log_bytes};
-    r = api.cuModuleLoadDataEx(&module, ptx_source.c_str(), 2, options,
-                               values);
-    if (r != kCudaSuccess) {
-        std::string text = "NVPTX FP module load (JIT) failed: " +
-                           api.error_string(r);
-        if (log_buffer[0] != '\0') {
-            text += ": ";
-            text += log_buffer;
+    {
+        std::string load_why;
+        if (!nvptx_load_module(api, ptx_source, major, minor, &module,
+                               load_why)) {
+            return fail(load_why);
         }
-        return fail(text);
     }
     CUfunction fp_partial = nullptr, fp_gather = nullptr, fp_tree = nullptr,
                fp_finish = nullptr;
@@ -4187,20 +4320,12 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
 
     const std::string ptx_source =
         select_ptx_source(kNvptxFpKernelSource, major);
-    char log_buffer[8192] = {};
-    unsigned int log_bytes = sizeof(log_buffer);
-    int options[] = {kCuJitErrorLogBuffer, kCuJitErrorLogBufferSizeBytes};
-    void* values[] = {log_buffer, &log_bytes};
-    r = api.cuModuleLoadDataEx(&module, ptx_source.c_str(), 2, options,
-                               values);
-    if (r != kCudaSuccess) {
-        std::string text = "NVPTX FP module load (JIT) failed: " +
-                           api.error_string(r);
-        if (log_buffer[0] != '\0') {
-            text += ": ";
-            text += log_buffer;
+    {
+        std::string load_why;
+        if (!nvptx_load_module(api, ptx_source, major, minor, &module,
+                               load_why)) {
+            return fail(load_why);
         }
-        return fail(text);
     }
     CUfunction fp_seg = nullptr;
     r = api.cuModuleGetFunction(&fp_seg, module, "sl_fp_seg_plan");
@@ -4341,6 +4466,298 @@ bool run_nvptx_fp_plan(const std::vector<float>* deltas, long long begin,
     return true;
 }
 
+// TMA tile-copy probe kernel (sm_90a): 16 blocks copy a
+// 4x1024 UINT64 tensor in 256-element (2 KiB) tiles through
+// shared memory with an mbarrier-tracked cp.async.bulk.tensor
+// load and a bulk-group TMA store. Proves the shared-memory
+// TMA data path end to end (encode -> param -> async bulk
+// copy); production staged requests are flat spans, so wiring
+// this into the staged backend needs a shape-bearing request
+// (see HANDOFF).
+const char kNvptxTmaKernelSource[] = R"PTX(
+.version 8.8
+.target sm_90a
+.address_size 64
+.visible .entry sl_tma_tile_copy(
+    .param .u64 tma_src_g,
+    .param .u64 tma_dst_g)
+{
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<16>;
+    .reg .pred %p<8>;
+    .shared .align 8 .b64 mbar;
+    .shared .align 256 .b64 smem[256];
+
+    ld.param.u64 %rd1, [tma_src_g];
+    ld.param.u64 %rd2, [tma_dst_g];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, smem;
+    mov.u32 %r4, mbar;
+    mov.u32 %r6, 2048;
+    div.u32 %r5, %r2, 4;
+    rem.u32 %r7, %r2, 4;
+    mul.lo.u32 %r8, %r7, 256;
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 mbarrier.init.shared::cta.b64 [%r4], 1;
+    @%p1 fence.mbarrier_init.release.cluster;
+    bar.sync 0;
+    @%p1 mbarrier.arrive.expect_tx.shared::cta.b64 %rd3, [%r4], %r6;
+    @%p1 cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r3], [%rd1, {%r8, %r5}], [%r4];
+WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p2, [%r4], 0;
+    @!%p2 bra WAIT;
+    fence.proxy.async.shared::cta;
+    @%p1 cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd2, {%r8, %r5}], [%r3];
+    @%p1 cp.async.bulk.commit_group;
+    @%p1 cp.async.bulk.wait_group.read 0;
+    ret;
+}
+)PTX";
+
+bool nvptx_tma_tile_copy_probe(std::string& why) {
+    DriverApi api;
+    if (!api.load_all(why)) {
+        why = "NVPTX TMA unavailable: " + why;
+        return false;
+    }
+    struct Guard {
+        DriverApi api;
+        CUmodule module = nullptr;
+        CUstream stream = nullptr;
+        CUdevice device = 0;
+        std::vector<CUdeviceptr> allocs;
+        ~Guard() {
+            if (api.cuMemFree) {
+                for (CUdeviceptr p : allocs) {
+                    if (p) api.cuMemFree(p);
+                }
+            }
+            if (api.cuStreamDestroy && stream) api.cuStreamDestroy(stream);
+            if (api.cuModuleUnload && module) api.cuModuleUnload(module);
+            if (api.cuDevicePrimaryCtxRelease) {
+                api.cuDevicePrimaryCtxRelease(device);
+            }
+            api.close();
+        }
+    } guard;
+    guard.api = api;
+    DriverApi& api_ref = guard.api;
+    CUresult r = api_ref.cuInit(0);
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA unavailable: cuInit failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    int count = 0;
+    r = api_ref.cuDeviceGetCount(&count);
+    if (r != kCudaSuccess || count < 1) {
+        why = "NVPTX TMA unavailable: no CUDA device visible";
+        return false;
+    }
+    r = api_ref.cuDeviceGet(&guard.device, 0);
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA unavailable: cuDeviceGet failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    int major = 0, minor = 0;
+    api_ref.cuDeviceComputeCapability(&major, &minor, guard.device);
+    if (major < 9) {
+        why = "NVPTX TMA unavailable: requires compute capability "
+              ">= 9.0 (device is " +
+              std::to_string(major) + "." + std::to_string(minor) + ")";
+        return false;
+    }
+    CUcontext context = nullptr;
+    r = api_ref.cuDevicePrimaryCtxRetain(&context, guard.device);
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA unavailable: context retain failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    r = api_ref.cuCtxSetCurrent(context);
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA unavailable: context set failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    if (!api_ref.has_tma_api()) {
+        why = "NVPTX TMA unavailable: cuTensorMapEncodeTiled missing";
+        return false;
+    }
+    bool use_managed = true;
+    CUdeviceptr probe_ptr = 0;
+    if (api_ref.cuMemAlloc(&probe_ptr, 8) == kCudaSuccess) {
+        use_managed = false;
+        if (api_ref.cuMemFree) api_ref.cuMemFree(probe_ptr);
+    }
+    auto alloc = [&](std::size_t bytes, CUdeviceptr& ptr) {
+        if (use_managed) {
+            void* managed = nullptr;
+            r = api_ref.cuMemAllocManaged(&managed, bytes,
+                                          kCuMemAttachGlobal, 0, nullptr);
+            ptr = reinterpret_cast<CUdeviceptr>(managed);
+        } else {
+            r = api_ref.cuMemAlloc(&ptr, bytes);
+        }
+        if (r == kCudaSuccess) guard.allocs.push_back(ptr);
+        return r;
+    };
+    constexpr std::size_t kElems = 4096;
+    const std::uint64_t dims[2] = {1024, 4};
+    const std::uint64_t strides[1] = {1024 * sizeof(std::uint64_t)};
+    const std::uint32_t box[2] = {256, 1};
+    const std::uint32_t estrides[2] = {1, 1};
+    CUdeviceptr d_src = 0, d_dst = 0;
+    if (alloc(kElems * sizeof(std::uint64_t), d_src) != kCudaSuccess ||
+        alloc(kElems * sizeof(std::uint64_t), d_dst) != kCudaSuccess) {
+        why = "NVPTX TMA probe buffer allocation failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    alignas(64) unsigned char tm_src[128] = {};
+    alignas(64) unsigned char tm_dst[128] = {};
+    {
+        const CUresult enc_src = api_ref.cuTensorMapEncodeTiled(
+            tm_src, 4, 2, reinterpret_cast<void*>(d_src), dims, strides,
+            box, estrides, 0, 0, 0, 0);
+        const CUresult enc_dst = api_ref.cuTensorMapEncodeTiled(
+            tm_dst, 4, 2, reinterpret_cast<void*>(d_dst), dims, strides,
+            box, estrides, 0, 0, 0, 0);
+        if (enc_src != kCudaSuccess || enc_dst != kCudaSuccess) {
+            why = "NVPTX TMA unavailable: tensormap encode failed (src=" +
+                  std::to_string(enc_src) + " dst=" +
+                  std::to_string(enc_dst) + " addr=" +
+                  std::to_string(d_src) + ")";
+            return false;
+        }
+    }
+    // Stage the tensormaps in device memory (64B-aligned
+    // allocations) and pass their addresses as kernel params.
+    CUdeviceptr d_tm_src = 0, d_tm_dst = 0;
+    if (alloc(128, d_tm_src) != kCudaSuccess ||
+        alloc(128, d_tm_dst) != kCudaSuccess) {
+        why = "NVPTX TMA probe tensormap allocation failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    if (use_managed) {
+        std::memcpy(reinterpret_cast<void*>(d_tm_src), tm_src, 128);
+        std::memcpy(reinterpret_cast<void*>(d_tm_dst), tm_dst, 128);
+    } else {
+        r = api_ref.cuMemcpyHtoDAsync(d_tm_src, tm_src, 128, nullptr);
+        if (r != kCudaSuccess) {
+            why = "NVPTX TMA probe tensormap copy-in failed: " +
+                  api_ref.error_string(r);
+            return false;
+        }
+        r = api_ref.cuMemcpyHtoDAsync(d_tm_dst, tm_dst, 128, nullptr);
+        if (r != kCudaSuccess) {
+            why = "NVPTX TMA probe tensormap copy-in failed: " +
+                  api_ref.error_string(r);
+            return false;
+        }
+    }
+    const std::uint64_t tm_src_dev = static_cast<std::uint64_t>(d_tm_src);
+    const std::uint64_t tm_dst_dev = static_cast<std::uint64_t>(d_tm_dst);
+
+    // Fill source (managed memory, host-side before launch).
+    std::vector<std::uint64_t> expected(kElems);
+    for (std::size_t i = 0; i < kElems; ++i) {
+        expected[i] = static_cast<std::uint64_t>(i * 3 + 1);
+    }
+    if (use_managed) {
+        std::memcpy(reinterpret_cast<void*>(d_src), expected.data(),
+                    kElems * sizeof(std::uint64_t));
+        std::memset(reinterpret_cast<void*>(d_dst), 0,
+                    kElems * sizeof(std::uint64_t));
+    } else {
+        r = api_ref.cuMemcpyHtoDAsync(d_src, expected.data(),
+                                      kElems * sizeof(std::uint64_t),
+                                      nullptr);
+        if (r != kCudaSuccess) {
+            why = "NVPTX TMA probe copy-in failed: " +
+                  api_ref.error_string(r);
+            return false;
+        }
+    }
+    {
+        // sm_90a PTX cannot JIT to future architectures; on
+        // CC >= 10 retarget to the device's 'a' variant.
+        std::string tma_ptx = kNvptxTmaKernelSource;
+        if (major >= 10) {
+            const std::string from = ".target sm_90a";
+            const std::size_t at = tma_ptx.find(from);
+            if (at != std::string::npos) {
+                tma_ptx.replace(at, from.size(),
+                                ".target sm_" + std::to_string(major) +
+                                    std::to_string(minor) + "a");
+            }
+        }
+        std::string load_why;
+        if (!nvptx_load_module(api_ref, tma_ptx, major, minor,
+                               &guard.module, load_why)) {
+            why = "NVPTX TMA probe module load failed: " + load_why;
+            return false;
+        }
+    }
+    CUfunction kernel = nullptr;
+    r = api_ref.cuModuleGetFunction(&kernel, guard.module,
+                                    "sl_tma_tile_copy");
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA probe kernel lookup failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    r = api_ref.cuStreamCreate(&guard.stream, kCuStreamNonBlocking);
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA probe stream creation failed: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    void* args[] = {const_cast<std::uint64_t*>(&tm_src_dev),
+                    const_cast<std::uint64_t*>(&tm_dst_dev)};
+    r = api_ref.cuLaunchKernel(kernel, 16, 1, 1, 128, 1, 1, 0,
+                               guard.stream, args, nullptr);
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA probe launch failed: " + api_ref.error_string(r);
+        return false;
+    }
+    r = api_ref.cuStreamSynchronize(guard.stream);
+    if (r != kCudaSuccess) {
+        why = "NVPTX TMA probe stream did not complete: " +
+              api_ref.error_string(r);
+        return false;
+    }
+    std::vector<std::uint64_t> got(kElems, 0);
+    if (use_managed) {
+        std::memcpy(got.data(), reinterpret_cast<const void*>(d_dst),
+                    kElems * sizeof(std::uint64_t));
+    } else {
+        r = api_ref.cuMemcpyDtoH(got.data(), d_dst,
+                                 kElems * sizeof(std::uint64_t));
+        if (r != kCudaSuccess) {
+            why = "NVPTX TMA probe copy-out failed: " +
+                  api_ref.error_string(r);
+            return false;
+        }
+    }
+    if (got != expected) {
+        why = "NVPTX TMA tile copy mismatch (first bad index " +
+              std::to_string([&] {
+                  for (std::size_t i = 0; i < kElems; ++i) {
+                      if (got[i] != expected[i]) return i;
+                  }
+                  return kElems;
+              }()) +
+              ")";
+        return false;
+    }
+    why.clear();
+    return true;
+}
+
 namespace {
 
 // Synchronous FloatExecutionBackend over run_nvptx_fp_reproducible,
@@ -4468,6 +4885,11 @@ bool run_nvptx_fp_reproducible(const int*, std::size_t, float*,
                                std::size_t, int, std::string& why) {
     why = "NVPTX backend unavailable: requires Linux with libcuda "
           "(run on Linux, WSL2, or a GPU-enabled Docker container)";
+    return false;
+}
+
+bool nvptx_tma_tile_copy_probe(std::string& why) {
+    why = "NVPTX TMA unavailable: requires Linux with libcuda";
     return false;
 }
 
