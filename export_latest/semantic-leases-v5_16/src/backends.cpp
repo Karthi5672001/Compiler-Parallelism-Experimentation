@@ -94,6 +94,40 @@ struct BroadParams {
     }
 };
 
+// Pattern-specialised prefetch (Plan P candidate; CF paths
+// only - measured harmful under atomic contention): when the
+// destination span exceeds cache-friendly sizes, lookahead-
+// prefetch upcoming destinations in the scatter loops below.
+// Distance auto-selected from the measured output span;
+// SL_PREFETCH_DIST overrides (0 = off, >0 = fixed distance).
+inline int sl_prefetch_distance(std::size_t span_elems) {
+    (void)span_elems;
+    static const int env_dist = [] {
+        const char* v = std::getenv("SL_PREFETCH_DIST");
+        return v ? std::atoi(v) : -1;
+    }();
+    if (env_dist >= 0) return env_dist;
+    // Default OFF: interleaved A/B measurement on the contended
+    // WSL2 host showed no defensible benefit at harness scales
+    // (demo/agentic/run_prefetch_bench2.sh); opt in explicitly
+    // via SL_PREFETCH_DIST=<distance> where measured to help.
+    return 0;
+}
+
+inline void sl_prefetch_ahead(const SlIntSpan& index, long long i,
+                              long long end, const SlDataSpan& A,
+                              int dist) {
+#if defined(__clang__) || defined(__GNUC__)
+    if (dist <= 0 || i + dist >= end) return;
+    const long long d = index[static_cast<std::size_t>(i + dist)];
+    if (d >= 0 && static_cast<std::size_t>(d) < A.size) {
+        __builtin_prefetch(&A[static_cast<std::size_t>(d)], 1, 3);
+    }
+#else
+    (void)index; (void)i; (void)end; (void)A; (void)dist;
+#endif
+}
+
 #if defined(__x86_64__) && !defined(_MSC_VER)
 #include <immintrin.h>
 // x86 AVX2 mirror of the NEON work() vectorisation below: the LCG
@@ -111,8 +145,14 @@ inline void run_cf_work_avx2(long long begin, long long end,
     const __m256i mult64 = _mm256_set1_epi64x(1664525LL);
     const __m256i inc = _mm256_set1_epi64x(1013904223LL);
     const __m256i mask1023 = _mm256_set1_epi64x(1023);
+    const int pf_dist = sl_prefetch_distance(A.size);
     for (long long q = 0; q < quads; ++q) {
         const long long i = begin + 4 * q;
+        if (pf_dist > 0) {
+            for (int l = 0; l < 4; ++l) {
+                sl_prefetch_ahead(index, i + l, end, A, pf_dist);
+            }
+        }
         __m256i x = _mm256_set_epi64x(i + 4, i + 3, i + 2, i + 1);
         for (int k = 0; k < steps; ++k) {
             // PMULUDQ multiplies even 32-bit lanes: x already holds
@@ -135,6 +175,7 @@ inline void run_cf_work_avx2(long long begin, long long end,
         }
     }
     for (long long i = begin + 4 * quads; i < end; ++i) {
+        sl_prefetch_ahead(index, i, end, A, pf_dist);
         A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
             work(i, work_scale);
     }
@@ -183,6 +224,8 @@ inline void run_cf_range(long long begin, long long end,
         }
         return;
     }
+    const int pf_dist = sl_prefetch_distance(A.size);
+    (void)pf_dist;  // NEON path below does not prefetch (yet)
 #if defined(SL_HAS_NEON_WORK)
     const long long count = end - begin;
     const long long pairs = count / 2;
@@ -222,12 +265,14 @@ inline void run_cf_range(long long begin, long long end,
         run_cf_work_avx2(begin, end, index, A, work_scale);
     } else {
         for (long long i = begin; i < end; ++i) {
+            sl_prefetch_ahead(index, i, end, A, pf_dist);
             A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
                 work(i, work_scale);
         }
     }
 #else
     for (long long i = begin; i < end; ++i) {
+        sl_prefetch_ahead(index, i, end, A, pf_dist);
         A[static_cast<std::size_t>(index[static_cast<std::size_t>(i)])] +=
             work(i, work_scale);
     }
@@ -327,6 +372,9 @@ inline void run_atomic_range(long long begin, long long end,
         params.op == SemanticRequirements::ReductionOp::Min ||
         params.op == SemanticRequirements::ReductionOp::Max ||
         params.op == SemanticRequirements::ReductionOp::Overwrite;
+    // NOTE: no lookahead prefetch in the atomic loop - measured
+    // harmful (prefetch-for-write amplifies cacheline bouncing
+    // under atomic contention; see demo/agentic/README.md).
     for (long long i = begin; i < end; ++i) {
         if (!params.active(i)) continue;
         for (int lane = 0; lane < params.row_width; ++lane) {

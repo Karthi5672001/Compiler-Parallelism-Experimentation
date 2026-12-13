@@ -1010,6 +1010,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   first-shot accept; int 2 rounds (Phase 2 smoke). Plan P
   phases 0-4 + 3b complete; remaining: external-LLM
   benchmarking, pattern-specialised executors.
+- Pattern-specialised prefetch experiment (2026-12-13):
+  lookahead prefetch in CPU CF scatter loops (AVX2+scalar),
+  `SL_PREFETCH_DIST` opt-in, default OFF. Sequential A/B
+  first suggested a CF win; interleaved median-of-3 A/B
+  (span 1M, 4M iters) showed none (off 32.2ms vs auto
+  34.1ms) - drift artefact, disclosed. Atomic-loop prefetch
+  measurably hurt (cacheline bouncing) and was removed.
+  Mechanism kept for quiet-hardware measurement; executor
+  suite 165 PASS unchanged.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

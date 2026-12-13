@@ -208,6 +208,22 @@ must now also hit the narrow legality conjunction (trip +
 index + disjointness + no cross-loads), where policy-style
 repair from reason codes has something to work against.
 
+## Pattern-specialised executors: prefetch experiment (2026-12-13)
+
+Lookahead prefetch added to the CPU CF scatter loops
+(AVX2 + scalar fallbacks) in `backends.cpp`, distance via
+`SL_PREFETCH_DIST` env (default **off**). Measured with the
+interleaved A/B bench (`run_prefetch_bench.sh`, span 1M
+destinations, 4M iterations, median-of-3 interleaved):
+CF off 32.2 ms vs auto 34.1 ms — **no defensible benefit**
+on this contended host; an earlier sequential A/B suggested
+a win that interleaving exposed as drift. Prefetch in the
+atomic loop measurably *hurt* (cacheline bouncing) and was
+removed. Mechanism retained opt-in for quieter hardware /
+larger spans; default-off is the honest shipping posture.
+Executor suite unchanged (165 PASS; prefetch is hint-only
+and bounds-checked, correctness invariant).
+
 ## K3 re-test in the enlarged space (2026-12-13)
 
 `run_k3.py`: budget 20 samples, 5 random seeds, separate
