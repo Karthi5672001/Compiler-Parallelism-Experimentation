@@ -19,6 +19,7 @@ if(COMMAND mlir_target_link_libraries)
     MLIRFuncDialect
     MLIRLLVMDialect
     MLIRLinalgDialect
+    MLIRTensorDialect
     MLIRMemRefDialect
     MLIRSCFDialect
     MLIRParser
@@ -34,6 +35,7 @@ else()
     MLIRFuncDialect
     MLIRLLVMDialect
     MLIRLinalgDialect
+    MLIRTensorDialect
     MLIRMemRefDialect
     MLIRSCFDialect
     MLIRParser

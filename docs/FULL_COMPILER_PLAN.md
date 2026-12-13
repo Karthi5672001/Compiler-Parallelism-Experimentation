@@ -120,7 +120,11 @@ Order by prevalence × evidence tractability:
    path). Dynamic-path column widening remains.
 3. MLIR linalg/tensor patterns. Status 2026-12-13: single-iterator
    parallel `linalg.generic` recognizer done (`linalg_indirect.mlir`,
-   LLVM 18 + 20 green); broader tensor patterns remain.
+   LLVM 18 + 20 green); tensor extract/insert recognizer done
+   (scf.for iter_args RMW, int + FP32; corpora `tensor_indirect`,
+   `tensor_fp`, `tensor_direct` refusal; LLVM 18 verified,
+   LLVM 20 via hosted CI). Broader tensor patterns (linalg bodies
+   over tensors, ranked multi-dim) remain.
 4. Container-indirect forms — only where evidence can be exact.
    Status 2026-12-13: assessed; field/member-array/vector forms
    stay refused (no schema base-offset binding; negative corpus

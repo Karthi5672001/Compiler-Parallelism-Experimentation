@@ -25,6 +25,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -82,6 +83,12 @@ Value findIndexLoad(Value value, Value *subscript = nullptr, int depth = 0) {
       *subscript = load.getIndices().front();
     }
     return load.getMemref();
+  }
+  if (auto ext = value.getDefiningOp<tensor::ExtractOp>()) {
+    if (subscript && !ext.getIndices().empty()) {
+      *subscript = ext.getIndices().front();
+    }
+    return ext.getTensor();
   }
   if (auto apply = value.getDefiningOp<affine::AffineApplyOp>()) {
     for (Value operand : apply.getOperands()) {
@@ -881,14 +888,29 @@ bool matchLoop(Operation *loop, Value inductionVar,
     if (op != loop && isa<scf::ForOp, affine::AffineForOp>(op)) {
       return WalkResult::skip();
     }
-    auto store = dyn_cast<memref::StoreOp>(op);
-    if (!store) {
+    // Unified access abstraction: memref.store and tensor.insert
+    // both write storedValue into container at indices. Tensor
+    // support covers tensor.extract/insert RMW shapes in scf.for
+    // iter_args loops (linalg bodies stay memref-only).
+    Value container;
+    Value storedValue;
+    std::optional<OperandRange> indicesOpt;
+    if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      container = store.getMemref();
+      storedValue = store.getValue();
+      indicesOpt = store.getIndices();
+    } else if (auto ins = dyn_cast<tensor::InsertOp>(op)) {
+      container = ins.getDest();
+      storedValue = ins.getOperand(0);  // no getValue() in MLIR 18
+      indicesOpt = ins.getIndices();
+    } else {
       return WalkResult::advance();
     }
+    const OperandRange indices = indicesOpt.value();
 
     // Stage-15 broadening: binop/min/max RMW or gather overwrite.
-    Operation *valDef = store.getValue().getDefiningOp();
-    const Type storeTy = store.getValue().getType();
+    Operation *valDef = storedValue.getDefiningOp();
+    const Type storeTy = storedValue.getType();
     const bool storeIsI64 = storeTy.isInteger(64);
     const bool storeIsFp = storeTy.isF32() || storeTy.isF64();
     if (!valDef || (!storeIsI64 && !storeIsFp)) {
@@ -907,11 +929,15 @@ bool matchLoop(Operation *loop, Value inductionVar,
       }
       if (auto load = dyn_cast<memref::LoadOp>(def)) {
         return sameAddress(load.getMemref(), load.getIndices(),
-                           store.getMemref(), store.getIndices());
+                           container, indices);
       }
       if (auto load = dyn_cast<affine::AffineLoadOp>(def)) {
         return sameAddress(load.getMemref(), load.getIndices(),
-                           store.getMemref(), store.getIndices());
+                           container, indices);
+      }
+      if (auto ext = dyn_cast<tensor::ExtractOp>(def)) {
+        return sameAddress(ext.getTensor(), ext.getIndices(), container,
+                           indices);
       }
       return false;
     };
@@ -957,15 +983,15 @@ bool matchLoop(Operation *loop, Value inductionVar,
       if (!foundReload) {
         return WalkResult::advance();
       }
-    } else if (isa<memref::LoadOp, affine::AffineLoadOp>(valDef)) {
+    } else if (isa<memref::LoadOp, affine::AffineLoadOp, tensor::ExtractOp>(valDef)) {
       reduction = "overwrite";
       isOverwrite = true;
-      deltaOperand = store.getValue();
+      deltaOperand = storedValue;
     } else {
       return WalkResult::advance();
     }
 
-    for (Value indexValue : store.getIndices()) {
+    for (Value indexValue : indices) {
       Value indexSubscript;
       Value indexMemref = findIndexLoad(indexValue, &indexSubscript);
       if (!indexMemref) {
@@ -977,10 +1003,10 @@ bool matchLoop(Operation *loop, Value inductionVar,
       // which case the contract carries a proved alias fact.
       std::string alias = "required";
       if (resolveMemrefBase(indexMemref) ==
-          resolveMemrefBase(store.getMemref())) {
+          resolveMemrefBase(container)) {
         bool proved = false;
         const auto indexRange = staticMemrefRange(indexMemref);
-        const auto outputRange = staticMemrefRange(store.getMemref());
+        const auto outputRange = staticMemrefRange(container);
         if (indexRange && outputRange &&
             rangesDisjoint(*indexRange, *outputRange)) {
           proved = true;
@@ -988,7 +1014,7 @@ bool matchLoop(Operation *loop, Value inductionVar,
           // Dynamic offsets/sizes: affine ranges over SSA values,
           // proven only for adjacent (or constant-gap) hulls.
           const auto dynIndex = affineMemrefRange(indexMemref);
-          const auto dynOutput = affineMemrefRange(store.getMemref());
+          const auto dynOutput = affineMemrefRange(container);
           proved = dynIndex && dynOutput &&
                    affineRangesDisjoint(*dynIndex, *dynOutput);
         }
@@ -1018,6 +1044,12 @@ bool matchLoop(Operation *loop, Value inductionVar,
                   dyn_cast<ShapedType>(load.getMemref().getType())) {
             okDelta = shapedTy.getElementType() == storeTy;
           }
+        } else if (auto ext =
+                       deltaOperand.getDefiningOp<tensor::ExtractOp>()) {
+          if (auto shapedTy =
+                  dyn_cast<ShapedType>(ext.getTensor().getType())) {
+            okDelta = shapedTy.getElementType() == storeTy;
+          }
         }
         if (!okDelta) {
           continue;
@@ -1025,7 +1057,7 @@ bool matchLoop(Operation *loop, Value inductionVar,
       }
       info.loop = loop;
       info.indexBaseValue = indexMemref;
-      info.outputBaseValue = store.getMemref();
+      info.outputBaseValue = container;
       info.indexExpr = classifyIndexExpression(indexSubscript, inductionVar);
       info.indexExpr.iv = "iv";
       info.indexExpr.form = indexExpressionForm(info.indexExpr);
@@ -1039,6 +1071,8 @@ bool matchLoop(Operation *loop, Value inductionVar,
           info.deltaBaseValue = load.getMemref();
         } else if (auto load = dyn_cast<affine::AffineLoadOp>(valDef)) {
           info.deltaBaseValue = load.getMemref();
+        } else if (auto ext = dyn_cast<tensor::ExtractOp>(valDef)) {
+          info.deltaBaseValue = ext.getTensor();
         }
       } else if (auto constant =
                      deltaOperand.getDefiningOp<arith::ConstantOp>()) {
@@ -1062,10 +1096,14 @@ bool matchLoop(Operation *loop, Value inductionVar,
                      deltaOperand.getDefiningOp<affine::AffineLoadOp>()) {
         info.deltaKind = "array";
         info.deltaBaseValue = load.getMemref();
+      } else if (auto ext =
+                     deltaOperand.getDefiningOp<tensor::ExtractOp>()) {
+        info.deltaKind = "array";
+        info.deltaBaseValue = ext.getTensor();
       }
       {
         bool masked = false;
-        for (Operation *ancestor = store; ancestor && ancestor != loop;
+        for (Operation *ancestor = op; ancestor && ancestor != loop;
              ancestor = ancestor->getParentOp()) {
           if (isa<scf::IfOp>(ancestor)) {
             masked = true;

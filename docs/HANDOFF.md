@@ -660,6 +660,15 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   shims + driver auto-link/-c fixes; ~3 days),
   `docs/plans/PIC_FOLLOWUPS.md` (CIC-4 heavy deposition, FP plan
   reuse cache, cross-step certificate reuse; ~3–4 days total).
+- MLIR tensor recognizer (2026-12-13): `matchLoop` generalised
+  memref.store/tensor.insert behind one access abstraction
+  (container + indices + stored value); `findIndexLoad` and
+  reload matching extended to `tensor.extract`; FP delta gate
+  and array-delta classification accept tensor extracts;
+  TensorDialect registered/linked in tool+lib. Corpora
+  `tensor_indirect` (int, iter_args accumulator), `tensor_fp`
+  (f32 certified path), `tensor_direct` (refused). MLIR suite
+  green in WSL2 (LLVM 18). Linalg bodies stay memref-only.
 - Automation A0 dispatcher (2026-12-13): `src/dispatcher.cpp`
   (`sl_dispatch_region_int/fp`): internal-copy execution with
   commit-only-on-success, fallback-on-any-failure (incl.

@@ -7,6 +7,7 @@ add_mlir_library(SemanticLeasesPass
   MLIRFuncDialect
   MLIRLLVMDialect
   MLIRLinalgDialect
+  MLIRTensorDialect
   MLIRMemRefDialect
   MLIRSCFDialect
   MLIRIR
