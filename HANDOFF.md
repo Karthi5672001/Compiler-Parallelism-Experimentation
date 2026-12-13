@@ -535,6 +535,16 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   container. The LLVM 20 tree in `sl-pc` had 42 truncated `bin/`
   binaries from the earlier disk-full incident; the needed tools
   were selectively re-extracted from the intact tarball.
+- Hosted CI green (2026-12-13): both GitHub workflows pass on
+  `main` -- `full-tests` (Linux x86_64, LLVM 18) and `CI`
+  (macOS + Linux incl. Metal gate, ASan/UBSan executor+Metal,
+  CMake/CTest, MLIR build, full suites, driver smoke). Three
+  strict-SDK fixes were needed for the macOS runner: explicit
+  `device` qualifiers + `<metal_atomic>` in the atomic-pair
+  shader, `metal::atomic_fetch_*_explicit` memory-order forms,
+  and ASan container annotation (`__sanitizer_annotate_contiguous_container`)
+  with the Makefile compiling `metal_backend.mm` under ASan for
+  the sanitize target (it previously reused the plain object).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

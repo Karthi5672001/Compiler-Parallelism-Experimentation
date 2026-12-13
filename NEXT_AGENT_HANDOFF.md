@@ -274,6 +274,12 @@ lld/libc++ link, truncated-binaries repair), `--nvptx-tests` 54/54
 in `sl-gpu`, fresh-extract zip verify PASSED in clean `sl-fresh`.
 Remaining: WSL2-native gate (optional), final commit.
 
+Hosted CI: GREEN (2026-12-13, `cb44a56`) -- both workflows pass,
+macOS job included (Metal shader strict-SDK fixes + ASan
+container annotator + Makefile sanitize TU fix). P7's hosted-CI
+execution proof is satisfied; remaining M1 polish is packaging
+(Homebrew/notarization decision).
+
 GitHub (2026-12-12): pushed to
 https://github.com/Karthi5672001/Compiler-Parallelism-Experimentation
 (origin/main, force-with-lease; previous remote main held only
