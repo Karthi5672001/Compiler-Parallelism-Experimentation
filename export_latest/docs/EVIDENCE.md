@@ -156,9 +156,15 @@ never asked for, with fail-closed revert.
 - **Small problems**: launch/barrier overheads dominate below
   ~1024² wavefront cells / ~10⁵ scatter iterations.
 - **PIC at tested scales**: leased trails privatisation/
-  atomics in wall time (overhead-bound); the win regime is
-  heavy deposition with freeze/reuse — still being mapped
-  (criterion-7 experiment in progress).
+  atomics in wall time (overhead-bound). The criterion-7 sweep
+  is now complete (`demo/pic_sim/run_sweep2.sh`): across
+  λ∈[0.1,1000], grid {256,1024}, cluster {0,0.5,0.9}, CIC-1/4,
+  freeze/reuse/stream-budget, int/FP, CPU/NVPTX, **no wall-time
+  win regime exists** — leased overhead ≈54 ns/particle vs
+  1–15 ns of deposit work; a win needs ≳200 ns/particle of
+  parallelisable in-kernel work. Correctness was exact in
+  every row. Scatter-deposit is thus a documented negative
+  for speed; the R3 claim is verified mode adaptation only.
 - **Fully-vectorized IR**: recognizers correctly find nothing
   (no scalar nest remains); in-pipeline emission
   (PipelineStartEP) is the supported path.

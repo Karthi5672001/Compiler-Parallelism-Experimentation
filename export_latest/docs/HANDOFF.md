@@ -921,6 +921,21 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   (staged requests are flat spans; TMA needs tensor geometry
   + item partitioning by tile), so the data path is proven
   capability surface, not yet a backend mode.
+- PIC criterion-7 scale sweep DONE (2026-12-13):
+  `demo/pic_sim/run_sweep2.sh` extends the regime map (grid
+  1024, λ=1000, CIC-4, freeze/reuse/stream over 10–20 steps).
+  Result: no wall-time win regime at any tested scale —
+  leased CPU 4–6× slower than sequential (freeze FP 52×;
+  reuse recovers ~8%; stream budget banks credit but bypasses
+  the plan cache and slows freeze+reuse 891→1550 ms; NVPTX
+  transfer-bound 20–52× at grid1024, 6.6× at λ=1000).
+  Quantified: ≈54 ns/particle leased overhead vs 1–15 ns
+  deposit work; break-even needs ≳200 ns/particle of
+  parallelisable in-kernel work. Correctness exact/maxdiff=0
+  in every row. Tables + interpretation in
+  `demo/pic_sim/README.md` (scale-sweep extension section);
+  EVIDENCE §5 updated. Criterion-7 systematic table complete
+  as a documented negative for scatter-deposit speed.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

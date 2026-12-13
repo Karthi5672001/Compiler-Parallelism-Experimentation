@@ -115,13 +115,59 @@ schedules with per-window plan builds):
   testing also exposed and fixed a runtime bug: the pipeline
   cache-hit path rejected FP-relaxed regions on lease re-issue
   (hit/miss parity) — regression-tested in stage6.
-- Break-even hypothesis for future work: leased execution should
-  win when per-particle work is large (e.g. depositing 8+ values
-  per particle, or expensive weight computation folded into the
-  kernel) or when certificate reuse across steps with unchanged
-  generations amortises evidence. The harness measures both
-  regimes by raising `--steps` with static indices (not wired —
-  positions currently move every step by design).
+- Break-even hypothesis (tested in the scale-sweep extension
+  below): leased execution should win when per-particle work is
+  large or when certificate reuse across steps amortises
+  evidence. Both were measured; neither flips the sign at any
+  tested scale (see extension).
+
+## Scale-sweep extension (2026-12-13, criterion-7 regime map)
+
+`demo/pic_sim/run_sweep2.sh` (WSL2 x86_64, RTX 5090 via WSL,
+single runs; correctness exact/maxdiff=0 in **every** row).
+Axes beyond the tables above: grid 1024² (cache-exceeding),
+λ=1000, CIC-4 at λ=10/100, freeze+reuse amortisation over
+10–20 steps, FP stream budget. Deposit ms (totals as run):
+
+| regime | seq | atomic | priv | leased | leased-nvptx |
+|---|---:|---:|---:|---:|---:|
+| grid1024 λ10 c0 steps3 | 507 | 455 | 535 | 2067 | 26438 |
+| grid1024 λ10 c0.5 steps3 | 465 | 453 | 527 | 2118 | 20482 |
+| grid256 λ1000 steps2 | 1896 | 1877 | 1870 | 8525 | 12485 |
+| cic4 grid256 λ10 steps3 | 82 | 86 | 93 | 489 | 543 |
+| cic4 grid256 λ100 steps3 | 822 | 827 | 834 | 4738 | 5601 |
+| int freeze λ16 steps20 | 22 | – | – | 1091 (reuse 1006) | – |
+| FP freeze λ16 steps10 | 18 | – | – | 938 (reuse 891, +stream 1550) | – |
+
+Findings:
+- **No wall-time win regime found.** Leased CPU is 4–6× slower
+  than sequential across λ∈[0.1,1000], grid {256,1024},
+  cluster {0,0.5,0.9}, CIC-1/4, int and FP. Windows are
+  ~always Atomic (int) or Sequential+plan-build (FP), so the
+  conflict-free fast path rarely engages for deposition.
+- **Freeze+reuse does not amortise enough:** reuse recovers
+  only ~8% (int 1091→1006 ms, FP 938→891 ms over 10–20 steps);
+  per-window executor dispatch + validation dominate, not
+  evidence. The frozen sequential baseline is additionally
+  fast (identical access pattern every step).
+- **Stream budget in PIC:** banks credit (sum≈2096 over the
+  run) but changes no rung (positive-weight deposition:
+  Partial4 always certifies) and bypasses the F2 plan cache,
+  making freeze+reuse *slower* (1550 vs 891 ms). Measured,
+  documented in HANDOFF.
+- **NVPTX** remains transfer-bound (20–52× sequential at
+  grid1024; closer at λ=1000 where per-step transfers
+  amortise, still 6.6× behind).
+- Quantified break-even: leased overhead is ≈54 ns/particle
+  (evidence+validation+dispatch per 4096-window) vs 1–15 ns of
+  deposit work. A win needs ≳200 ns of *parallelisable
+  in-kernel* work per particle (e.g. multi-tap stencils with
+  expensive interpolation folded into the deposit) — outside
+  this harness's deposit phase by construction. The criterion-7
+  table therefore reads: scatter-deposit is a **documented
+  negative regime** for wall time; leased value there is
+  verified mode adaptation (CF↔Atomic per window contents,
+  measured in EVIDENCE R3), not speed.
 
 ## CIC-4 variant (cloud-in-cell, 4 deposits/particle)
 
