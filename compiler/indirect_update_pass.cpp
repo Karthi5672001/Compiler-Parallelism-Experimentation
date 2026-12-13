@@ -1431,20 +1431,19 @@ bool waveCollect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
       if (llvm::isa<llvm::AllocaInst>(sptr0)) continue;  // scalar local
       if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) { if (dbg) llvm::errs() << "wave1d fail: elemTy\n"; return false; }
       llvm::Value *sptr = stripCasts(ptr);
-      // GEP chains (optimized IR): accumulate all operands.
+      // GEP chains (optimized IR): accumulate all operands,
+      // normalising byte GEPs into access-element units.
       long long a = 0, b = 0, c = 0;
+      const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+      const long long accessBytes =
+          static_cast<long long>(DL.getTypeStoreSize(elemTy));
       llvm::Value *cur = sptr;
-      llvm::Type *chainTy = nullptr;
       bool sawGep = false;
       for (int depth = 0; depth < 16; ++depth) {
         auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(stripCasts(cur));
         if (!g) break;
         sawGep = true;
-        if (!chainTy) {
-          chainTy = g->getSourceElementType();
-        } else if (g->getSourceElementType() != chainTy) {
-          return false;
-        }
+        long long ga = 0, gc = 0;
         for (unsigned oi = 1; oi < g->getNumOperands(); ++oi) {
           long long ia = 0, ib = 0, ic = 0;
           if (!waveDecompose(g->getOperand(oi), iv, nullptr, 1, ia, ib, ic, 0,
@@ -1452,8 +1451,17 @@ bool waveCollect1D(llvm::Loop *L, llvm::ScalarEvolution &SE,
             if (dbg) llvm::errs() << "wave1d fail: decompose\n";
             return false;
           }
-          a += ia; c += ic;
+          ga += ia; gc += ic;
         }
+        const long long gepBytes = static_cast<long long>(
+            DL.getTypeStoreSize(g->getSourceElementType()));
+        if ((ga * gepBytes) % accessBytes != 0 ||
+            (gc * gepBytes) % accessBytes != 0) {
+          if (dbg) llvm::errs() << "wave1d fail: sub-element offset\n";
+          return false;
+        }
+        a += ga * gepBytes / accessBytes;
+        c += gc * gepBytes / accessBytes;
         cur = g->getPointerOperand();
       }
       if (!sawGep || !cur) { if (dbg) llvm::errs() << "wave1d fail: no gep\n"; return false; }
@@ -1553,23 +1561,21 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
       llvm::Value *sptr = stripCasts(ptr);
       if (llvm::isa<llvm::AllocaInst>(sptr)) continue;  // scalar local
       // GEP chains: optimized IR hoists row bases into separate
-      // GEPs (gep(gep(base, row), col)); accumulate every operand
-      // in the chain. All chain GEPs must share the source
-      // element type so offsets are in common element units.
+      // GEPs (gep(gep(base, row), col)) and may address in bytes
+      // (i8 / [4 x i8] GEPs on newer LLVM). Accumulate every
+      // operand, normalising each GEP's contributions from its
+      // element size into access-element units (integral only).
       long long A = 0, B = 0, C = 0;
+      const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+      const long long accessBytes =
+          static_cast<long long>(DL.getTypeStoreSize(elemTy));
       llvm::Value *cur = sptr;
-      llvm::Type *chainTy = nullptr;
       bool sawGep = false;
       for (int depth = 0; depth < 16; ++depth) {
         auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(stripCasts(cur));
         if (!g) break;
         sawGep = true;
-        if (!chainTy) {
-          chainTy = g->getSourceElementType();
-        } else if (g->getSourceElementType() != chainTy) {
-          if (dbg) llvm::errs() << "wave2d fail: chainTy mismatch\n";
-          return false;
-        }
+        long long ga = 0, gb = 0, gc = 0;
         long long stride = 1;
         llvm::Type *ty = g->getSourceElementType();
         for (unsigned oi = 1; oi < g->getNumOperands(); ++oi) {
@@ -1579,7 +1585,7 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
             if (dbg) llvm::errs() << "wave2d fail: decompose operand\n";
             return false;
           }
-          A += ia * stride; B += ib * stride; C += ic * stride;
+          ga += ia * stride; gb += ib * stride; gc += ic * stride;
           if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
             stride *= static_cast<long long>(arr->getNumElements());
             ty = arr->getElementType();
@@ -1588,6 +1594,17 @@ bool waveDetect2D(llvm::Loop *Outer, llvm::Loop *Inner,
             ty = vec->getElementType();
           }
         }
+        const long long gepBytes = static_cast<long long>(
+            DL.getTypeStoreSize(g->getSourceElementType()));
+        if ((ga * gepBytes) % accessBytes != 0 ||
+            (gb * gepBytes) % accessBytes != 0 ||
+            (gc * gepBytes) % accessBytes != 0) {
+          if (dbg) llvm::errs() << "wave2d fail: sub-element offset\n";
+          return false;
+        }
+        A += ga * gepBytes / accessBytes;
+        B += gb * gepBytes / accessBytes;
+        C += gc * gepBytes / accessBytes;
         cur = g->getPointerOperand();
       }
       if (!sawGep || !cur) { if (dbg) llvm::errs() << "wave2d fail: no gep\n"; return false; }
@@ -1964,25 +1981,53 @@ bool waveDetect2DDynamic(llvm::Loop *Outer, llvm::Loop *Inner,
       if (llvm::isa<llvm::AllocaInst>(sptr)) continue;
       if (!elemTy->isIntegerTy(32) && !elemTy->isIntegerTy(64)) return false;
       // Chained single-index GEPs: gep(gep(base, i+/-k0), j+/-k1).
+      // Element bytes per GEP recorded for byte-GEP normalisation
+      // (newer LLVM addresses in i8/[4 x i8] units).
+      const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+      const long long accessBytes =
+          static_cast<long long>(DL.getTypeStoreSize(elemTy));
       std::vector<llvm::Value *> chain;
+      std::vector<long long> chainBytes;
       llvm::Value *cur = sptr;
       while (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(stripCasts(cur))) {
         if (g->getNumOperands() != 2) return false;
         chain.push_back(g->getOperand(1));
+        chainBytes.push_back(static_cast<long long>(
+            DL.getTypeStoreSize(g->getSourceElementType())));
         cur = g->getPointerOperand();
       }
       long long flatK0 = 0, flatK1 = 0;
       llvm::Value *flatMult = nullptr;
       // Fold every GEP-chain operand (optimized IR splits the
       // flat index across chained GEPs); each must decompose.
+      // Row offsets are in row units (unscaled); column constants
+      // scale by gepBytes/accessBytes and must stay integral.
       bool flatForm = !chain.empty();
-      for (auto *opnd : chain) {
-        if (!waveFlatDecomp(opnd, ivo, ivi, loopIVAlloca(Outer),
-                            loopIVAlloca(Inner), 1, flatK0, flatK1,
-                            flatMult)) {
+      for (std::size_t ci = 0; ci < chain.size(); ++ci) {
+        long long tk0 = 0, tk1 = 0;
+        llvm::Value *tmult = nullptr;
+        if (!waveFlatDecomp(chain[ci], ivo, ivi, loopIVAlloca(Outer),
+                            loopIVAlloca(Inner), 1, tk0, tk1, tmult)) {
           flatForm = false;
           break;
         }
+        const long long eb = chainBytes[ci];
+        if (eb != accessBytes) {
+          if ((tk1 * eb) % accessBytes != 0) {
+            flatForm = false;
+            break;
+          }
+          tk1 = tk1 * eb / accessBytes;
+        }
+        if (tmult) {
+          if (flatMult && flatMult != tmult) {
+            flatForm = false;
+            break;
+          }
+          flatMult = tmult;
+        }
+        flatK0 += tk0;
+        flatK1 += tk1;
       }
       if (chain.size() != 2 && !flatForm) return false;
       if (flatForm) {
