@@ -556,6 +556,18 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   lease lifecycle. Suite now 61 checks, ALL PASSED in Docker,
   native WSL2 and native Windows. The previous fail-closed
   behaviour for planned FP requests is lifted.
+- M4 coverage increment + C-API broadening (2026-12-13): 1-D
+  wavefront recognizer generalised to uniform strides (any
+  coefficient ≥ 1; lag computed in iteration units; new corpus
+  `wavefront_strided1d`, parity 76% with the new case included).
+  Additive C ABI `sl_run_workload_ex` (CPU/Metal forced+cost-aware
+  as before, plus NVPTX forced/cost-aware modes 3/4) with
+  `sl_run_workload` preserved as an exact wrapper; covered by
+  `test_c_api_nvptx` (64 NVPTX checks). Driver forwards `-g*` to
+  IR generation (debug sections verified in output). Executor
+  fusion/inspector persistence and GPU wavefront/TMA remain
+  deferred (batching+pipelining already in place; measured
+  overhead is evidence/validation + managed-copy bound).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

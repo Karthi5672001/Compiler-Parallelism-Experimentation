@@ -98,7 +98,9 @@ Order by prevalence × evidence tractability:
    mixed int/fp and gather-double shapes).
 2. Stencil generality: distance vectors beyond ±1 cells (general
    affine offsets), flattened-dynamic width (runtime sqrt inference
-   exists for nested-GEP form).
+   exists for nested-GEP form). Status 2026-12-13: 1-D uniform-
+   stride recognition done (`wavefront_strided1d` corpus); general
+   2-D affine offsets + flattened-dynamic emission remain.
 3. MLIR linalg/tensor patterns (requires MLIR-side recognizer work).
 4. Container-indirect forms — only where evidence can be exact.
 Per family: corpus first (positive + negative + `-O2` parity),

@@ -47,9 +47,9 @@ SlContext* sl_create_context(const char* contract_path) {
     }
 }
 
-int sl_run_workload(SlContext* ctx, const int* index, size_t n,
-                    uint64_t* output, size_t output_capacity,
-                    int use_metal) {
+int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
+                       uint64_t* output, size_t output_capacity,
+                       int accelerator) {
     if (!ctx || !index || !output) {
         return set_error("sl_run_workload: null argument");
     }
@@ -78,8 +78,10 @@ int sl_run_workload(SlContext* ctx, const int* index, size_t n,
 
         std::unique_ptr<ExecutionBackend> metal;
         std::unique_ptr<ExecutionBackend> metal_staged;
+        std::unique_ptr<ExecutionBackend> nvptx;
+        std::unique_ptr<ExecutionBackend> nvptx_staged;
         ExecutionBackendSet backends;
-        if (use_metal > 0) {
+        if (accelerator == 1 || accelerator == 2) {
             std::string why;
             metal = make_metal_backend(why);
             metal_staged = make_metal_staged_backend(why);
@@ -89,6 +91,17 @@ int sl_run_workload(SlContext* ctx, const int* index, size_t n,
             backends.conflict_free = metal.get();
             backends.atomic = metal.get();
             backends.staged = metal_staged.get();
+        } else if (accelerator == 3 || accelerator == 4) {
+            std::string why;
+            nvptx = make_nvptx_backend(why);
+            nvptx_staged = make_nvptx_staged_backend(why);
+            if (!nvptx || !nvptx_staged) {
+                return set_error("NVPTX unavailable: " + why);
+            }
+            backends.conflict_free = nvptx.get();
+            backends.atomic = nvptx.get();
+            backends.staged = nvptx_staged.get();
+            backends.accelerator_kind = AcceleratorKind::Nvptx;
         }
 
         ctx->last_stats = NearMemoryStats{};
@@ -96,8 +109,10 @@ int sl_run_workload(SlContext* ctx, const int* index, size_t n,
         execute_region_v5(ctx->req, idx, A, pipeline.certs,
                           pipeline.schedules, pipeline.leases, generations,
                           started, nullptr, &ctx->last_stats, true,
-                          use_metal > 0 ? &backends : nullptr,
-                          use_metal == 2 ? &ctx->model : nullptr);
+                          accelerator != 0 ? &backends : nullptr,
+                          (accelerator == 2 || accelerator == 4)
+                              ? &ctx->model
+                              : nullptr);
         if (!started) {
             return set_error("execution did not start (lease/backend check)");
         }
@@ -107,6 +122,17 @@ int sl_run_workload(SlContext* ctx, const int* index, size_t n,
     } catch (const std::exception& e) {
         return set_error(e.what());
     }
+}
+
+int sl_run_workload(SlContext* ctx, const int* index, size_t n,
+                    uint64_t* output, size_t output_capacity,
+                    int use_metal) {
+    // Legacy entry point: preserve the original mapping exactly
+    // (0 = CPU, 1 = Metal forced, 2 = Metal cost-aware, any other
+    // non-zero value = Metal forced).
+    const int accelerator = use_metal == 2 ? 2 : (use_metal > 0 ? 1 : 0);
+    return sl_run_workload_ex(ctx, index, n, output, output_capacity,
+                              accelerator);
 }
 
 const char* sl_last_error(void) {

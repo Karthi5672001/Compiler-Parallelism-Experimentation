@@ -31,6 +31,18 @@ int sl_run_workload(SlContext* ctx, const int* index, size_t n,
                     uint64_t* output, size_t output_capacity,
                     int use_metal);
 
+// Additive v1 extension: same contract, explicit accelerator choice.
+//   accelerator: 0 = CPU only
+//                1 = Metal forced (where available)
+//                2 = Metal cost-aware
+//                3 = NVPTX forced (where available)
+//                4 = NVPTX cost-aware
+// Returns -1 with sl_last_error() set when the requested backend is
+// unavailable (e.g. NVPTX without a CUDA driver/device).
+int sl_run_workload_ex(SlContext* ctx, const int* index, size_t n,
+                       uint64_t* output, size_t output_capacity,
+                       int accelerator);
+
 const char* sl_last_error(void);
 void sl_destroy_context(SlContext* ctx);
 

@@ -26,11 +26,14 @@
 // is meaningful and not a loose tolerance check.
 
 #include "semantic_leases.hpp"
+#include "semantic_leases_c.h"
 #include "test_contract.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 namespace {
@@ -947,6 +950,46 @@ void test_fp_plan_nvptx() {
     }
 }
 
+void test_c_api_nvptx() {
+    // Additive C ABI: sl_run_workload_ex with NVPTX modes (4 =
+    // cost-aware, 3 = forced) executes the contract workload on
+    // the GPU and matches the sequential work() oracle.
+    namespace fs = std::filesystem;
+    const fs::path path = fs::temp_directory_path() / "sl_nvptx_capi_contract.json";
+    {
+        std::ofstream out(path);
+        out << make_entry(1, "8899aabbccddeeff");
+    }
+    SlContext *ctx = sl_create_context(path.string().c_str());
+    check(ctx != nullptr,
+          std::string("C API context from contract file (") +
+              (ctx ? "" : sl_last_error()) + ")");
+    if (!ctx) return;
+
+    const std::size_t n = 512;
+    std::vector<int> index(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        index[i] = static_cast<int>((i * 7) % 64);
+    }
+    Data expected(64, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        expected[static_cast<std::size_t>(index[i])] +=
+            work(static_cast<long long>(i), 1);
+    }
+    for (int mode : {4, 3}) {
+        std::vector<std::uint64_t> output(64, 0);
+        const int rc = sl_run_workload_ex(ctx, index.data(), n, output.data(),
+                                          output.size(), mode);
+        check(rc == 0 && output == expected,
+              std::string("C API NVPTX workload (mode ") +
+                  std::to_string(mode) + ") matches sequential oracle" +
+                  (rc == 0 ? "" : std::string(": ") + sl_last_error()));
+    }
+    sl_destroy_context(ctx);
+    std::error_code ec;
+    fs::remove(path, ec);
+}
+
 void test_invalid_span_fails_closed(ExecutionBackend& nvptx) {
     const std::vector<int> index = {0, 1};
     Data output(index.size(), 0);
@@ -1026,6 +1069,7 @@ int run_nvptx_tests() {
     test_fp_reproducible();
     test_fp_executor_slot();
     test_fp_plan_nvptx();
+    test_c_api_nvptx();
     test_backend_stats();
     test_unsupported_modes_fail_closed(*nvptx);
     test_invalid_span_fails_closed(*nvptx);
