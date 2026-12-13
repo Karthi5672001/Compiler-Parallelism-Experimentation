@@ -585,6 +585,20 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   `wavefront_strided1d` / `wavefront_strided2d` pass; compiler
   suite green; `-O2` parity 73% (19/26, wavefront cases remain
   standalone-only per the PipelineStartEP measurement).
+- M4/P3 increments (2026-12-13): flattened-dynamic wavefront
+  emission confirmed already working via the dynamic detector
+  (corpus `wavefront_dynflat`); wavefront residual emission
+  bound widened ±4→±8 cells (emission heuristic only; runtime
+  verification is data-driven and fail-closed; corpus
+  `wavefront_wide2d`); `o2_parity.sh` now reports indirect-family
+  emission separately (100%) and CI gates on indirect ≥90%.
+  MLIR `linalg.generic` recognizer added (single parallel
+  iterator, indirect-update RMW body matched directly rather
+  than trusting indexing maps; modern `linalg.index` and legacy
+  block-arg induction forms both handled; generics nested in
+  scf/affine loops left to the loop walkers). Corpus
+  `mlir/tests/linalg_indirect.mlir`; MLIR suites green on LLVM
+  18 and 20.1.8.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

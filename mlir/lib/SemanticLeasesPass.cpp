@@ -24,6 +24,8 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -1016,6 +1018,213 @@ bool matchLoop(Operation *loop, Value inductionVar,
   return found;
 }
 
+
+// Linalg generic recognizer (Scaling S4): a single-iterator
+// parallel linalg.generic whose body is the indirect-update RMW
+// shape (load index, load/combine/store on the output). The
+// indexing maps are not trusted -- the body pattern is matched
+// directly and the runtime inspector re-verifies everything.
+bool matchLinalgGeneric(linalg::GenericOp generic, DetectedRegion &info) {
+  {
+    auto itTypes = generic.getIteratorTypesArray();
+    if (itTypes.size() != 1 ||
+        itTypes[0] != mlir::utils::IteratorType::parallel) {
+      return false;
+    }
+  }
+  if (generic.getInputs().empty() || generic.getOutputs().size() != 1) {
+    return false;
+  }
+  Operation *genericOp = generic.getOperation();
+  Region &region = genericOp->getRegion(0);
+  if (region.getBlocks().size() != 1) return false;
+  Block &body = region.front();
+  if (body.getNumArguments() < 1) return false;
+  // Peel index casts when comparing against the iterator argument.
+  auto peel = [](Value v) {
+    while (Operation *def = v.getDefiningOp()) {
+      if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(def) &&
+          def->getNumOperands() == 1) {
+        v = def->getOperand(0);
+      } else {
+        break;
+      }
+    }
+    return v;
+  };
+  // Induction value: modern linalg.generic bodies take payload
+  // arguments only and materialise iterators via linalg.index;
+  // classic bodies pass the induction variable as argument 0.
+  Value iterArg;
+  genericOp->walk([&](linalg::IndexOp idxOp) {
+    if (!iterArg && idxOp.getDim() == 0) iterArg = idxOp.getResult();
+  });
+  if (!iterArg) {
+    if (body.getNumArguments() < 1) return false;
+    iterArg = body.getArgument(0);
+  }
+
+  bool unknownCalls = false;
+  genericOp->walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
+    if (isa<func::CallOp, func::CallIndirectOp>(op)) {
+      unknownCalls = true;
+    }
+    return WalkResult::advance();
+  });
+
+  bool found = false;
+  genericOp->walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
+    auto store = dyn_cast<memref::StoreOp>(op);
+    if (!store) {
+      return WalkResult::advance();
+    }
+    Operation *valDef = store.getValue().getDefiningOp();
+    if (!valDef || !store.getValue().getType().isInteger(64)) {
+      return WalkResult::advance();
+    }
+    std::string reduction;
+    Value deltaOperand;
+    bool isOverwrite = false;
+    auto operandIsReload = [&](Value operand) {
+      Operation *def = operand.getDefiningOp();
+      if (!def) {
+        return false;
+      }
+      if (auto load = dyn_cast<memref::LoadOp>(def)) {
+        return sameAddress(load.getMemref(), load.getIndices(),
+                           store.getMemref(), store.getIndices());
+      }
+      if (auto load = dyn_cast<affine::AffineLoadOp>(def)) {
+        return sameAddress(load.getMemref(), load.getIndices(),
+                           store.getMemref(), store.getIndices());
+      }
+      return false;
+    };
+    if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::MinSIOp,
+            arith::MinUIOp, arith::MaxSIOp, arith::MaxUIOp>(valDef)) {
+      reduction = isa<arith::AddIOp>(valDef)
+                      ? "addition"
+                      : isa<arith::SubIOp>(valDef)
+                            ? "subtraction"
+                            : isa<arith::XOrIOp>(valDef)
+                                  ? "xor"
+                                  : isa<arith::MinSIOp, arith::MinUIOp>(valDef)
+                                        ? "min"
+                                        : "max";
+      bool foundReload = false;
+      for (Value operand : valDef->getOperands()) {
+        if (operandIsReload(operand)) {
+          deltaOperand = operand == valDef->getOperand(0)
+                             ? valDef->getOperand(1)
+                             : valDef->getOperand(0);
+          foundReload = true;
+        }
+      }
+      if (!foundReload) {
+        return WalkResult::advance();
+      }
+    } else if (isa<memref::LoadOp, affine::AffineLoadOp>(valDef)) {
+      reduction = "overwrite";
+      isOverwrite = true;
+      deltaOperand = store.getValue();
+    } else {
+      return WalkResult::advance();
+    }
+
+    for (Value indexValue : store.getIndices()) {
+      Value indexSubscript;
+      Value indexMemref = findIndexLoad(indexValue, &indexSubscript);
+      if (!indexMemref) {
+        continue;
+      }
+      // The index stream must be the generic's first input,
+      // indexed by the iterator argument.
+      if (indexMemref != generic.getInputs()[0]) {
+        continue;
+      }
+      if (peel(indexSubscript) != peel(iterArg)) {
+        continue;
+      }
+      if (store.getMemref() != generic.getOutputs()[0]) {
+        continue;
+      }
+      std::string alias = "required";
+      if (resolveMemrefBase(indexMemref) ==
+          resolveMemrefBase(store.getMemref())) {
+        bool proved = false;
+        const auto indexRange = staticMemrefRange(indexMemref);
+        const auto outputRange = staticMemrefRange(store.getMemref());
+        if (indexRange && outputRange &&
+            rangesDisjoint(*indexRange, *outputRange)) {
+          proved = true;
+        } else {
+          const auto dynIndex = affineMemrefRange(indexMemref);
+          const auto dynOutput = affineMemrefRange(store.getMemref());
+          proved = dynIndex && dynOutput &&
+                   affineRangesDisjoint(*dynIndex, *dynOutput);
+        }
+        if (!proved) {
+          continue;
+        }
+        alias = "proved_disjoint";
+      }
+      info.loop = genericOp;
+      info.indexBaseValue = indexMemref;
+      info.outputBaseValue = store.getMemref();
+      info.indexExpr = classifyIndexExpression(indexSubscript, iterArg);
+      info.indexExpr.iv = "iv";
+      info.indexExpr.form = indexExpressionForm(info.indexExpr);
+      info.indexOutputAlias = alias;
+      info.reduction = reduction;
+      if (isOverwrite) {
+        info.deltaKind = "array";
+        if (auto load = dyn_cast<memref::LoadOp>(valDef)) {
+          info.deltaBaseValue = load.getMemref();
+        } else if (auto load = dyn_cast<affine::AffineLoadOp>(valDef)) {
+          info.deltaBaseValue = load.getMemref();
+        }
+      } else if (auto constant =
+                     deltaOperand.getDefiningOp<arith::ConstantOp>()) {
+        if (auto intAttr =
+                llvm::dyn_cast<IntegerAttr>(constant.getValueAttr())) {
+          info.deltaKind = "constant";
+          info.deltaConstant = intAttr.getInt();
+        }
+      } else if (auto load =
+                     deltaOperand.getDefiningOp<memref::LoadOp>()) {
+        info.deltaKind = "array";
+        info.deltaBaseValue = load.getMemref();
+      } else if (auto load =
+                     deltaOperand.getDefiningOp<affine::AffineLoadOp>()) {
+        info.deltaKind = "array";
+        info.deltaBaseValue = load.getMemref();
+      }
+      {
+        bool masked = false;
+        for (Operation *ancestor = store; ancestor && ancestor != genericOp;
+             ancestor = ancestor->getParentOp()) {
+          if (isa<scf::IfOp>(ancestor)) {
+            masked = true;
+            break;
+          }
+        }
+        info.masked = masked;
+      }
+      info.unknownCalls = unknownCalls;
+      if (auto shaped = dyn_cast<ShapedType>(store.getMemref().getType())) {
+        if (shaped.getRank() >= 1 &&
+            shaped.getDimSize(0) != ShapedType::kDynamic) {
+          info.tripCount = shaped.getDimSize(0);
+        }
+      }
+      found = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
 std::string requirementsJson(int regionId, const DetectedRegion &info) {
   const long long window =
       info.tripCount > 0 ? std::min<long long>(4096, info.tripCount) : 4096;
@@ -1730,6 +1939,19 @@ struct SemanticLeasesPass
       });
       function.walk([&](affine::AffineForOp loop) {
         consider(loop, loop.getInductionVar(), affineTripCount(loop));
+      });
+      function.walk([&](linalg::GenericOp generic) {
+        // Generics nested inside an scf/affine loop are handled by
+        // the loop walkers above; only top-level generics are new.
+        for (Operation *a = generic.getOperation(); a;
+             a = a->getParentOp()) {
+          if (isa<scf::ForOp, affine::AffineForOp>(a)) return;
+        }
+        DetectedRegion info;
+        if (matchLinalgGeneric(generic, info)) {
+          info.functionName = function.getSymName().str();
+          functionRegions.push_back(info);
+        }
       });
 
       detectWavefrontMLIR(function, functionRegions);
