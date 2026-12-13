@@ -50,6 +50,9 @@ class SemanticLeases < Formula
     # above consumes the build-tree directory on current Homebrew
     # (ENOENT at dir_chdir0 when installing from it afterwards).
     include.install libexec/"semantic-leases-v5_16/include" => "semantic-leases"
+    # The driver script is 0644 in git/tarball; the bin symlink
+    # target must be executable (test block caught this).
+    chmod 0755, libexec/"scripts/semantic-leases-clang.sh"
     bin.install_symlink libexec/"scripts/semantic-leases-clang.sh" => "semantic-leases-clang"
   end
 
