@@ -120,6 +120,16 @@ METAL_OBJ =
 METAL_LDFLAGS =
 METAL_TARGET =
 endif
+
+# Sanitised builds must compile the Metal TU with the sanitizer
+# flags too: reusing the plain metal_backend.o would leave its
+# ASan container annotations inactive (the FP-plan driver copies
+# need __sanitizer_annotate_contiguous_container under ASan).
+ifeq ($(UNAME_S),Darwin)
+METAL_SAN_OBJ = src/metal_backend_san.o
+else
+METAL_SAN_OBJ =
+endif
 OBJ += $(METAL_OBJ)
 
 contract_test: $(OBJ) $(METADATA_OBJ)
@@ -136,6 +146,11 @@ ifeq ($(UNAME_S),Darwin)
 src/%.o: src/%.mm include/semantic_leases.hpp
 	$(CXX) $(CXXFLAGS) -fobjc-arc $(INCLUDES) -c $< -o $@
 endif
+
+src/metal_backend_san.o: src/metal_backend.mm include/semantic_leases.hpp
+	$(CXX) -std=c++17 -O1 -g -fopenmp \
+	  -fsanitize=address,undefined -fno-omit-frame-pointer \
+	  -fobjc-arc $(INCLUDES) -c $< -o $@
 
 $(METADATA_DIR):
 	mkdir -p $(METADATA_DIR)
@@ -186,10 +201,10 @@ metal: contract_test
 
 # Address/undefined-behaviour sanitised build (excludes the embedded
 # metadata object, which is not instrumented).
-sanitize:
+sanitize: $(METAL_SAN_OBJ)
 	$(CXX) -std=c++17 -O1 -g -fopenmp \
 	  -fsanitize=address,undefined -fno-omit-frame-pointer \
-	  $(INCLUDES) $(SRC) $(METAL_OBJ) -o contract_test_san \
+	  $(INCLUDES) $(SRC) $(METAL_SAN_OBJ) -o contract_test_san \
 	  $(LDFLAGS) $(METAL_LDFLAGS)
 
 # ThreadSanitizer is a separate build: it cannot be combined with
