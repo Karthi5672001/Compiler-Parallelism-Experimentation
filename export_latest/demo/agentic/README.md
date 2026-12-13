@@ -182,3 +182,28 @@ timing spike; median-of-3 fixed it).
   10% of a *single* run's saving but amortises to ~0 over
   repeated executions of an accepted proposal (the
   deployment case). Reported both ways, per the gate text.
+
+## Phase 3b results: IR-level loop fusion (2026-12-13)
+
+New `indirect-update-fuse` pass (function pass, opt-in via
+`-passes=...`, never in EP): fuses adjacent dual-scatter
+loops on promoted IR when trip counts/index expressions
+match (SCEV), outputs are AA-disjoint, no load in either
+loop may alias the other loop's output, single-store
+straight-line bodies, no escaping SSA values. Shared
+exit/header block shape handled. The fused loop is then
+recognised as two regions by the indirect-update pass.
+
+Gates (`compiler/tests/run_tests.sh`, LLVM 18 WSL2; plugin
+also compile-verified under MSYS2/LLVM 23):
+- `dual_scatter` (restrict): **fused**, runtime equivalence
+  vs unfused binary PASS (identical checksum).
+- `dual_alias` (no restrict): refused.
+- `dual_diff_trip`: refused.
+- `dual_cross` (second loop reads first output): refused.
+- Full LLVM suite 79 PASS.
+
+This is the larger transform space K3 needs: random search
+must now also hit the narrow legality conjunction (trip +
+index + disjointness + no cross-loads), where policy-style
+repair from reason codes has something to work against.

@@ -22,9 +22,13 @@ body fusion deferred.
 (calibration + unseen-seed streams), split A/B (B geomean
 2.369 >= 0.8*A PASS, single-workload geomeans caveated),
 K3 re-measured in enlarged space - still not met on median
-steps (random median 1; policy bounded <=2). Remaining:
-Phase 3b IR-level fusion + K3 re-test there, external-LLM
-benchmarking under the same protocol.
+steps (random median 1; policy bounded <=2).
+**Phase 3b DONE 2026-12-13**: IR-level dual-scatter loop
+fusion pass (`indirect-update-fuse`, promoted IR, proved
+legality conjunction; fused loop emits 2 regions; runtime
+equivalence gated; LLVM 18 suite 79 PASS + MSYS2/LLVM 23
+compile-verified). Remaining: K3 re-test in the fusion
+space, external-LLM benchmarking under the same protocol.
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).
 

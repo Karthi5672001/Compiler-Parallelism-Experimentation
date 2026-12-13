@@ -34,6 +34,7 @@
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/JSON.h"
@@ -3020,6 +3021,396 @@ bool automate_one_region(llvm::Module &M, RegionInfo &info,
   return true;
 }
 
+// ---- Plan P Phase 3b: adjacent dual-scatter loop fusion ----
+//
+// Fuses two adjacent loops of the shape
+//   for (i) A[idx[i]] += w1[i];   for (i) B[idx[i]] += w2[i];
+// into one loop when every legality condition is proved:
+// identical trip counts and index expressions, AA-disjoint
+// outputs, no load in either loop may alias the other loop's
+// output, no SSA values escape the second loop, single-store
+// bodies with straight-line block chains. The fused loop is
+// then recognised by the indirect-update pass as two regions
+// sharing one evidence pass at run time. Deliberately
+// conservative: any doubt refuses (original loops untouched).
+// Promoted (post-mem2reg) IR is the supported input shape.
+// Opt-in via -passes=indirect-update-fuse (never in EP).
+bool fuseDebugEnabled() {
+  static const bool d = std::getenv("SL_FUSE_DEBUG") != nullptr;
+  return d;
+}
+
+bool fuseExprEqual(llvm::Value *x, llvm::Value *y, llvm::Value *from,
+                   llvm::Value *to, llvm::Function &F, int depth = 0) {
+  if (!x || !y || depth > 8) return false;
+  x = stripCasts(x);
+  y = stripCasts(y);
+  if (x == from) return y == to;
+  if (x == y) return true;
+  if (auto *xb = llvm::dyn_cast<llvm::BinaryOperator>(x)) {
+    auto *yb = llvm::dyn_cast<llvm::BinaryOperator>(y);
+    if (!yb || xb->getOpcode() != yb->getOpcode() ||
+        xb->getNumOperands() != yb->getNumOperands() ||
+        xb->getType() != yb->getType())
+      return false;
+    for (unsigned i = 0; i < xb->getNumOperands(); ++i) {
+      if (!fuseExprEqual(xb->getOperand(i), yb->getOperand(i), from, to, F,
+                         depth + 1))
+        return false;
+    }
+    return true;
+  }
+  if (auto *xc = llvm::dyn_cast<llvm::ConstantInt>(x)) {
+    auto *yc = llvm::dyn_cast<llvm::ConstantInt>(y);
+    return yc && xc->getType() == yc->getType() &&
+           xc->getValue() == yc->getValue();
+  }
+  if (auto *xg = llvm::dyn_cast<llvm::GetElementPtrInst>(x)) {
+    auto *yg = llvm::dyn_cast<llvm::GetElementPtrInst>(y);
+    if (!yg || xg->getNumOperands() != yg->getNumOperands() ||
+        xg->getSourceElementType() != yg->getSourceElementType())
+      return false;
+    if (resolveUnderlying(xg->getOperand(0), F) !=
+        resolveUnderlying(yg->getOperand(0), F))
+      return false;
+    for (unsigned i = 1; i < xg->getNumOperands(); ++i) {
+      if (!fuseExprEqual(xg->getOperand(i), yg->getOperand(i), from, to, F,
+                         depth + 1))
+        return false;
+    }
+    return true;
+  }
+  if (auto *xl = llvm::dyn_cast<llvm::LoadInst>(x)) {
+    auto *yl = llvm::dyn_cast<llvm::LoadInst>(y);
+    return yl && xl->getType() == yl->getType() &&
+           fuseExprEqual(xl->getPointerOperand(), yl->getPointerOperand(),
+                         from, to, F, depth + 1);
+  }
+  return false;
+}
+
+struct FuseSingleStore {
+  llvm::StoreInst *store = nullptr;
+  llvm::LoadInst *indexLoad = nullptr;
+  llvm::Value *outBase = nullptr;
+  llvm::Value *indexExpr = nullptr;
+  std::vector<llvm::LoadInst *> loads;
+};
+
+bool fuseCollectStore(llvm::Loop *L, llvm::Function &F,
+                      FuseSingleStore &out) {
+  for (llvm::BasicBlock *bb : L->blocks()) {
+    for (llvm::Instruction &inst : *bb) {
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        llvm::Function *callee = call->getCalledFunction();
+        if (!callee || !callee->isIntrinsic()) return false;
+      } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (out.store) return false;
+        out.store = st;
+      } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+        out.loads.push_back(ld);
+      }
+    }
+  }
+  if (!out.store) return false;
+  llvm::Value *storePtr = out.store->getPointerOperand();
+  llvm::Value *storeVal = stripCasts(out.store->getValueOperand());
+  auto *binop = llvm::dyn_cast<llvm::BinaryOperator>(storeVal);
+  if (!binop ||
+      (binop->getOpcode() != llvm::Instruction::Add &&
+       binop->getOpcode() != llvm::Instruction::FAdd))
+    return false;
+  bool hasReload = false;
+  for (unsigned i = 0; i < binop->getNumOperands(); ++i) {
+    if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(
+            stripCasts(binop->getOperand(i)))) {
+      if (ld->getPointerOperand() == storePtr) hasReload = true;
+    }
+  }
+  if (!hasReload) return false;
+  auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(stripCasts(storePtr));
+  if (!gep || gep->getNumOperands() < 2) return false;
+  out.indexExpr = gep->getOperand(gep->getNumOperands() - 1);
+  out.indexLoad = findIndexLoad(out.indexExpr);
+  if (!out.indexLoad) return false;
+  out.outBase = resolveUnderlying(gep->getOperand(0), F);
+  return out.outBase != nullptr;
+}
+
+// Portable latch finder (getLatchBlock/getLoopLatch naming
+// differs across LLVM versions).
+llvm::BasicBlock *fuseLatch(llvm::Loop *L) {
+  for (llvm::BasicBlock *bb : L->blocks()) {
+    auto *term = bb->getTerminator();
+    if (!term) continue;
+    for (unsigned i = 0; i < term->getNumSuccessors(); ++i) {
+      if (term->getSuccessor(i) == L->getHeader()) return bb;
+    }
+  }
+  return nullptr;
+}
+
+bool fuseBlockHasPhi(llvm::BasicBlock *bb) {
+  for (llvm::Instruction &inst : *bb) {
+    if (!llvm::isa<llvm::PHINode>(inst)) break;
+    return true;
+  }
+  return false;
+}
+
+bool fuseTryPair(llvm::Function &F, llvm::Loop *L1, llvm::Loop *L2,
+                 llvm::ScalarEvolution &SE, llvm::AAResults &AA,
+                 llvm::LoopInfo &LI) {
+  auto refuse = [&](const char *why) {
+    if (fuseDebugEnabled()) {
+      llvm::errs() << "indirect-update-fuse: skip " << why
+                   << " function=" << F.getName() << "\n";
+    }
+    return false;
+  };
+  llvm::BasicBlock *exit1 = L1->getExitBlock();
+  llvm::BasicBlock *exit2 = L2->getExitBlock();
+  if (!exit1 || !exit2) return refuse("no_exit_block");
+  // Shared exit/header block (clang shape: L1's exit block is
+  // directly L2's header, preds = {L1 header, L2 latch}).
+  const bool sharedBlock = (exit1 == L2->getHeader());
+  if (sharedBlock) {
+    llvm::BasicBlock *latch2pre = fuseLatch(L2);
+    bool hasH1 = false, hasLatch2 = false;
+    int npreds = 0;
+    for (auto pit = llvm::pred_begin(exit1); pit != llvm::pred_end(exit1);
+         ++pit) {
+      llvm::BasicBlock *p = *pit;
+      ++npreds;
+      if (p == L1->getHeader()) hasH1 = true;
+      if (p == latch2pre) hasLatch2 = true;
+    }
+    if (npreds != 2 || !hasH1 || !hasLatch2)
+      return refuse("shared_preds");
+  } else {
+    if (exit1->getSingleSuccessor() != L2->getHeader())
+      return refuse("not_adjacent");
+    if (exit1->getSinglePredecessor() != fuseLatch(L1))
+      return refuse("exit1_preds");
+    if (L2->getHeader()->getSinglePredecessor() != exit1)
+      return refuse("header_preds");
+  }
+  if (fuseBlockHasPhi(exit2)) return refuse("exit2_phis");
+
+  auto pickIV = [&](llvm::Loop *L) -> llvm::Value * {
+    llvm::Value *found = nullptr;
+    for (llvm::Value *cand : waveIVCandidates(L, SE)) {
+      auto *ar = llvm::dyn_cast<llvm::SCEVAddRecExpr>(SE.getSCEV(cand));
+      if (ar && ar->getLoop() == L) {
+        if (found) return nullptr;  // ambiguous multi-IV loop
+        found = cand;
+      }
+    }
+    return found;
+  };
+  llvm::Value *iv1 = pickIV(L1);
+  llvm::Value *iv2 = pickIV(L2);
+  if (!iv1 || !iv2) return refuse("no_iv");
+  bool headerPhiOk = true;
+  int phiCount = 0;
+  for (llvm::PHINode &phi : L2->getHeader()->phis()) {
+    ++phiCount;
+    if (&phi != iv2) headerPhiOk = false;
+  }
+  if (!headerPhiOk || phiCount != 1) return refuse("extra_header_phi");
+  auto *ar1 = llvm::dyn_cast<llvm::SCEVAddRecExpr>(SE.getSCEV(iv1));
+  auto *ar2 = llvm::dyn_cast<llvm::SCEVAddRecExpr>(SE.getSCEV(iv2));
+  if (!ar1 || !ar2 || ar1->getLoop() != L1 || ar2->getLoop() != L2)
+    return refuse("iv_not_addrec");
+  auto isOneStep = [&](const llvm::SCEVAddRecExpr *ar) {
+    auto *c = llvm::dyn_cast<llvm::SCEVConstant>(ar->getOperand(1));
+    return c && c->getAPInt().isOne();
+  };
+  if (!isOneStep(ar1) || !isOneStep(ar2)) return refuse("step_not_one");
+  const llvm::SCEV *start1 = ar1->getStart();
+  const llvm::SCEV *start2 = ar2->getStart();
+  bool startsEqual = start1 == start2;
+  if (!startsEqual) {
+    auto *c1 = llvm::dyn_cast<llvm::SCEVConstant>(start1);
+    auto *c2 = llvm::dyn_cast<llvm::SCEVConstant>(start2);
+    startsEqual = c1 && c2 && c1->getAPInt() == c2->getAPInt();
+  }
+  if (!startsEqual) return refuse("start_mismatch");
+  const llvm::SCEV *trip1 = SE.getBackedgeTakenCount(L1);
+  const llvm::SCEV *trip2 = SE.getBackedgeTakenCount(L2);
+  if (!trip1 || llvm::isa<llvm::SCEVUnknown>(trip1) || trip1 != trip2)
+    return refuse("trip_mismatch");
+
+  // L2 block chain: header -> body... -> latch, all straight-line.
+  llvm::BasicBlock *header = L2->getHeader();
+  llvm::BasicBlock *latch = fuseLatch(L2);
+  if (!header || !latch) return refuse("no_latch");
+  std::vector<llvm::BasicBlock *> bodyChain;
+  {
+    // Walk the straight-line chain from the header's in-loop
+    // successor until the backedge to the header. The final
+    // block (whose successor is the header) is the de-facto
+    // latch and its ops are part of the body (clang merges
+    // body+latch into one block in the common case).
+    llvm::BasicBlock *cur = nullptr;
+    auto *hterm = header->getTerminator();
+    for (unsigned i = 0; i < hterm->getNumSuccessors(); ++i) {
+      llvm::BasicBlock *succ = hterm->getSuccessor(i);
+      if (L2->contains(succ)) {
+        if (cur) return refuse("header_multi_body");
+        cur = succ;
+      }
+    }
+    if (!cur) return refuse("header_no_body");
+    while (true) {
+      bodyChain.push_back(cur);
+      if (bodyChain.size() > 8) return refuse("body_too_long");
+      llvm::BasicBlock *next = cur->getSingleSuccessor();
+      if (!next) return refuse("body_branch");
+      if (next == header) break;
+      if (!L2->contains(next)) return refuse("chain_escapes");
+      cur = next;
+    }
+  }
+
+  FuseSingleStore s1, s2;
+  if (!fuseCollectStore(L1, F, s1)) return refuse("loop1_shape");
+  if (!fuseCollectStore(L2, F, s2)) return refuse("loop2_shape");
+  if (!fuseExprEqual(s2.indexExpr, s1.indexExpr, iv2, iv1, F))
+    return refuse("index_expr_mismatch");
+  if (!fuseExprEqual(s2.indexLoad->getPointerOperand(),
+                     s1.indexLoad->getPointerOperand(), iv2, iv1, F))
+    return refuse("index_load_mismatch");
+  if (s1.outBase == s2.outBase) return refuse("same_output");
+  if (AA.alias(s1.outBase, s2.outBase) != llvm::AliasResult::NoAlias)
+    return refuse("outputs_may_alias");
+  for (llvm::LoadInst *ld : s2.loads) {
+    llvm::Value *base = resolveUnderlying(ld->getPointerOperand(), F);
+    if (!base || AA.alias(base, s1.outBase) != llvm::AliasResult::NoAlias)
+      return refuse("loop2_load_may_alias_loop1_output");
+  }
+  for (llvm::LoadInst *ld : s1.loads) {
+    llvm::Value *base = resolveUnderlying(ld->getPointerOperand(), F);
+    if (!base || AA.alias(base, s2.outBase) != llvm::AliasResult::NoAlias)
+      return refuse("loop1_load_may_alias_loop2_output");
+  }
+  // No L1-defined SSA used inside L2 (other than memory), and no
+  // L2-defined value used outside L2's blocks.
+  std::vector<llvm::BasicBlock *> l2blocks(L2->blocks().begin(),
+                                           L2->blocks().end());
+  auto inL2 = [&](llvm::BasicBlock *bb) {
+    return std::find(l2blocks.begin(), l2blocks.end(), bb) != l2blocks.end();
+  };
+  for (llvm::BasicBlock *bb : l2blocks) {
+    for (llvm::Instruction &inst : *bb) {
+      if (llvm::isa<llvm::PHINode>(inst)) continue;
+      for (llvm::Value *op : inst.operands()) {
+        auto *def = llvm::dyn_cast<llvm::Instruction>(stripCasts(op));
+        if (def && LI.getLoopFor(def->getParent()) == L1)
+          return refuse("loop2_uses_loop1_ssa");
+      }
+      for (llvm::User *u : inst.users()) {
+        auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+        if (!ui || !inL2(ui->getParent()))
+          return refuse("loop2_value_escapes");
+      }
+    }
+  }
+
+  // Transform: clone L2 body chain into L1's latch (before its
+  // terminator), rewire L1 exit to L2's exit, erase L2 blocks.
+  // Manual clone+remap (portable across LLVM 18/23; IRMapping
+  // based Instruction::clone is newer-API only).
+  std::map<llvm::Value *, llvm::Value *> vmap;
+  vmap[iv2] = iv1;
+  if (s2.indexLoad != s1.indexLoad) vmap[s2.indexLoad] = s1.indexLoad;
+  llvm::BasicBlock *latch1 = fuseLatch(L1);
+  if (!latch1) return refuse("no_latch1");
+  llvm::Instruction *latchTerm = latch1->getTerminator();
+  for (llvm::BasicBlock *bb : bodyChain) {
+    for (llvm::Instruction &inst : *bb) {
+      if (inst.isTerminator() || llvm::isa<llvm::PHINode>(inst)) continue;
+      llvm::Instruction *clone = inst.clone();
+      clone->insertBefore(latchTerm);
+      for (unsigned oi = 0; oi < clone->getNumOperands(); ++oi) {
+        auto it = vmap.find(clone->getOperand(oi));
+        if (it != vmap.end()) clone->setOperand(oi, it->second);
+      }
+      vmap[&inst] = clone;
+    }
+  }
+  if (sharedBlock) {
+    // L1 header's exit edge pointed at the shared block (L2's
+    // header); redirect it to L2's exit block.
+    auto *h1term = L1->getHeader()->getTerminator();
+    for (unsigned i = 0; i < h1term->getNumSuccessors(); ++i) {
+      if (h1term->getSuccessor(i) == exit1)
+        h1term->setSuccessor(i, exit2);
+    }
+  } else {
+    exit1->getTerminator()->setSuccessor(0, exit2);
+  }
+  // Erase header first (its PHIs are the only users of latch
+  // values outside the loop), then the remaining blocks.
+  {
+    std::vector<llvm::BasicBlock *> eraseOrder;
+    eraseOrder.push_back(L2->getHeader());
+    for (llvm::BasicBlock *bb : l2blocks) {
+      if (bb != L2->getHeader()) eraseOrder.push_back(bb);
+    }
+    for (llvm::BasicBlock *bb : eraseOrder) bb->eraseFromParent();
+  }
+  if (fuseDebugEnabled()) {
+    llvm::errs() << "indirect-update-fuse: fused loops in "
+                 << F.getName() << "\n";
+  }
+  return true;
+}
+
+struct IndirectUpdateFusePass
+    : public llvm::PassInfoMixin<IndirectUpdateFusePass> {
+  // Function pass so mixed pipelines parse at both levels
+  // (module callback wraps it in an adaptor; see registerPass).
+  llvm::PreservedAnalyses run(llvm::Function &F,
+                              llvm::FunctionAnalysisManager &FAM) {
+    bool any = false;
+    {
+      while (true) {
+        llvm::LoopInfo &LI = FAM.getResult<llvm::LoopAnalysis>(F);
+        llvm::ScalarEvolution &SE =
+            FAM.getResult<llvm::ScalarEvolutionAnalysis>(F);
+        llvm::AAResults &AA = FAM.getResult<llvm::AAManager>(F);
+        std::vector<llvm::Loop *> tops;
+        for (auto it = LI.begin(); it != LI.end(); ++it) tops.push_back(*it);
+        // LoopInfo iteration order is not program order (observed
+        // reversed on clang output); sort by header position.
+        {
+          std::map<llvm::BasicBlock *, unsigned> blockIndex;
+          unsigned bi = 0;
+          for (llvm::BasicBlock &bb : F) blockIndex[&bb] = bi++;
+          std::sort(tops.begin(), tops.end(),
+                    [&](llvm::Loop *a, llvm::Loop *b) {
+                      return blockIndex[a->getHeader()] <
+                             blockIndex[b->getHeader()];
+                    });
+        }
+        bool did = false;
+        for (std::size_t i = 0; i + 1 < tops.size(); ++i) {
+          if (fuseTryPair(F, tops[i], tops[i + 1], SE, AA, LI)) {
+            did = true;
+            break;
+          }
+        }
+        if (!did) break;
+        any = true;
+        FAM.invalidate(F, llvm::PreservedAnalyses::none());
+      }
+    }
+    return any ? llvm::PreservedAnalyses::none()
+               : llvm::PreservedAnalyses::all();
+  }
+};
+
 struct IndirectUpdateModulePass
     : public llvm::PassInfoMixin<IndirectUpdateModulePass> {
   llvm::PreservedAnalyses run(llvm::Module &M,
@@ -3147,11 +3538,28 @@ bool registerPass(const llvm::StringRef &name,
     MPM.addPass(IndirectUpdateModulePass());
     return true;
   }
+  if (name == "indirect-update-fuse") {
+    MPM.addPass(
+        llvm::createModuleToFunctionPassAdaptor(IndirectUpdateFusePass()));
+    return true;
+  }
   return false;
 }
 
 void registerPlugin(llvm::PassBuilder &PB) {
   PB.registerPipelineParsingCallback(registerPass);
+  // Function-level registration so mixed pipelines such as
+  // 'mem2reg,simplifycfg,indirect-update-fuse' parse (the
+  // parser resolves names at function level inside adaptors).
+  PB.registerPipelineParsingCallback(
+      [](llvm::StringRef name, llvm::FunctionPassManager &FPM,
+         llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+        if (name == "indirect-update-fuse") {
+          FPM.addPass(IndirectUpdateFusePass());
+          return true;
+        }
+        return false;
+      });
   // Scaling S0: also run at the pipeline-start extension point
   // so default<O2>/<O3> pipelines that load this plugin get
   // contract emission in-pipeline before unrolling/vectorization

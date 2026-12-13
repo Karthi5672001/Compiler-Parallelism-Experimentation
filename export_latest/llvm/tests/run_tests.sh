@@ -427,6 +427,96 @@ check_negative_none container_vector_op
 check_positive ranked_indirect A '"row_stride_elems": 64' '"trip_count": 64'
 check_negative_none ranked_dynamic_trip
 check_negative_none ranked_bad_inner
+
+# Plan P Phase 3b: adjacent dual-scatter loop fusion on promoted
+# IR (mem2reg first). Positive fuses; negatives must refuse.
+fuse_try() {
+  local dir="$1" name="$2" expect="$3"
+  local ll="$TMP/fuse_$name.ll" out="$TMP/fuse_$name.out.ll" log="$TMP/fuse_$name.log"
+  local ok=1
+  "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -fno-discard-value-names \
+      -Xclang -disable-O0-optnone -emit-llvm -S "$HERE/$dir/$name.cpp" \
+      -o "$ll" 2>/dev/null || ok=0
+  if [[ $ok -eq 1 ]]; then
+    SL_FUSE_DEBUG=1 "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" \
+        -passes='mem2reg,simplifycfg,indirect-update-fuse' "$ll" -S \
+        -o "$out" 2>"$log" || ok=0
+  fi
+  if [[ $ok -eq 1 ]]; then
+    if [[ "$expect" == fused ]]; then
+      grep -q "fused loops" "$log" || ok=0
+    else
+      grep -q "fused loops" "$log" && ok=0
+    fi
+  fi
+  if [[ $ok -eq 1 ]]; then
+    echo "PASS: fuse $name ($expect)"
+  else
+    echo "FAIL: fuse $name (expected $expect)"; cat "$log"; failures=$((failures+1))
+  fi
+}
+fuse_try positive dual_scatter fused
+fuse_try negative dual_alias refused
+fuse_try negative dual_diff_trip refused
+fuse_try negative dual_cross refused
+
+# Runtime equivalence: fused vs unfused dual_scatter outputs.
+cat > "$TMP/fuse_driver.cpp" <<'EOF'
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+extern "C" void dual_scatter(const int *, const std::uint64_t *,
+                             const std::uint64_t *, std::uint64_t *,
+                             std::uint64_t *, long long);
+int main() {
+  const long long n = 100000;
+  const int span = 1024;
+  std::uint64_t rs = 88172645463325252ULL;
+  auto nx = [&]() {
+    rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17;
+    return rs;
+  };
+  std::vector<int> idx(n);
+  std::vector<std::uint64_t> w1(n), w2(n);
+  for (long long i = 0; i < n; ++i) {
+    idx[i] = static_cast<int>(nx() % span);
+    w1[i] = nx() % 1000;
+    w2[i] = nx() % 1000;
+  }
+  std::vector<std::uint64_t> A(span), B(span), A0(span), B0(span);
+  for (int d = 0; d < span; ++d) { A[d] = A0[d] = d * 3; B[d] = B0[d] = d * 5; }
+  dual_scatter(idx.data(), w1.data(), w2.data(), A.data(), B.data(), n);
+  // Reference: sequential unfused loops on the saved initials.
+  for (long long i = 0; i < n; ++i) A0[idx[i]] += w1[i];
+  for (long long i = 0; i < n; ++i) B0[idx[i]] += w2[i];
+  std::uint64_t sum = 0;
+  for (int d = 0; d < span; ++d) sum += A[d] * 1000003ULL + B[d];
+  std::printf("%s checksum=%llu\n", (A == A0 && B == B0) ? "PASS" : "FAIL",
+              static_cast<unsigned long long>(sum));
+  return (A == A0 && B == B0) ? 0 : 1;
+}
+EOF
+FUSE_LL="$TMP/fuse_dual_scatter.ll"
+FUSE_OUT="$TMP/fuse_dual_scatter.out.ll"
+if "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -c "$TMP/fuse_driver.cpp" -o "$TMP/fuse_driver.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" -O0 -c "$HERE/positive/dual_scatter.cpp" -o "$TMP/dual_unfused.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" "$TMP/fuse_driver.o" "$TMP/dual_unfused.o" -o "$TMP/dual_unfused" 2>/dev/null \
+   && SL_FUSE_DEBUG=1 "${OPT:-$LLVM_BIN/opt}" -load-pass-plugin="$PLUGIN" \
+        -passes='mem2reg,simplifycfg,indirect-update-fuse' "$FUSE_LL" -S -o "$FUSE_OUT" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" -c "$FUSE_OUT" -o "$TMP/dual_fused.o" 2>/dev/null \
+   && "${CLANGXX:-$LLVM_BIN/clang++}" "$TMP/fuse_driver.o" "$TMP/dual_fused.o" -o "$TMP/dual_fused" 2>/dev/null; then
+  UNFUSED_OUT=$("$TMP/dual_unfused") || true
+  FUSED_OUT=$("$TMP/dual_fused") || true
+  if [[ "$UNFUSED_OUT" == PASS* && "$UNFUSED_OUT" == "$FUSED_OUT" ]]; then
+    echo "PASS: fusion runtime equivalence ($FUSED_OUT)"
+  else
+    echo "FAIL: fusion runtime equivalence unfused=[$UNFUSED_OUT] fused=[$FUSED_OUT]"
+    failures=$((failures+1))
+  fi
+else
+  echo "FAIL: fusion runtime equivalence (build failed)"
+  failures=$((failures+1))
+fi
 check_negative_none fp_work
 check_negative_none fp_mixed_in
 check_negative_none fp_mixed_out

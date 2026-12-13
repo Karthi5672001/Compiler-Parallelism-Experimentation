@@ -988,6 +988,17 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   to ~0 over repeated executions. Plan P phases 0-4 complete
   as scoped; remaining: Phase 3b IR-level fusion, external
   LLM benchmarking, K3 re-test in Phase 3b's larger space.
+- Plan P Phase 3b IR-level fusion (2026-12-13): new
+  `indirect-update-fuse` function pass fuses adjacent
+  dual-scatter loops on promoted IR under proved conditions
+  (equal SCEV trip/index, AA-disjoint outputs, no cross-loop
+  load aliasing, single-store straight-line bodies, no
+  escaping SSA; shared exit/header block handled). Fused
+  loop emits 2 regions. Gates: positive fuses + runtime
+  equivalence vs unfused binary; alias/diff-trip/cross-read
+  negatives refuse. LLVM suite 79 PASS (WSL2/18); plugin
+  compile-verified MSYS2/LLVM 23. Remaining: K3 re-test in
+  this larger space, external-LLM benchmarking.
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.
