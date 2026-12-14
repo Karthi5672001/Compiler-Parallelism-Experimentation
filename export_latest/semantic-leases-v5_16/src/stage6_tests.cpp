@@ -2102,6 +2102,59 @@ void test_fp_multiwindow_growth() {
           "multiwindow growth: old bound violated, new bound sound");
 }
 
+void test_fp_digest_memo() {
+    SemanticRequirements req = parse_requirements(
+        make_entry(1, "8899aabbccddeeff"));
+    req.fp_error_tolerance_rel = 1e-3;
+    req.fp_error_tolerance_abs_ulps = 4.0;
+    req.work_scale = 1;
+    req.reduction_semantics =
+        SemanticRequirements::ReductionSemantics::FloatingPointRelaxed;
+
+    const long long N = 500, span = 16;
+    std::vector<int> index(static_cast<std::size_t>(N));
+    std::vector<float> deltas(static_cast<std::size_t>(N), 0.25f);
+    for (long long i = 0; i < N; ++i)
+        index[static_cast<std::size_t>(i)] =
+            static_cast<int>((i * 7) % span);
+    std::vector<float> initial(static_cast<std::size_t>(span), 1.0f);
+
+    FpDigestMemo memo;
+    FpSegmentPlan p1, p2, p3;
+    std::string why;
+    bool hit1 = true, hit2 = false;
+    check(build_fp_segment_plan(req, index, &deltas, initial, 0, N, true,
+                                p1, why, true, true, nullptr, &hit1, &memo),
+          "fp digest memo: first build succeeds");
+    check(!memo.witness_by_range.empty() && !memo.delta_by_range.empty(),
+          "fp digest memo: witness+delta digests memoised");
+    check(build_fp_segment_plan(req, index, &deltas, initial, 0, N, true,
+                                p2, why, true, true, nullptr, &hit2, &memo) &&
+              hit2 && p2.seg_mode == p1.seg_mode &&
+              p2.seg_bound_abs == p1.seg_bound_abs,
+          "fp digest memo: second build is an exact cache hit");
+    check(build_fp_segment_plan(req, index, &deltas, initial, 0, N, true,
+                                p3, why, true, true) &&
+              p3.seg_mode == p1.seg_mode &&
+              p3.seg_bound_abs == p1.seg_bound_abs,
+          "fp digest memo: memoised plan equals unmemoised plan");
+
+    // Pointer change must invalidate the memo (no stale digests).
+    std::vector<int> index2(static_cast<std::size_t>(N));
+    for (long long i = 0; i < N; ++i)
+        index2[static_cast<std::size_t>(i)] =
+            static_cast<int>((N - i) % span);
+    FpSegmentPlan p4, p5;
+    check(build_fp_segment_plan(req, index2, &deltas, initial, 0, N, true,
+                                p4, why, true, true, nullptr, nullptr, &memo) &&
+              memo.idx_ptr == index2.data(),
+          "fp digest memo: buffer switch resets the memo");
+    check(build_fp_segment_plan(req, index2, &deltas, initial, 0, N, true,
+                                p5, why, true, true) &&
+              p5.seg_bound_abs == p4.seg_bound_abs,
+          "fp digest memo: post-switch plan equals unmemoised plan");
+}
+
 int run_stage6_tests() {
     std::cout << "Stage 6 executor tests (V6.0)\n";
     test_cpu_backend_preserves_behaviour();
@@ -2134,6 +2187,7 @@ int run_stage6_tests() {
     test_fp_stream_budget();
     test_fp_c_api();
     test_fp_multiwindow_growth();
+    test_fp_digest_memo();
 
     if (failures == 0) {
         std::cout << "ALL STAGE 6 EXECUTOR TESTS PASSED\n";

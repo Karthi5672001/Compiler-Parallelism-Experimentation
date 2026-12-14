@@ -1154,6 +1154,8 @@ extern "C" bool sl_dispatch_region_fp_by_hash(const char* contract_path,
                                               std::int64_t capacity,
                                               const float* delta_array);
 
+struct FpDigestMemo;
+
 // Plan D Phase 3: deep re-derivation of a certified plan against
 // a certificate's FP fields (independent recomputation).
 bool validate_fp_certification(const Certificate& cert,
@@ -1167,7 +1169,8 @@ bool validate_fp_certification(const Certificate& cert,
                                std::string& why,
                                bool partial4_supported = true,
                                bool tree_supported = true,
-                               const std::vector<double>* budget_credits_in = nullptr);
+                               const std::vector<double>* budget_credits_in = nullptr,
+                                FpDigestMemo* digest_memo = nullptr);
 
 // Plan B Phase 1: level of a global iteration index.
 // width>0: (i/width + i%width); width==0: blocked 1-D chunks of
@@ -1222,6 +1225,18 @@ struct FpSegmentPlan {
     bool certified = false;
 };
 
+// Caller-owned digest memo for FpSegmentPlan cache keys:
+// witness/delta digests for (index, deltas) ranges, reused
+// across windows within one execute_region_fp call (inputs are
+// immutable during the call). Must not span caller mutation of
+// the index/delta buffers.
+struct FpDigestMemo {
+    const int* idx_ptr = nullptr;
+    const float* delta_ptr = nullptr;
+    std::map<std::pair<long long, long long>, std::string> witness_by_range;
+    std::map<std::pair<long long, long long>, std::string> delta_by_range;
+};
+
 // Absolute error bound for `mode` on a segment of n deltas with
 // scale S and |exact| estimate. +inf when the formula is invalid
 // (k*u >= 1, non-finite inputs).
@@ -1250,7 +1265,8 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                            bool partial4_supported = true,
                            bool tree_supported = true,
                            std::vector<double>* budget_credits = nullptr,
-                           bool* cache_hit_out = nullptr);
+                           bool* cache_hit_out = nullptr,
+                           FpDigestMemo* digest_memo = nullptr);
 
 // V7.0: mechanism-choice accounting for accelerator dispatch. The
 // executor increments this when an accelerator slot (conflict_free /

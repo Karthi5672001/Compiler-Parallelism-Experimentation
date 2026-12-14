@@ -1085,6 +1085,40 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   byte-sized GEPs, so chain stride is now converted through
   GEP element sizes to output-element units (MSYS2-verified
   row_stride=64 trip=64).
+- FP preflight digest memoisation: `build_fp_segment_plan` /
+  `validate_fp_certification` accept an optional caller-owned
+  `FpDigestMemo`; within one `execute_region_fp` call the index /
+  delta FNV digests are memoised by (buffer pointer, range) and
+  reused by the validation rebuild (2 of 3 digest passes saved on
+  the rebuild). The initial-values digest is deliberately not
+  memoised (executor scratch state evolves between windows);
+  a buffer-pointer change invalidates the memo. Executor suite
+  171 PASS (6 new memo checks incl. pointer-switch invalidation).
+- MLIR-side fusion (opt-in `SEMANTIC_LEASES_MLIR_FUSE=1`): port of
+  the LLVM `indirect-update-fuse` criteria to adjacent `scf.for`
+  pairs - equal bounds, step 1, single-store add-reload bodies,
+  index expressions structurally equal modulo IV, distinct
+  outputs, every touched memref a `noalias` function argument
+  (disjoint except the shared index memref). Runs before region
+  detection; fused loop emits one region per store. New FileCheck
+  tests (positive / no-noalias refusal / trip-mismatch refusal);
+  MLIR suite 49 PASS. Completion of the fusion story on both
+  frontends (LLVM + MLIR).
+- Metal span-native FP submits: `run_metal_fp_reproducible_span`
+  and `run_metal_fp_plan` take caller spans and operate in place
+  (mirrors the NVPTX FP runners); the public vector API is a thin
+  wrapper with identical semantics. `MetalFpBackend::submit_fp`
+  no longer copies subindex/output through host temp vectors or
+  memcpys results back. Compile-verified on macOS CI / LLVM 23.
+- NVPTX TMA staged graph capture: `submit_staged_tma` now routes
+  through `launch_or_graph` (mode 4; tile geometry added to
+  `GraphKey`) like every other staged path - copy-ins incl. the
+  tensormap run on the stream before capture, only the kernel
+  launch is captured, capture failure falls back to direct launch.
+  NVPTX suite 76 PASS (new repeat-submission oracle check).
+- Hosted CI at this HEAD: Linux + macOS + Mechanisation green
+  (one fix along the way: MLIR 20 removed `Attribute::dyn_cast`;
+  free-function form used, valid on LLVM 18 and 23).
 - Lifecycle formal model: 144 states / 408 transitions / 0 violations;
   the weakened model (expiry of an in-flight lease and completion before
   submission) is correctly rejected with 178 violations.

@@ -1557,29 +1557,39 @@ std::unique_ptr<ExecutionBackend> make_metal_resident_backend(
         /*queue_count=*/1, /*resident=*/true);
 }
 
-bool run_metal_fp_reproducible(const std::vector<int>& index,
-                               const std::vector<float>& initial,
-                               std::vector<float>& result,
-                               int work_scale, std::string& why) {
+// Span-native core (mirrors the NVPTX FP runners): operates
+// in place on the caller's output span; no host temp copies of
+// the index or output buffers. Only the touched destination
+// span is written back from the device buffer.
+static bool run_metal_fp_reproducible_span(const int* index,
+                                           std::size_t index_count,
+                                           float* output_data,
+                                           std::size_t output_size,
+                                           int work_scale,
+                                           std::string& why) {
     @autoreleasepool {
-        if (initial.empty()) {
+        if (output_size == 0 || output_data == nullptr) {
             why = "FP reproducible run has an empty output buffer";
             return false;
         }
-        result = initial;
-        if (index.empty()) {
+        if (index_count == 0) {
             why.clear();
             return true;
         }
-        if (index.size() > 0xffffffffULL) {
+        if (index == nullptr) {
+            why = "FP reproducible run has a null index stream";
+            return false;
+        }
+        if (index_count > 0xffffffffULL) {
             why = "FP reproducible run exceeds the 32-bit dispatch limit";
             return false;
         }
-        long long dest_min = initial.size();
+        long long dest_min = static_cast<long long>(output_size);
         long long dest_max = -1;
-        for (int dest : index) {
+        for (std::size_t i = 0; i < index_count; ++i) {
+            const int dest = index[i];
             if (dest < 0 ||
-                dest >= static_cast<long long>(initial.size())) {
+                dest >= static_cast<long long>(output_size)) {
                 why = "FP reproducible destination outside the output";
                 return false;
             }
@@ -1591,8 +1601,8 @@ bool run_metal_fp_reproducible(const std::vector<int>& index,
         // Canonical order: sort (destination, iteration) pairs so
         // each destination's slice is summed in iteration order.
         std::vector<std::pair<std::uint64_t, std::uint32_t>> pairs;
-        pairs.reserve(index.size());
-        for (std::size_t i = 0; i < index.size(); ++i) {
+        pairs.reserve(index_count);
+        for (std::size_t i = 0; i < index_count; ++i) {
             pairs.emplace_back(
                 static_cast<std::uint64_t>(index[i] - dest_min),
                 static_cast<std::uint32_t>(i));
@@ -1631,9 +1641,9 @@ bool run_metal_fp_reproducible(const std::vector<int>& index,
             why = "Metal command queue creation failed";
             return false;
         }
-        const std::size_t count = index.size();
+        const std::size_t count = index_count;
         id<MTLBuffer> index_buffer =
-            [pipelines.device newBufferWithBytes:index.data()
+            [pipelines.device newBufferWithBytes:index
                                            length:count * sizeof(int)
                                           options:MTLResourceStorageModeShared];
         id<MTLBuffer> partials_buffer =
@@ -1652,7 +1662,7 @@ bool run_metal_fp_reproducible(const std::vector<int>& index,
                                            length:seg_starts.size() * sizeof(std::uint32_t)
                                           options:MTLResourceStorageModeShared];
         id<MTLBuffer> output_buffer =
-            [pipelines.device newBufferWithBytes:initial.data() + dest_min
+            [pipelines.device newBufferWithBytes:output_data + dest_min
                                            length:static_cast<std::size_t>(span) * sizeof(float)
                                           options:MTLResourceStorageModeShared];
         id<MTLBuffer> sorted_a =
@@ -1815,11 +1825,27 @@ bool run_metal_fp_reproducible(const std::vector<int>& index,
             }
             return false;
         }
-        std::memcpy(result.data() + dest_min, output_buffer.contents,
+        std::memcpy(output_data + dest_min, output_buffer.contents,
                     static_cast<std::size_t>(span) * sizeof(float));
         why.clear();
         return true;
     }
+}
+
+// Out-of-place public API: thin wrapper over the span-native
+// core (result starts as a copy of initial, exactly as before).
+bool run_metal_fp_reproducible(const std::vector<int>& index,
+                               const std::vector<float>& initial,
+                               std::vector<float>& result,
+                               int work_scale, std::string& why) {
+    if (initial.empty()) {
+        why = "FP reproducible run has an empty output buffer";
+        return false;
+    }
+    result = initial;
+    return run_metal_fp_reproducible_span(
+        index.data(), index.size(), result.data(), result.size(),
+        work_scale, why);
 }
 
 std::unique_ptr<ExecutionBackend> make_metal_conflict_free_backend(
@@ -1861,19 +1887,22 @@ inline void sl_asan_unpoison_container(const void* ptr, std::size_t bytes) {
 // Plan D Phase 4: execute a certified segment plan on Metal.
 // sorted_deltas are already in plan order; keys are absolute
 // destinations; seg_modes use kernel codes (2=Partial4, 3=Neumaier).
-bool run_metal_fp_plan(const std::vector<float>& sorted_deltas,
-                       const std::vector<std::uint32_t>& seg_starts,
-                       const std::vector<std::uint32_t>& seg_modes,
-                       const std::vector<std::uint64_t>& keys,
-                       const std::vector<float>& initial,
-                       std::vector<float>& result, std::string& why) {
+// Span-native: reads caller spans directly and writes results
+// back into the caller's output span in place (no host temp
+// copies of the output/delta buffers).
+bool run_metal_fp_plan(const float* sorted_deltas, std::size_t sorted_count,
+                       const std::uint32_t* seg_starts,
+                       std::size_t starts_count,
+                       const std::uint32_t* seg_modes,
+                       const std::uint64_t* keys, std::size_t seg_count_in,
+                       float* output_data, std::size_t output_size,
+                       std::string& why) {
     @autoreleasepool {
-        if (initial.empty()) {
+        if (output_size == 0 || output_data == nullptr) {
             why = "FP plan run has an empty output buffer";
             return false;
         }
-        result = initial;
-        if (keys.empty()) { why.clear(); return true; }
+        if (seg_count_in == 0) { why.clear(); return true; }
         MetalPipelines pipelines;
         if (!load_metal_pipelines(pipelines, why)) return false;
         id<MTLCommandQueue> queue = [pipelines.device newCommandQueue];
@@ -1889,25 +1918,25 @@ bool run_metal_fp_plan(const std::vector<float>& sorted_deltas,
                 : [pipelines.device newBufferWithLength:bytes
                         options:MTLResourceStorageModeShared];
         };
-        id<MTLBuffer> b_sorted = make_buf(sorted_deltas.data(),
-            sorted_deltas.size() * sizeof(float));
-        id<MTLBuffer> b_starts = make_buf(seg_starts.data(),
-            seg_starts.size() * sizeof(std::uint32_t));
-        id<MTLBuffer> b_modes = make_buf(seg_modes.data(),
-            seg_modes.size() * sizeof(std::uint32_t));
-        id<MTLBuffer> b_keys = make_buf(keys.data(),
-            keys.size() * sizeof(std::uint64_t));
-        id<MTLBuffer> b_out = make_buf(result.data(),
-            result.size() * sizeof(float));
+        id<MTLBuffer> b_sorted = make_buf(sorted_deltas,
+            sorted_count * sizeof(float));
+        id<MTLBuffer> b_starts = make_buf(seg_starts,
+            starts_count * sizeof(std::uint32_t));
+        id<MTLBuffer> b_modes = make_buf(seg_modes,
+            seg_count_in * sizeof(std::uint32_t));
+        id<MTLBuffer> b_keys = make_buf(keys,
+            seg_count_in * sizeof(std::uint64_t));
+        id<MTLBuffer> b_out = make_buf(output_data,
+            output_size * sizeof(float));
         id<MTLBuffer> b_scratch = make_buf(nullptr,
-            keys.size() * 4 * sizeof(float));
+            seg_count_in * 4 * sizeof(float));
         if (!b_sorted || !b_starts || !b_modes || !b_keys || !b_out ||
             !b_scratch) {
             why = "Metal FP plan buffer allocation failed";
             return false;
         }
         const std::uint32_t seg_count =
-            static_cast<std::uint32_t>(keys.size());
+            static_cast<std::uint32_t>(seg_count_in);
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         if (!cmd) {
             why = "Metal FP plan command encoding failed";
@@ -1951,8 +1980,8 @@ bool run_metal_fp_plan(const std::vector<float>& sorted_deltas,
                     cmd.error.localizedDescription.UTF8String);
             return false;
         }
-        std::memcpy(result.data(), b_out.contents,
-                    result.size() * sizeof(float));
+        std::memcpy(output_data, b_out.contents,
+                    output_size * sizeof(float));
         why.clear();
         return true;
     }
@@ -1987,10 +2016,6 @@ public:
             token.state = ExecutionCompletion::Failed;
             return false;
         }
-        std::vector<int> subindex(
-            request.index.data + static_cast<std::size_t>(request.begin),
-            request.index.data + static_cast<std::size_t>(request.end));
-        std::vector<float> result;
         if (request.plan) {
             // Plan D Phase 4: certified per-segment modes. Only
             // Partial4/Neumaier are supported on Metal (no fp64 in
@@ -2021,40 +2046,31 @@ public:
             keys.reserve(plan.seg_dest.size());
             for (int d : plan.seg_dest)
                 keys.push_back(static_cast<std::uint64_t>(d));
-            std::vector<float> out_vec(request.output.data,
-                                       request.output.data +
-                                           request.output.size);
-            if (!run_metal_fp_plan(sorted, plan.seg_starts, modes, keys,
-                                   out_vec, result, why)) {
+            // Span-native: plan runner reads/writes caller spans
+            // in place (sorted deltas/modes/keys are small derived
+            // host arrays, not caller-buffer copies).
+            if (!run_metal_fp_plan(sorted.data(), sorted.size(),
+                                   plan.seg_starts.data(),
+                                   plan.seg_starts.size(),
+                                   modes.data(), keys.data(), keys.size(),
+                                   request.output.data,
+                                   request.output.size, why)) {
                 token.state = ExecutionCompletion::Failed;
                 return false;
             }
-            if (result.size() != request.output.size) {
-                why = "Metal FP plan result size mismatch";
-                token.state = ExecutionCompletion::Failed;
-                return false;
-            }
-            std::memcpy(request.output.data, result.data(),
-                        result.size() * sizeof(float));
             token.state = ExecutionCompletion::Completed;
             return true;
         }
-        std::vector<float> out_vec(request.output.data,
-                                   request.output.data +
-                                       request.output.size);
-        if (!run_metal_fp_reproducible(subindex, out_vec, result,
-                                       request.requirements->work_scale,
-                                       why)) {
+        // Span-native legacy path: no subindex/output temp copies.
+        if (!run_metal_fp_reproducible_span(
+                request.index.data +
+                    static_cast<std::size_t>(request.begin),
+                static_cast<std::size_t>(request.end - request.begin),
+                request.output.data, request.output.size,
+                request.requirements->work_scale, why)) {
             token.state = ExecutionCompletion::Failed;
             return false;
         }
-        if (result.size() != request.output.size) {
-            why = "Metal FP repro result size mismatch";
-            token.state = ExecutionCompletion::Failed;
-            return false;
-        }
-        std::memcpy(request.output.data, result.data(),
-                    result.size() * sizeof(float));
         token.state = ExecutionCompletion::Completed;
         return true;
     }

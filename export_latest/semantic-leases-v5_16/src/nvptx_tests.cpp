@@ -365,6 +365,19 @@ void test_staged_tma_direct(ExecutionBackend& staged) {
     check(ok, "NVPTX staged (TMA tile) direct submission matches the "
               "oracle (" +
                   why + ")");
+
+    // Second identical-shape submission: exercises the graph
+    // capture/replay path for the TMA kernel (or its documented
+    // direct-launch fallback). Output accumulates a second time.
+    Data expected2 = expected;
+    run_sequential(index, expected2, req.work_scale);
+    CompletionToken token2;
+    std::string why2;
+    const bool ok2 = staged.submit(request, token2, why2) &&
+                     staged.wait(token2, why2) && output == expected2;
+    check(ok2, "NVPTX staged (TMA tile) repeat submission matches the "
+               "oracle (" +
+                   why2 + ")");
 }
 
 void test_direct_subspan_and_poll(ExecutionBackend& nvptx) {

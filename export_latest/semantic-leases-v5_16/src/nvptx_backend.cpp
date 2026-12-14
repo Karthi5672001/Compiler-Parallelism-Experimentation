@@ -2380,7 +2380,8 @@ struct PendingWork {
 // by the distinct shapes the executor submits and destroyed with
 // the backend.
 struct GraphKey {
-    int mode = 0;  // 0 CF, 1 atomic, 2 staged dense, 3 staged sparse
+    int mode = 0;  // 0 CF, 1 atomic, 2 staged dense, 3 staged sparse,
+                   // 4 staged TMA tile
     CUdeviceptr index_ptr = 0;
     CUdeviceptr output_ptr = 0;
     CUdeviceptr staging_ptr = 0;
@@ -2402,6 +2403,12 @@ struct GraphKey {
     std::uint32_t row_width = 1;
     std::uint64_t mask = ~0ULL;
     bool pdl = false;  // launched with programmatic stream serialization
+    // Mode 4 (TMA tile) launch geometry.
+    std::uint32_t cols = 0;
+    std::uint32_t tiles_x = 0;
+    std::uint32_t box_cols = 0;
+    std::uint32_t box_rows = 0;
+    std::uint32_t grid_tiles = 0;
     bool operator==(const GraphKey& o) const {
         return mode == o.mode && index_ptr == o.index_ptr &&
                output_ptr == o.output_ptr && staging_ptr == o.staging_ptr &&
@@ -2414,7 +2421,10 @@ struct GraphKey {
                predicate_ptr == o.predicate_ptr &&
                delta_kind == o.delta_kind && delta_const == o.delta_const &&
                op == o.op && saturating == o.saturating &&
-               row_width == o.row_width && mask == o.mask;
+               row_width == o.row_width && mask == o.mask &&
+                cols == o.cols && tiles_x == o.tiles_x &&
+                box_cols == o.box_cols && box_rows == o.box_rows &&
+                grid_tiles == o.grid_tiles;
     }
 };
 
@@ -2446,6 +2456,11 @@ struct GraphKeyHash {
         mix(k.row_width);
         mix(k.mask);
         mix(k.pdl ? 1 : 0);
+        mix(k.cols);
+        mix(k.tiles_x);
+        mix(k.box_cols);
+        mix(k.box_rows);
+        mix(k.grid_tiles);
         return h;
     }
 };
@@ -3257,9 +3272,32 @@ private:
         void* tma_args[] = {&tma_g,     &dev_dests, &dev_deltas, &dev_bounds,
                             &gpu_cols,  &gpu_tiles_x, &gpu_box_cols,
                             &gpu_box_rows, &gpu_op};
-        r = api_.cuLaunchKernel(kernels_.stage_tma,
-                                static_cast<unsigned int>(tiles), 1, 1, 256,
-                                1, 1, 0, stream, tma_args, nullptr);
+        // Graph-capturable like the other staged paths: copy-ins
+        // above already ran on the stream; the capture covers only
+        // this kernel launch (tensormap lives in device staging).
+        // Capture/instantiate failure disables graphs and falls
+        // back to the direct launch (launch_or_graph contract).
+        GraphKey graph_key;
+        graph_key.mode = 4;
+        graph_key.staging_ptr = tma_g;
+        graph_key.output_ptr = buffers.output_ptr;
+        graph_key.dests_ptr = dev_dests;
+        graph_key.deltas_ptr = dev_deltas;
+        graph_key.keys_ptr = dev_bounds;
+        graph_key.count = static_cast<std::uint32_t>(count);
+        graph_key.span = static_cast<std::uint64_t>(span);
+        graph_key.op = gpu_op;
+        graph_key.cols = static_cast<std::uint32_t>(cols);
+        graph_key.tiles_x = gpu_tiles_x;
+        graph_key.box_cols = gpu_box_cols;
+        graph_key.box_rows = gpu_box_rows;
+        graph_key.grid_tiles = static_cast<std::uint32_t>(tiles);
+        r = launch_or_graph(graph_key, stream, [&]() {
+            return api_.cuLaunchKernel(kernels_.stage_tma,
+                                       static_cast<unsigned int>(tiles), 1,
+                                       1, 256, 1, 1, 0, stream, tma_args,
+                                       nullptr);
+        });
         if (r != kCudaSuccess) {
             release_buffers(buffer_index);
             why = "NVPTX TMA staged kernel launch failed: " +

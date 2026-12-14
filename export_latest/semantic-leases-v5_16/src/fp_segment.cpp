@@ -141,18 +141,55 @@ std::string fp_plan_cache_key(const SemanticRequirements& req,
                               const std::vector<float>& initial,
                               long long begin, long long end,
                               bool fp64_supported, bool partial4_supported,
-                              bool tree_supported, bool& usable) {
+                              bool tree_supported, bool& usable,
+                              FpDigestMemo* memo) {
     usable = true;
-    std::uint64_t dh = 1469598103934665603ULL;
-    if (deltas) {
-        for (long long i = begin; i < end; ++i) {
-            std::uint32_t bits = 0;
-            const float d = (*deltas)[static_cast<std::size_t>(i)];
-            std::memcpy(&bits, &d, sizeof(bits));
-            dh = fnv_bytes(dh, &bits, sizeof(bits));
+    // Witness/delta digests depend only on the index/delta buffers,
+    // which are immutable during one execute_region_fp call, so a
+    // caller-owned memo can reuse them across the preflight build
+    // and the validation rebuild of the same window. A pointer
+    // change invalidates the whole memo; mutation of a buffer
+    // in place under a live memo is a caller contract violation.
+    // The initial-values digest is NOT memoised: the executor's
+    // scratch state evolves between windows.
+    if (memo) {
+        const int* idx_ptr = index.data();
+        const float* delta_ptr = deltas ? deltas->data() : nullptr;
+        if (memo->idx_ptr != idx_ptr || memo->delta_ptr != delta_ptr) {
+            memo->witness_by_range.clear();
+            memo->delta_by_range.clear();
+            memo->idx_ptr = idx_ptr;
+            memo->delta_ptr = delta_ptr;
         }
-    } else {
-        dh = fnv_bytes(dh, "work", 4);
+    }
+    std::string witness_hex;
+    if (memo) {
+        auto it = memo->witness_by_range.find({begin, end});
+        if (it != memo->witness_by_range.end()) witness_hex = it->second;
+    }
+    if (witness_hex.empty()) {
+        witness_hex = witness_digest(index.data(), begin, end);
+        if (memo) memo->witness_by_range[{begin, end}] = witness_hex;
+    }
+    std::string delta_hex;
+    if (memo && deltas) {
+        auto it = memo->delta_by_range.find({begin, end});
+        if (it != memo->delta_by_range.end()) delta_hex = it->second;
+    }
+    if (delta_hex.empty()) {
+        std::uint64_t dh = 1469598103934665603ULL;
+        if (deltas) {
+            for (long long i = begin; i < end; ++i) {
+                std::uint32_t bits = 0;
+                const float d = (*deltas)[static_cast<std::size_t>(i)];
+                std::memcpy(&bits, &d, sizeof(bits));
+                dh = fnv_bytes(dh, &bits, sizeof(bits));
+            }
+        } else {
+            dh = fnv_bytes(dh, "work", 4);
+        }
+        delta_hex = hex64_of(dh);
+        if (memo && deltas) memo->delta_by_range[{begin, end}] = delta_hex;
     }
     std::uint64_t ih = 1469598103934665603ULL;
     for (long long i = begin; i < end; ++i) {
@@ -174,8 +211,8 @@ std::string fp_plan_cache_key(const SemanticRequirements& req,
     };
     std::string key = req.requirements_hash;
     key += "|" + std::to_string(begin) + ":" + std::to_string(end);
-    key += "|" + witness_digest(index.data(), begin, end);
-    key += "|" + hex64_of(dh) + "|" + hex64_of(ih);
+    key += "|" + witness_hex;
+    key += "|" + delta_hex + "|" + hex64_of(ih);
     key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_rel));
     key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_abs_ulps));
     key += "|" + std::to_string(req.work_scale);
@@ -194,7 +231,8 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
                            FpSegmentPlan& plan, std::string& why,
                            bool partial4_supported, bool tree_supported,
                            std::vector<double>* budget_credits,
-                           bool* cache_hit_out) {
+                           bool* cache_hit_out,
+                           FpDigestMemo* digest_memo) {
     if (cache_hit_out) *cache_hit_out = false;
     plan = FpSegmentPlan{};
     why.clear();
@@ -249,7 +287,7 @@ bool build_fp_segment_plan(const SemanticRequirements& req,
         bool usable = false;
         cache_key = fp_plan_cache_key(req, index, deltas, initial, begin,
                                       end, fp64_supported, partial4_supported,
-                                      tree_supported, usable);
+                                      tree_supported, usable, digest_memo);
         use_cache = usable;
     }
     if (use_cache) {
@@ -535,7 +573,8 @@ bool validate_fp_certification(const Certificate& cert,
                                const FpSegmentPlan& plan,
                                std::string& why,
                                bool partial4_supported, bool tree_supported,
-                               const std::vector<double>* budget_credits_in) {
+                               const std::vector<double>* budget_credits_in,
+                                FpDigestMemo* digest_memo) {
     FpSegmentPlan rebuilt;
     std::string bwhy;
     std::vector<double> rebuild_credits =
@@ -543,7 +582,7 @@ bool validate_fp_certification(const Certificate& cert,
     if (!build_fp_segment_plan(req, index, deltas, initial, begin, end,
                                fp64_supported, rebuilt, bwhy,
                                partial4_supported, tree_supported,
-                               &rebuild_credits)) {
+                               &rebuild_credits, nullptr, digest_memo)) {
         why = "FP plan does not rebuild: " + bwhy;
         return false;
     }

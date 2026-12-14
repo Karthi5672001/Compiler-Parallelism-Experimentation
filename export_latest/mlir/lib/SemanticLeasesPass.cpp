@@ -2208,6 +2208,269 @@ void outlineMemrefLoopToGpuLaunch(scf::ForOp loop, long long trip) {
   loop.erase();
 }
 
+// ---------------------------------------------------------------------------
+// MLIR-side loop fusion: port of the LLVM indirect-update-fuse criteria
+// (compiler/indirect_update_pass.cpp fuseTryPair) to adjacent scf.for
+// pairs. Opt-in via SEMANTIC_LEASES_MLIR_FUSE=1 (never default).
+//
+// Fuses L1;L2 (adjacent, same block) when:
+//   - both step by 1 from equal lower bounds to equal upper bounds
+//     (identical SSA values or equal index constants), no iter args;
+//   - each body is a single block of memref.load/store + arith ops
+//     with exactly one store, whose value is add/addf of a reload
+//     from the stored memref (the indirect-update idiom);
+//   - the index expressions are structurally equal modulo the IVs,
+//     including the index-array load (same memref operand);
+//   - outputs differ, and every memref loaded or stored by either
+//     loop is a function argument carrying a noalias attribute
+//     (llvm.noalias / noalias), with the two loops' memref sets
+//     disjoint except the shared read-only index memref -- this is
+//     the MLIR analogue of the LLVM AA NoAlias proofs;
+//   - L2 uses no value defined in L1's body and no L2 body value
+//     escapes.
+// Transform: clone L2's body ops into L1's body before its yield
+// (IV2 -> IV1), erase L2. Runs before region detection so the
+// emitted contract describes the fused loop. Any doubt refuses
+// (original loops untouched).
+bool mlirFuseEnabled() {
+  const char *v = std::getenv("SEMANTIC_LEASES_MLIR_FUSE");
+  return v && v[0] && std::strcmp(v, "0") != 0;
+}
+
+bool mlirFuseDebug() {
+  return std::getenv("SEMANTIC_LEASES_MLIR_FUSE_DEBUG") != nullptr;
+}
+
+bool isNoaliasFuncArg(func::FuncOp func, Value v) {
+  auto arg = dyn_cast<BlockArgument>(v);
+  if (!arg) return false;
+  if (arg.getOwner() != &func.getBody().front()) return false;
+  auto argAttrs = func.getArgAttrs();
+  if (!argAttrs || arg.getArgNumber() >= argAttrs->size()) return false;
+  auto dict = dyn_cast<DictionaryAttr>((*argAttrs)[arg.getArgNumber()]);
+  if (!dict) return false;
+  return dict.get("llvm.noalias") != nullptr ||
+         dict.get("noalias") != nullptr;
+}
+
+// NOTE: the file-local constantIndex() does not set its ok flag on
+// the early-return paths, so fusion uses this self-contained probe.
+bool fuseConstantIndex(Value value, long long &out) {
+  if (auto constant = value.getDefiningOp<arith::ConstantIndexOp>()) {
+    out = constant.value();
+    return true;
+  }
+  if (auto constant = value.getDefiningOp<arith::ConstantIntOp>()) {
+    out = constant.value();
+    return true;
+  }
+  if (auto constant = value.getDefiningOp<arith::ConstantOp>()) {
+    if (auto attr = dyn_cast<IntegerAttr>(constant.getValue())) {
+      out = attr.getInt();
+      return true;
+    }
+  }
+  return false;
+}
+
+bool fuseBoundsEqual(Value a, Value b) {
+  if (a == b) return true;
+  long long ca = 0, cb = 0;
+  return fuseConstantIndex(a, ca) && fuseConstantIndex(b, cb) && ca == cb;
+}
+
+bool fuseIsStepOne(Value step) {
+  long long v = 0;
+  return fuseConstantIndex(step, v) && v == 1;
+}
+
+// Structural equality of two index expressions modulo IV mapping
+// (ivx <-> ivy). Identical SSA values are equal; peelable arith /
+// index-load trees must match op-for-op with equal attributes.
+bool fuseExprEqualMLIR(Value x, Value y, Value ivx, Value ivy, int depth = 0) {
+  if (depth > 16) return false;
+  if (x == ivx && y == ivy) return true;
+  if (x == y) return true;
+  long long cx = 0, cy = 0;
+  bool okx = fuseConstantIndex(x, cx);
+  bool oky = fuseConstantIndex(y, cy);
+  if (okx || oky) return okx && oky && cx == cy;
+  Operation *dx = x.getDefiningOp();
+  Operation *dy = y.getDefiningOp();
+  if (!dx || !dy) return false;
+  if (dx->getName() != dy->getName()) return false;
+  if (dx->getNumOperands() != dy->getNumOperands()) return false;
+  if (dx->getAttrs() != dy->getAttrs()) return false;
+  if (dx->getNumResults() != 1 || dy->getNumResults() != 1) return false;
+  if (dx->getResult(0).getType() != dy->getResult(0).getType()) return false;
+  for (unsigned i = 0; i < dx->getNumOperands(); ++i) {
+    if (!fuseExprEqualMLIR(dx->getOperand(i), dy->getOperand(i), ivx, ivy,
+                           depth + 1))
+      return false;
+  }
+  return true;
+}
+
+struct MlirFuseShape {
+  scf::ForOp loop;
+  Value outputMemref;
+  Value indexMemref;
+  Value indexExpr;
+  std::vector<Value> loadMemrefs;
+  std::vector<Value> storeMemrefs;
+};
+
+bool collectMlirFuseShape(func::FuncOp func, scf::ForOp loop,
+                          MlirFuseShape &shape, const char *tag) {
+  auto refuse = [&](const char *why) {
+    if (mlirFuseDebug())
+      llvm::errs() << "semantic-leases-fuse: skip " << tag << " " << why
+                   << " in @" << func.getSymName() << "\n";
+    return false;
+  };
+  shape.loop = loop;
+  if (loop.getNumResults() != 0 || !loop.getInitArgs().empty())
+    return refuse("loop_results");
+  Region &region = loop.getBodyRegion();
+  if (region.empty()) return refuse("empty_body");
+  unsigned nblocks = 0;
+  for (Block &b : region) { (void)b; ++nblocks; }
+  if (nblocks != 1) return refuse("multi_block_body");
+  Block &body = region.front();
+  int stores = 0;
+  Operation *storeOp = nullptr;
+  for (Operation &op : body) {
+    if (isa<scf::YieldOp>(&op)) continue;
+    if (auto load = dyn_cast<memref::LoadOp>(&op)) {
+      if (!llvm::is_contained(shape.loadMemrefs, load.getMemref()))
+        shape.loadMemrefs.push_back(load.getMemref());
+    } else if (auto store = dyn_cast<memref::StoreOp>(&op)) {
+      ++stores;
+      storeOp = &op;
+      shape.outputMemref = store.getMemref();
+      if (!llvm::is_contained(shape.storeMemrefs, store.getMemref()))
+        shape.storeMemrefs.push_back(store.getMemref());
+      if (store.getIndices().empty()) return refuse("store_no_index");
+      shape.indexExpr = store.getIndices().back();
+    } else if (op.getName().getStringRef().starts_with("arith.")) {
+      continue;
+    } else {
+      return refuse("body_op");
+    }
+  }
+  if (stores != 1 || !storeOp) return refuse("store_count");
+  // Stored value must be add/addf with a reload from the stored memref.
+  auto store = cast<memref::StoreOp>(storeOp);
+  Value stored = store.getValueToStore();
+  Operation *def = stored.getDefiningOp();
+  bool isAdd = def && (isa<arith::AddIOp>(def) || isa<arith::AddFOp>(def));
+  if (!isAdd) return refuse("store_not_add");
+  bool hasReload = false;
+  for (Value operand : def->getOperands()) {
+    if (auto ld = operand.getDefiningOp<memref::LoadOp>()) {
+      if (ld.getMemref() == shape.outputMemref) hasReload = true;
+    }
+  }
+  if (!hasReload) return refuse("no_reload");
+  // Index expression must be rooted in an index-array load.
+  Value found = findIndexLoad(shape.indexExpr);
+  if (!found) return refuse("no_index_load");
+  shape.indexMemref = found;
+  // Every touched memref must be a noalias function argument.
+  std::vector<Value> all = shape.loadMemrefs;
+  all.insert(all.end(), shape.storeMemrefs.begin(), shape.storeMemrefs.end());
+  for (Value mem : all) {
+    if (!isNoaliasFuncArg(func, mem)) return refuse("memref_not_noalias_arg");
+  }
+  return true;
+}
+
+bool tryFuseMlirPair(func::FuncOp func, scf::ForOp l1, scf::ForOp l2) {
+  auto refuse = [&](const char *why) {
+    if (mlirFuseDebug())
+      llvm::errs() << "semantic-leases-fuse: skip pair " << why << " in @"
+                   << func.getSymName() << "\n";
+    return false;
+  };
+  if (l1->getBlock() != l2->getBlock()) return refuse("different_block");
+  if (l1->getNextNode() != l2.getOperation()) return refuse("not_adjacent");
+  if (!fuseIsStepOne(l1.getStep()) || !fuseIsStepOne(l2.getStep()))
+    return refuse("step_not_one");
+  if (!fuseBoundsEqual(l1.getLowerBound(), l2.getLowerBound()))
+    return refuse("lower_mismatch");
+  if (!fuseBoundsEqual(l1.getUpperBound(), l2.getUpperBound()))
+    return refuse("upper_mismatch");
+
+  MlirFuseShape s1, s2;
+  if (!collectMlirFuseShape(func, l1, s1, "loop1")) return false;
+  if (!collectMlirFuseShape(func, l2, s2, "loop2")) return false;
+  if (s1.outputMemref == s2.outputMemref) return refuse("same_output");
+  if (s1.indexMemref != s2.indexMemref) return refuse("index_memref_mismatch");
+  if (!fuseExprEqualMLIR(s2.indexExpr, s1.indexExpr, l2.getInductionVar(),
+                         l1.getInductionVar()))
+    return refuse("index_expr_mismatch");
+  // Memref sets disjoint except the shared index memref.
+  std::vector<Value> touched1 = s1.loadMemrefs;
+  touched1.insert(touched1.end(), s1.storeMemrefs.begin(),
+                  s1.storeMemrefs.end());
+  std::vector<Value> touched2 = s2.loadMemrefs;
+  touched2.insert(touched2.end(), s2.storeMemrefs.begin(),
+                  s2.storeMemrefs.end());
+  for (Value mem : touched2) {
+    if (mem == s1.indexMemref) continue;
+    if (llvm::is_contained(touched1, mem)) return refuse("memrefs_overlap");
+  }
+  // L2 must not use values defined in L1's body; L2 body values
+  // must not escape L2.
+  Block &body1 = l1.getBodyRegion().front();
+  Block &body2 = l2.getBodyRegion().front();
+  for (Operation &op : body2) {
+    for (Value operand : op.getOperands()) {
+      Operation *def = operand.getDefiningOp();
+      if (def && def->getBlock() == &body1) return refuse("loop2_uses_loop1");
+    }
+    for (Value result : op.getResults()) {
+      for (Operation *user : result.getUsers()) {
+        if (user->getBlock() != &body2) return refuse("loop2_value_escapes");
+      }
+    }
+  }
+
+  // Transform: clone L2 body (minus yield) into L1 before its yield.
+  auto yield1 = dyn_cast<scf::YieldOp>(&body1.back());
+  if (!yield1) return refuse("loop1_no_yield");
+  OpBuilder builder(l1.getContext());
+  builder.setInsertionPoint(yield1);
+  IRMapping mapping;
+  mapping.map(l2.getInductionVar(), l1.getInductionVar());
+  for (Operation &op : body2) {
+    if (isa<scf::YieldOp>(&op)) continue;
+    builder.clone(op, mapping);
+  }
+  l2.erase();
+  llvm::outs() << "semantic-leases-fuse: fused adjacent scf.for pair in @"
+               << func.getSymName() << "\n";
+  return true;
+}
+
+void fuseAdjacentScfForPairs(func::FuncOp func) {
+  bool again = true;
+  while (again) {
+    again = false;
+    if (func.getBody().empty()) return;
+    std::vector<scf::ForOp> tops;
+    for (Operation &op : func.getBody().front()) {
+      if (auto loop = dyn_cast<scf::ForOp>(&op)) tops.push_back(loop);
+    }
+    for (std::size_t i = 0; i + 1 < tops.size(); ++i) {
+      if (tryFuseMlirPair(func, tops[i], tops[i + 1])) {
+        again = true;
+        break;  // loop uses invalidated; rescan
+      }
+    }
+  }
+}
+
 struct SemanticLeasesPass
     : public PassWrapper<SemanticLeasesPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SemanticLeasesPass)
@@ -2227,6 +2490,10 @@ struct SemanticLeasesPass
     // last function's regions (BUGS #7/#10).
     module.walk([&](func::FuncOp function) {
       std::vector<DetectedRegion> functionRegions;
+
+      // Opt-in adjacent-pair fusion (SEMANTIC_LEASES_MLIR_FUSE=1):
+      // runs before detection so contracts describe fused loops.
+      if (mlirFuseEnabled()) fuseAdjacentScfForPairs(function);
 
       auto consider = [&](Operation *loop, Value inductionVar,
                           std::optional<long long> tripCount) {
