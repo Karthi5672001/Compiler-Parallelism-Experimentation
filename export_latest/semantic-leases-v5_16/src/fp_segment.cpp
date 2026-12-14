@@ -148,18 +148,31 @@ std::string fp_plan_cache_key(const SemanticRequirements& req,
     // which are immutable during one execute_region_fp call, so a
     // caller-owned memo can reuse them across the preflight build
     // and the validation rebuild of the same window. A pointer
-    // change invalidates the whole memo; mutation of a buffer
-    // in place under a live memo is a caller contract violation.
-    // The initial-values digest is NOT memoised: the executor's
-    // scratch state evolves between windows.
+    // change invalidates the memo; mutation of a buffer in place
+    // under a live memo is a caller contract violation.
+    // The initial-values digest additionally depends on which
+    // destinations the index touches and on the initial contents,
+    // so it is memoised only within one (initial buffer, index
+    // buffer, initial_version) triple; the executor bumps the
+    // version after each simulated window application.
     if (memo) {
         const int* idx_ptr = index.data();
         const float* delta_ptr = deltas ? deltas->data() : nullptr;
+        const float* initial_ptr = initial.data();
         if (memo->idx_ptr != idx_ptr || memo->delta_ptr != delta_ptr) {
             memo->witness_by_range.clear();
             memo->delta_by_range.clear();
+            memo->initial_by_range.clear();
             memo->idx_ptr = idx_ptr;
             memo->delta_ptr = delta_ptr;
+            memo->initial_ptr = initial_ptr;
+            memo->initial_map_version = memo->initial_version;
+        }
+        if (memo->initial_ptr != initial_ptr ||
+            memo->initial_map_version != memo->initial_version) {
+            memo->initial_by_range.clear();
+            memo->initial_ptr = initial_ptr;
+            memo->initial_map_version = memo->initial_version;
         }
     }
     std::string witness_hex;
@@ -191,18 +204,27 @@ std::string fp_plan_cache_key(const SemanticRequirements& req,
         delta_hex = hex64_of(dh);
         if (memo && deltas) memo->delta_by_range[{begin, end}] = delta_hex;
     }
-    std::uint64_t ih = 1469598103934665603ULL;
-    for (long long i = begin; i < end; ++i) {
-        const long long dest = index[static_cast<std::size_t>(i)];
-        if (dest < 0 ||
-            dest >= static_cast<long long>(initial.size())) {
-            usable = false;
-            return "";
+    std::string initial_hex;
+    if (memo) {
+        auto it = memo->initial_by_range.find({begin, end});
+        if (it != memo->initial_by_range.end()) initial_hex = it->second;
+    }
+    if (initial_hex.empty()) {
+        std::uint64_t ih = 1469598103934665603ULL;
+        for (long long i = begin; i < end; ++i) {
+            const long long dest = index[static_cast<std::size_t>(i)];
+            if (dest < 0 ||
+                dest >= static_cast<long long>(initial.size())) {
+                usable = false;
+                return "";
+            }
+            std::uint32_t bits = 0;
+            const float v = initial[static_cast<std::size_t>(dest)];
+            std::memcpy(&bits, &v, sizeof(bits));
+            ih = fnv_bytes(ih, &bits, sizeof(bits));
         }
-        std::uint32_t bits = 0;
-        const float v = initial[static_cast<std::size_t>(dest)];
-        std::memcpy(&bits, &v, sizeof(bits));
-        ih = fnv_bytes(ih, &bits, sizeof(bits));
+        initial_hex = hex64_of(ih);
+        if (memo) memo->initial_by_range[{begin, end}] = initial_hex;
     }
     auto tol_bits = [](double x) {
         std::uint64_t u = 0;
@@ -212,7 +234,7 @@ std::string fp_plan_cache_key(const SemanticRequirements& req,
     std::string key = req.requirements_hash;
     key += "|" + std::to_string(begin) + ":" + std::to_string(end);
     key += "|" + witness_hex;
-    key += "|" + delta_hex + "|" + hex64_of(ih);
+    key += "|" + delta_hex + "|" + initial_hex;
     key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_rel));
     key += "|" + hex64_of(tol_bits(req.fp_error_tolerance_abs_ulps));
     key += "|" + std::to_string(req.work_scale);

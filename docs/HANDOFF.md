@@ -1094,6 +1094,21 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   memoised (executor scratch state evolves between windows);
   a buffer-pointer change invalidates the memo. Executor suite
   171 PASS (6 new memo checks incl. pointer-switch invalidation).
+- FP digest memo v2: the memo also carries the initial-values
+  digest, keyed within one (initial ptr, index ptr,
+  initial_version) triple; the executor bumps the version after
+  each simulated window application, and any buffer-pointer
+  change invalidates. Validation rebuilds now reuse all three
+  digests. Executor suite 173 PASS.
+- Plan P publication scale-up: K3 at 50 seeds x 5 workloads,
+  budget 30, fresh seed offsets (`demo/agentic/run_k3pub.py`) -
+  policy 2 steps vs random medians 5.0 [3.0,6.5] / 3.0 [2.0,3.0]
+  / 3.0 [2.0,5.0] on int_dup/int_cf/dual_fp: K3 PASS and
+  K3-strong PASS on all three; FP accepted-mode saturates
+  (median 1); random win-rate 50/50 everywhere (Wilson lower
+  0.93). LLM arm repeated 3 chains/workload
+  (`run_llm_arm_rep.py`): 9/9 wins, int_dup rounds [1,1,2],
+  int_cf/dual_fp all round 1.
 - MLIR-side fusion (opt-in `SEMANTIC_LEASES_MLIR_FUSE=1`): port of
   the LLVM `indirect-update-fuse` criteria to adjacent `scf.for`
   pairs - equal bounds, step 1, single-store add-reload bodies,

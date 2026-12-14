@@ -304,3 +304,31 @@ First int_dup attempt exhausted via a holdout timing spike
 chain-dead-end; retry + larger n fixed it (both disclosed in
 HANDOFF). Policy is deterministic (one chain/workload);
 random CIs are over seeds, ComPilot-style bootstrapping.
+
+## Publication scale-up (2026-12-14, `run_k3pub.py` + `run_llm_arm_rep.py`)
+
+K3 rerun at 50 seeds/workload, budget 30, fresh seed offsets
+(9100+s; disjoint from the 3100+s scale run), same streams /
+evaluator / win definitions. Bootstrap median CIs use 5000
+resamples; win-rate CIs are Wilson. **K3-strong** = policy steps
+at or below the random median CI lower bound.
+
+| workload | policy steps | random median [CI95] | win-rate [Wilson] | K3 / K3-strong |
+|---|---:|---|---|---|
+| int_dup | 2 | 5.0 [3.0, 6.5] | 50/50 [0.93, 1.00] | PASS / PASS |
+| int_cf | 2 | 3.0 [2.0, 3.0] | 50/50 [0.93, 1.00] | PASS / PASS |
+| dual_fp | 2 | 3.0 [2.0, 5.0] | 50/50 [0.93, 1.00] | PASS / PASS |
+| fp_zipf | 2 | 1.0 [1.0, 1.0] | 50/50 [0.93, 1.00] | FAIL (saturated metric) |
+| fp_cancel | 2 | 1.0 [1.0, 1.0] | 50/50 [0.93, 1.00] | FAIL (saturated metric) |
+
+Random search always finds a win within budget 30 (win-rate
+saturates); steps-to-win remains the discriminating metric.
+FP accepted-mode saturation unchanged (median 1: nearly every
+valid random fp_plan sample is certified-accepted).
+
+LLM arm repeated (`run_llm_arm_rep.py`, session model, 3 fresh
+chains/workload, round cap 4, unchanged single-chain driver):
+9/9 chains won - int_dup rounds-to-win [1, 1, 2], int_cf
+[1, 1, 1], dual_fp [1, 1, 1]. Consistent with the earlier
+single-sample round-1 wins (int_dup 6.77x, int_cf 1.56x, dual
+fused), now with repetition.

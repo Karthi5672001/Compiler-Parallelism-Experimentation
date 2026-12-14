@@ -38,6 +38,17 @@ DONE 2026-12-13**: 20 seeds x 5 workloads with bootstrap CIs
 discriminating workloads; FP accepted-mode saturates);
 fusion pass extended to FP bodies and multi-block CFG
 cloning (LLVM suite 82 PASS, LLVM 23 compile-verified).
+**Publication scale-up DONE 2026-12-14**: K3 at 50 seeds x 5
+workloads, budget 30, fresh seed offsets (`run_k3pub.py`) -
+policy 2 steps vs random medians 5.0/3.0/3.0 on the
+discriminating workloads, K3 PASS and K3-strong (policy at or
+below the random median CI lower bound) on all three; FP
+accepted-mode still saturates (median 1); random win-rate
+within budget saturates at 50/50 everywhere (Wilson lower
+bound 0.93), so steps-to-win stays the discriminating metric.
+LLM arm repeated 3 chains/workload (`run_llm_arm_rep.py`):
+9/9 wins, rounds-to-win int_dup [1,1,2], int_cf/dual_fp all
+round 1.
 Remaining: external-LLM benchmarking under the same protocol.
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).

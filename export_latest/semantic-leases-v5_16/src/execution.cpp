@@ -1811,6 +1811,9 @@ bool execute_region_fp(const SemanticRequirements& req,
                                        simA.data(), req.work_scale, swhy)) {
                 return false;
             }
+            // simA evolved: initial-digest memo entries for the
+            // previous version are now stale.
+            ++digest_memo.initial_version;
         }
     }
 

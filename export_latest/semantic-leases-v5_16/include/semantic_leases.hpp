@@ -1225,16 +1225,27 @@ struct FpSegmentPlan {
     bool certified = false;
 };
 
-// Caller-owned digest memo for FpSegmentPlan cache keys:
-// witness/delta digests for (index, deltas) ranges, reused
-// across windows within one execute_region_fp call (inputs are
-// immutable during the call). Must not span caller mutation of
-// the index/delta buffers.
+// Caller-owned digest memo for FpSegmentPlan cache keys.
+// Witness/delta digests are keyed by (buffer pointer, range) and
+// reused across windows within one execute_region_fp call (those
+// buffers are immutable during the call). The initial-values
+// digest depends on the initial buffer contents AND on which
+// destinations the index touches, so it is memoised only within
+// one initial_version: the caller must bump initial_version
+// after mutating the initial buffer (the executor bumps it
+// after each simulated window application). A pointer change
+// of any of the three buffers invalidates the affected entries.
+// Must not span caller mutation of the index/delta buffers, or
+// mutation of the initial buffer without a version bump.
 struct FpDigestMemo {
     const int* idx_ptr = nullptr;
     const float* delta_ptr = nullptr;
+    const float* initial_ptr = nullptr;
+    long long initial_version = 0;
+    long long initial_map_version = -1;
     std::map<std::pair<long long, long long>, std::string> witness_by_range;
     std::map<std::pair<long long, long long>, std::string> delta_by_range;
+    std::map<std::pair<long long, long long>, std::string> initial_by_range;
 };
 
 // Absolute error bound for `mode` on a segment of n deltas with
