@@ -332,3 +332,25 @@ chains/workload, round cap 4, unchanged single-chain driver):
 [1, 1, 1], dual_fp [1, 1, 1]. Consistent with the earlier
 single-sample round-1 wins (int_dup 6.77x, int_cf 1.56x, dual
 fused), now with repetition.
+
+## External model arm via OpenCode Go (2026-12-14)
+
+Same repeated protocol (`--model opencode-go/gpt-6-luna`, chosen
+for family diversity vs the session model and US hosting;
+DeepSeek V4 Pro was the first pick but is region-blocked by the
+org privacy setting for China-hosted models - enabling "Allow
+models hosted in China" in the OpenCode Go console would unlock
+that family):
+
+| workload | session model wins/rounds | gpt-6-luna wins/rounds | gpt-6-luna win speedups |
+|---|---|---|---|
+| int_dup | 3/3, [1,1,2] | 3/3, [1,1,1] | 3.75x, 5.73x, 1.56x |
+| int_cf | 3/3, [1,1,1] | 3/3, [1,1,1] | 1.50x, 1.56x, 1.48x |
+| dual_fp | 3/3, [1,1,1] | 3/3, [1,1,2] | fused (win) |
+
+Both models: 9/9 chains won, median rounds-to-win 1 on every
+workload. The guidance-loaded machine protocol (schema +
+verdict semantics in the prompt), not model choice, is the
+discriminating factor at this task size; the executor's
+confirmation-holdout gate kept every accepted win honest
+across 18 chains total.

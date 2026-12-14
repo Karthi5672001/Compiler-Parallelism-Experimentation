@@ -48,8 +48,16 @@ within budget saturates at 50/50 everywhere (Wilson lower
 bound 0.93), so steps-to-win stays the discriminating metric.
 LLM arm repeated 3 chains/workload (`run_llm_arm_rep.py`):
 9/9 wins, rounds-to-win int_dup [1,1,2], int_cf/dual_fp all
-round 1.
-Remaining: external-LLM benchmarking under the same protocol.
+round 1. **External-model arm DONE 2026-12-14**: same repeated
+protocol with `opencode-go/gpt-6-luna` (OpenCode Go; DeepSeek
+V4 Pro region-blocked by org privacy setting for China-hosted
+models): 9/9 wins, int_dup [1,1,1] (3.75x/5.73x/1.56x), int_cf
+[1,1,1], dual_fp [1,1,2] - statistically indistinguishable
+from the session model (also 9/9, median round 1 everywhere);
+the prompt protocol, not the model, discriminates at this
+task size. External benchmarking under the Plan P protocol is
+complete for one external model; additional families unlock
+once the China-hosting console toggle is enabled.
 Kill criteria in section 5 are pre-registered; shadow-mode
 only until the Phase 2 gate passes (the PLAN_I precedent).
 

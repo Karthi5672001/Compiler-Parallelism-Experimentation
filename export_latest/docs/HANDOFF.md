@@ -1109,6 +1109,14 @@ tests. All stages 0–7 have landed. `export_latest/` is the snapshot.
   0.93). LLM arm repeated 3 chains/workload
   (`run_llm_arm_rep.py`): 9/9 wins, int_dup rounds [1,1,2],
   int_cf/dual_fp all round 1.
+- Plan P external-model arm: repeated LLM protocol with
+  `opencode-go/gpt-6-luna` (OpenCode Go chosen by user; DeepSeek
+  V4 Pro first pick but region-blocked - China-hosted models
+  need the org console privacy toggle). 9/9 chains won
+  (int_dup [1,1,1] at 3.75x/5.73x/1.56x, int_cf [1,1,1],
+  dual_fp [1,1,2]), indistinguishable from the session model's
+  9/9 - guidance-loaded prompt protocol discriminates, not
+  model choice, at this task size.
 - MLIR-side fusion (opt-in `SEMANTIC_LEASES_MLIR_FUSE=1`): port of
   the LLVM `indirect-update-fuse` criteria to adjacent `scf.for`
   pairs - equal bounds, step 1, single-store add-reload bodies,
