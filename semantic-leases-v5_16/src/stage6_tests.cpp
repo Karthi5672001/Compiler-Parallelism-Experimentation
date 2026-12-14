@@ -2153,6 +2153,24 @@ void test_fp_digest_memo() {
                                 p5, why, true, true) &&
               p5.seg_bound_abs == p4.seg_bound_abs,
           "fp digest memo: post-switch plan equals unmemoised plan");
+
+    // Initial-values digest memoisation (v2): memoised within one
+    // version; mutating initial + bumping the version must yield
+    // exactly the unmemoised plan on the mutated state.
+    check(!memo.initial_by_range.empty(),
+          "fp digest memo: initial digest memoised");
+    initial[0] += 1000.0f;
+    ++memo.initial_version;
+    FpSegmentPlan p6, p7;
+    check(build_fp_segment_plan(req, index2, &deltas, initial, 0, N, true,
+                                p6, why, true, true, nullptr, nullptr,
+                                &memo) &&
+              build_fp_segment_plan(req, index2, &deltas, initial, 0, N,
+                                    true, p7, why, true, true) &&
+              p6.seg_mode == p7.seg_mode &&
+              p6.seg_bound_abs == p7.seg_bound_abs &&
+              p6.seg_scale != p4.seg_scale,
+          "fp digest memo: version bump tracks initial mutation");
 }
 
 int run_stage6_tests() {
