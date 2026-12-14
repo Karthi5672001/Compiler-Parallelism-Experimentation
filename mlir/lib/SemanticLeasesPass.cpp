@@ -2247,7 +2247,7 @@ bool isNoaliasFuncArg(func::FuncOp func, Value v) {
   if (arg.getOwner() != &func.getBody().front()) return false;
   auto argAttrs = func.getArgAttrs();
   if (!argAttrs || arg.getArgNumber() >= argAttrs->size()) return false;
-  auto dict = (*argAttrs)[arg.getArgNumber()].dyn_cast<DictionaryAttr>();
+  auto dict = dyn_cast<DictionaryAttr>((*argAttrs)[arg.getArgNumber()]);
   if (!dict) return false;
   return dict.get("llvm.noalias") != nullptr ||
          dict.get("noalias") != nullptr;
