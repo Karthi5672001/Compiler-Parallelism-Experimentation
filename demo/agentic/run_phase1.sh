@@ -10,6 +10,8 @@ mkdir -p "$OUT"
 
 if [[ ! -x "$OUT/agentic_harness" ]]; then
   bash scripts/build_llvm_plugin.sh > "$OUT/plugin_build.log" 2>&1
+  # $PLUGIN is only discovered once the plugin file exists; re-source.
+  source scripts/llvm_env.sh
   for f in indirect_add fp_indirect_add; do
     clang++ -O0 -fno-discard-value-names -Xclang -disable-O0-optnone \
         -emit-llvm -S "compiler/tests/positive/$f.cpp" -o "$OUT/$f.ll" 2>/dev/null

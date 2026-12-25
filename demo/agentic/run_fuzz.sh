@@ -9,7 +9,20 @@ OUT=/tmp/agentic
 mkdir -p "$OUT"
 
 bash scripts/build_llvm_plugin.sh > "$OUT/plugin_build.log" 2>&1
-echo "PLUGIN_RC=$?"
+PLUGIN_RC=$?
+echo "PLUGIN_RC=$PLUGIN_RC"
+if [[ "$PLUGIN_RC" -ne 0 ]]; then
+  cat "$OUT/plugin_build.log" >&2
+  exit "$PLUGIN_RC"
+fi
+# llvm_env.sh (sourced above) only discovers $PLUGIN if the plugin
+# file already exists; on a fresh checkout it was unset. Re-source
+# now that the build created it.
+source scripts/llvm_env.sh
+if [[ -z "${PLUGIN:-}" || ! -f "$PLUGIN" ]]; then
+  echo "error: plugin not found after build (expected under $LLVM_DIR)" >&2
+  exit 1
+fi
 for f in indirect_add fp_indirect_add; do
   clang++ -O0 -fno-discard-value-names -Xclang -disable-O0-optnone \
       -emit-llvm -S "compiler/tests/positive/$f.cpp" -o "$OUT/$f.ll" 2>/dev/null

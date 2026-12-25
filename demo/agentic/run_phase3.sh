@@ -11,6 +11,8 @@ OUT=/tmp/agentic
 mkdir -p "$OUT"
 
 bash scripts/build_llvm_plugin.sh > "$OUT/plugin_build.log" 2>&1
+# $PLUGIN is only discovered once the plugin file exists; re-source.
+source scripts/llvm_env.sh
 clang++ -O0 -fno-discard-value-names -Xclang -disable-O0-optnone \
     -emit-llvm -S "compiler/tests/positive/fp_indirect_add.cpp" \
     -o "$OUT/fp_indirect_add.ll" 2>/dev/null

@@ -11,6 +11,9 @@ mkdir -p "$OUT"
 
 bash scripts/build_llvm_plugin.sh > "$OUT/plugin_build.log" 2>&1
 echo "PLUGIN_RC=$?"
+# $PLUGIN is only discovered by llvm_env.sh once the plugin file
+# exists (fresh checkouts: it does not yet); re-source after build.
+source scripts/llvm_env.sh
 
 for f in indirect_add fp_indirect_add; do
   clang++ -O0 -fno-discard-value-names -Xclang -disable-O0-optnone \
